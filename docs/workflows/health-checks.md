@@ -16,9 +16,9 @@ sequenceDiagram
     par up to 16 hosts at once
         S->>H: TCP connect to port 22 (5 s limit)
         S->>H: ssh with the host's key and user, BatchMode,<br/>StrictHostKeyChecking=yes: run PROBE (25 s limit)
-        H-->>S: uptime @@ loadavg @@ df @@ meminfo @@ nproc @@ container @@ privilege
+        H-->>S: uptime @@ loadavg @@ df @@ meminfo @@ nproc @@ container @@ privilege @@ RAM @@ ZFS @@ VMs
     end
-    S->>S: parse, classify, decide status
+    S->>S: parse, classify, decide status;<br/>a VM host: what its VMs use, from their latest checks
     S->>D: put_health (one record per host)
     S-->>T: results
 ```
@@ -26,8 +26,25 @@ sequenceDiagram
 - **The probe** (`ygg-core/src/health.rs`, `PROBE`; `yggdrasil health probe` prints it) is one read-only shell
   command: uptime, load average, `df` (no tmpfs/overlay), memory, CPU count,
   `systemd-detect-virt -c` (container?), whether the login is root, has
-  passwordless sudo, or needs a password, the RAM present (`/proc/zoneinfo`)
-  and ZFS's cache size (`arcstats`; nothing without ZFS). None of it needs root.
+  passwordless sudo, or needs a password, the RAM present (`/proc/zoneinfo`),
+  ZFS's cache size (`arcstats`; nothing without ZFS), and the VMs it runs:
+  how many QEMU/KVM processes (`kvm` on Proxmox, `qemu-kvm`, `qemu-system-*`)
+  and the memory they hold (`Pss` from `smaps_rollup` where it can read it,
+  else `VmRSS`; `0 0` without VMs). None of it needs root.
+- **Memory actually in use.** A host counts what its VMs hold as used, whatever
+  they do with it. So for a host with VMs, the service replaces that with what
+  they use: each VM that's a host here (its Runs on names this host) at what its
+  own latest check says it uses, and whatever the VMs hold beyond those guests'
+  size (VMs that aren't hosts here, QEMU's overhead) as it is. That's the
+  figure on the Overview, the Hosts page and in the history; the details also
+  show what the VMs reserve and what the host reports. The "closest to a
+  limit" readings use what the host reports, since memory a VM holds isn't
+  free for anything else ([What the database holds](../data.md)).
+- **Monitoring turned back on.** A host that isn't monitored is still
+  checked and its history kept. When Monitor is turned back on, the service
+  records when (`monitored_since`), and the Overview's uptime, daily cells and
+  charts count the host from then: the time it wasn't being watched (often off,
+  every check missed) doesn't count against it. Its earlier checks are kept.
 - **Status** (`ygg-core/src/health.rs`):
 
   | Status | Shown as | Meaning |

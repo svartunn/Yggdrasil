@@ -117,6 +117,13 @@ async fn main() -> Result<()> {
         Ok(n) => info!("{n} earlier run(s) where only some hosts failed are now marked partial"),
         Err(e) => tracing::warn!("reclassifying partial runs: {e:#}"),
     }
+    // From now on a VM host's memory counts what its VMs use: the charts say
+    // from when, since the points before count what they hold.
+    if matches!(store.setting::<u64>(ygg_core::history::MEMORY_LOAD_SETTING), Ok(None))
+        && let Err(e) = store.put_setting(ygg_core::history::MEMORY_LOAD_SETTING, &ygg_core::health::now_unix())
+    {
+        tracing::warn!("recording when memory began counting what VMs use: {e:#}");
+    }
     let socket = paths.socket.clone();
     let state = Arc::new(State {
         store: Arc::new(store),

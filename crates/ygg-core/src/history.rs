@@ -17,6 +17,10 @@ pub const KEEP_HOURLY_SECS: u64 = 365 * 86_400;
 /// How far back the fleet's lines reach.
 pub const TREND_SECS: u64 = 7 * 86_400;
 pub const HOUR: u64 = 3_600;
+/// Setting: when this server first counted a VM host's memory by what its VMs
+/// use (`Trends::memory_load_since`). Points before it count what they hold.
+pub const MEMORY_LOAD_SETTING: &str = "memory_load_since";
+
 /// Days in the daily uptime strip.
 pub const DAYS_SHOWN: u64 = 90;
 /// The uptime windows: 24 hours, 7 days, 30 days, a year.
@@ -30,7 +34,9 @@ pub struct Sample {
     /// 1-minute load as a % of the CPUs (`None` for containers).
     #[serde(default)]
     pub load: Option<u32>,
-    /// Memory in use, %.
+    /// Memory in use, %: what's actually used (a VM host's VMs at what they
+    /// use, not what they hold). Before `Trends::memory_load_since`, what the
+    /// host reported.
     #[serde(default)]
     pub mem: Option<u8>,
     /// The fullest filesystem that counts (not under /mnt), %.
@@ -57,7 +63,7 @@ impl Sample {
     pub fn of(h: &HostHealth) -> Sample {
         let mem_total = h.memory.filter(|m| m.total_kb > 0);
         // Rounded, so 0.1 of 6 GB reads 2%, not 0%.
-        let mem = mem_total.map(|m| ((m.used_kb() * 100 + m.total_kb / 2) / m.total_kb).min(100) as u8);
+        let mem = mem_total.map(|m| ((m.load_kb() * 100 + m.total_kb / 2) / m.total_kb).min(100) as u8);
         let disk = h.filesystems.iter().filter(|f| !crate::health::is_mnt(&f.mount)).map(|f| f.use_percent).max();
         let load = h.load_percent().map(|[one, ..]| one);
         Sample {
@@ -189,6 +195,10 @@ pub struct Trends {
     pub days: Vec<Day>,
     /// Hourly over the last `TREND_SECS`, oldest first; hours without checks are missing.
     pub hours: Vec<FleetHour>,
+    /// Since when memory has counted a VM host's VMs at what they use (before:
+    /// what they hold). Set by the service.
+    #[serde(default)]
+    pub memory_load_since: Option<u64>,
 }
 
 /// The Overview's trends from the last 30 days of samples and the year of
@@ -264,7 +274,7 @@ pub fn trends(
         })
         .collect();
 
-    Trends { since, uptime, hosts, days, hours }
+    Trends { since, uptime, hosts, days, hours, memory_load_since: None }
 }
 
 #[cfg(test)]

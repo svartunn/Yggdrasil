@@ -76,6 +76,24 @@ impl Host {
         }
     }
 
+    /// When monitoring was last turned back on, if it ever was off: its
+    /// checks count in the figures from then on.
+    pub fn monitored_since(&self) -> Option<u64> {
+        match self.vars.get(MONITORED_SINCE)? {
+            serde_json::Value::Number(n) => n.as_u64(),
+            serde_json::Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Records `now` as when monitoring came back on, if this change turned it
+    /// on (`was` is whether it was monitored before).
+    pub fn note_monitoring(&mut self, was: bool, now: u64) {
+        if !was && self.monitored() {
+            self.vars.insert(MONITORED_SINCE.to_owned(), serde_json::Value::from(now));
+        }
+    }
+
     /// Monitored is the default, so it's stored only when off.
     pub fn set_monitored(&mut self, on: bool) {
         if on {
@@ -95,6 +113,11 @@ impl Host {
 /// Inventory variable: `false` leaves a host out of the Overview's health and
 /// performance figures (it's still health-checked and its history kept).
 pub const MONITOR: &str = "monitor";
+
+/// Inventory variable: when monitoring was last turned back on (Unix seconds).
+/// Its checks from before then are left out of the figures, since it wasn't
+/// being watched; they're kept. Set by the service, never by hand.
+pub const MONITORED_SINCE: &str = "monitored_since";
 
 /// Inventory variable naming what a host runs on, by name or IP. A guest's CPU
 /// and memory are part of its host's, so fleet totals count the host only.
@@ -414,6 +437,17 @@ mod tests {
         assert_eq!(h.vars.get(MONITOR), Some(&serde_json::Value::Bool(false)));
         h.set_monitored(true);
         assert!(h.monitored() && !h.vars.contains_key(MONITOR), "on is the default, so nothing's stored");
+
+        // Turning it back on records when; anything else doesn't.
+        let mut h = Host::new("192.0.2.1".parse().unwrap());
+        h.note_monitoring(true, 100);
+        assert_eq!(h.monitored_since(), None, "was on, still on");
+        h.set_monitored(false);
+        h.note_monitoring(true, 200);
+        assert_eq!(h.monitored_since(), None, "turned off");
+        h.set_monitored(true);
+        h.note_monitoring(false, 300);
+        assert_eq!(h.monitored_since(), Some(300), "back on");
         // Hand-written inventories may say it as text.
         h.vars.insert(MONITOR.into(), "no".into());
         assert!(!h.monitored());

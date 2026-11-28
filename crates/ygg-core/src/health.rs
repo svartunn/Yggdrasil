@@ -152,25 +152,92 @@ pub struct Memory {
     /// ZFS's cache (ARC) above its minimum: given back when programs need it.
     #[serde(default)]
     pub zfs_cache_kb: Option<u64>,
+    /// What the host's VMs (QEMU/KVM) hold: the host counts it as used,
+    /// whatever the VMs do with it. Their proportional share where the check
+    /// can read it (so memory they share is counted once), else resident.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vms_kb: Option<u64>,
+    /// How many VMs that is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vms: Option<u32>,
+    /// What those VMs actually use: each that's a host here at what its own
+    /// check says it uses, the rest at what they hold. Filled in by the
+    /// service from the VMs' latest checks (`count_vm_use`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vms_used_kb: Option<u64>,
+    /// How many of the VMs count at what they hold (not a host here, or no reading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vms_unmeasured: Option<u32>,
 }
 
 impl Memory {
+    /// What the host itself reports as used: VMs count at what they hold.
     pub fn used_kb(&self) -> u64 {
         let free = self.available_kb.saturating_add(self.zfs_cache_kb.unwrap_or(0)).min(self.total_kb);
         self.total_kb - free
     }
 
-    /// `87 / 126 GB`, `0.9 / 7.6 GB`.
-    pub fn display_gb(&self) -> String {
-        format!("{} / {} GB", gb(self.used_kb()), gb(self.total_kb))
+    /// What's actually in use: like `used_kb`, but the host's VMs count at
+    /// what they use rather than what they hold. Never more than `used_kb`.
+    pub fn load_kb(&self) -> u64 {
+        match (self.vms_kb, self.vms_used_kb) {
+            (Some(held), Some(using)) => self.used_kb().saturating_sub(held) + using.min(held),
+            _ => self.used_kb(),
+        }
     }
 
+    /// `41 / 126 GB`, `0.9 / 7.6 GB`: what's actually in use (`load_kb`).
+    pub fn display_gb(&self) -> String {
+        format!("{} / {} GB", gb(self.load_kb()), gb(self.total_kb))
+    }
+
+    /// What the host itself reports as used, %: what can actually run out,
+    /// since memory a VM holds isn't free for anything else.
     pub fn used_percent(&self) -> u8 {
         if self.total_kb == 0 {
             return 0;
         }
         ((self.used_kb() as f64 / self.total_kb as f64) * 100.0).round().min(100.0) as u8
     }
+
+    /// For a host running VMs: what they reserve and what they use, and what
+    /// the host itself reports. "3 VMs reserve 92 GB and use 30 GB of it. The
+    /// host reports 108 GB in use, counting what its VMs reserve."
+    pub fn vm_note(&self) -> Option<String> {
+        let (held, n, using) = (self.vms_kb?, self.vms?, self.vms_used_kb?);
+        if held == 0 || n == 0 {
+            return None;
+        }
+        let vms = if n == 1 { "1 VM reserves".to_owned() } else { format!("{n} VMs reserve") };
+        let mut note = format!("{vms} {} GB and use {} GB of it.", gb(held), gb(using.min(held)));
+        match self.vms_unmeasured.unwrap_or(0) {
+            0 => {}
+            1 => note.push_str(" 1 isn't a host in Yggdrasil, so it counts at what it reserves."),
+            u => note.push_str(&format!(" {u} aren't hosts in Yggdrasil, so they count at what they reserve.")),
+        }
+        note.push_str(&format!(" The host reports {} GB in use, counting what its VMs reserve.", gb(self.used_kb())));
+        Some(note)
+    }
+}
+
+/// Fills in what a host's VMs actually use (`vms_used_kb`) from its guests'
+/// latest checks: each that's a VM (not a container) with a memory reading
+/// counts at what it uses, and whatever the host's VMs hold beyond those
+/// guests' size (VMs that aren't hosts here, and QEMU's own overhead) counts
+/// as it is.
+pub fn count_vm_use(m: &mut Memory, guests: &[&HostHealth]) {
+    m.vms_used_kb = None;
+    m.vms_unmeasured = None;
+    let (Some(held), Some(n)) = (m.vms_kb, m.vms) else { return };
+    if held == 0 || n == 0 {
+        return;
+    }
+    let measured: Vec<Memory> =
+        guests.iter().filter(|g| g.container.is_none()).filter_map(|g| g.memory).filter(|g| g.total_kb > 0).take(n as usize).collect();
+    let inside: u64 = measured.iter().map(Memory::used_kb).sum();
+    let size: u64 = measured.iter().map(|g| g.total_kb).sum();
+    m.vms_used_kb = Some((inside + held.saturating_sub(size)).min(held));
+    m.vms_unmeasured = Some(n - measured.len() as u32);
 }
 
 /// KiB → gigabytes (1024-based, as `free -g` counts): one decimal below 10.
@@ -228,7 +295,10 @@ nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo; echo @@; \
 systemd-detect-virt -c 2>/dev/null; echo @@; \
 if [ \"$(id -u)\" = 0 ]; then echo root; elif sudo -n true 2>/dev/null; then echo nopasswd; else echo password; fi; echo @@; \
 echo $(awk \"/^ +present / {s += \\$2} END {print s}\" /proc/zoneinfo 2>/dev/null) $(getconf PAGESIZE 2>/dev/null); echo @@; \
-grep -E \"^(size|c_min) \" /proc/spl/kstat/zfs/arcstats 2>/dev/null; true'";
+grep -E \"^(size|c_min) \" /proc/spl/kstat/zfs/arcstats 2>/dev/null; echo @@; \
+n=0; t=0; for d in /proc/[0-9]*; do { read -r c < $d/comm; } 2>/dev/null || continue; case $c in kvm|qemu-kvm|qemu-system-*) \
+k=$(awk \"/^Pss:/ {print \\$2; exit}\" $d/smaps_rollup 2>/dev/null); [ -n \"$k\" ] || k=$(awk \"/^VmRSS:/ {print \\$2; exit}\" $d/status 2>/dev/null); \
+n=$((n + 1)); t=$((t + ${k:-0}));; esac; done; echo $n $t; true'";
 
 /// What one check saw, before it's judged: from the service's own TCP connect
 /// and `ssh`, or from health-hosts-fallback.yaml (`yggdrasil health report`).
@@ -420,10 +490,18 @@ pub fn parse_probe(stdout: &str, h: &mut HostHealth) {
         let value = |name: &str| s.lines().find(|l| l.split_whitespace().next() == Some(name)).and_then(|l| l.split_whitespace().nth(2)?.parse::<u64>().ok());
         Some(value("size")?.saturating_sub(value("c_min").unwrap_or(0)) / 1024)
     });
+    // "3 96468992": VMs (QEMU/KVM processes) and the KB they hold.
+    let vms = sections.next().and_then(|s| {
+        let mut f = s.split_whitespace();
+        Some((f.next()?.parse::<u32>().ok()?, f.next()?.parse::<u64>().ok()?))
+    });
     if let Some(m) = h.memory.as_mut() {
         // A container sees its host's memory blocks, not its own.
         m.installed_kb = installed.filter(|_| h.container.is_none());
         m.zfs_cache_kb = zfs.filter(|kb| *kb > 0);
+        if let Some((n, kb)) = vms {
+            (m.vms, m.vms_kb) = (Some(n), Some(kb));
+        }
     }
 }
 
@@ -552,5 +630,50 @@ MemTotal:       32222952 kB\nMemAvailable:    2055208 kB\n@@\n12\n@@\nnone\n@@\n
         let mut h = blank();
         parse_probe(old, &mut h);
         assert_eq!(h.memory.map(|m| (m.installed_kb, m.zfs_cache_kb)), Some((None, None)));
+    }
+
+    #[test]
+    fn a_vm_host_counts_its_vms_at_what_they_use() {
+        let gib = 1024 * 1024;
+        // 126 GiB host: 108 in use, 92 of it held by 3 VMs.
+        let out = format!(
+            "100.0 50.0\n@@\n0.5 0.4 0.3 1/100 42\n@@\nFilesystem 1024-blocks Used Available Capacity Mounted on\n@@\n\
+MemTotal:       {} kB\nMemAvailable:    {} kB\n@@\n24\n@@\nnone\n@@\nroot\n@@\n\n@@\n\n@@\n3 {}\n",
+            126 * gib,
+            18 * gib,
+            92 * gib
+        );
+        let mut h = blank();
+        parse_probe(&out, &mut h);
+        let mut m = h.memory.unwrap();
+        assert_eq!((m.vms, m.vms_kb), (Some(3), Some(92 * gib)));
+        assert_eq!(m.load_kb(), m.used_kb(), "not counted yet: what the host reports");
+
+        // Two of the VMs are hosts here: 32 and 48 GiB, using 6 and 10. The third
+        // (12 GiB held) isn't, so it counts at what it holds. A container doesn't count.
+        let guest = |total: u64, used: u64, container: Option<&str>| HostHealth {
+            memory: Some(Memory { total_kb: total * gib, available_kb: (total - used) * gib, ..Default::default() }),
+            container: container.map(Into::into),
+            ..blank()
+        };
+        let (a, b, ct, down) = (guest(32, 6, None), guest(48, 10, None), guest(8, 4, Some("lxc")), HostHealth { memory: None, ..blank() });
+        count_vm_use(&mut m, &[&a, &b, &ct, &down]);
+        assert_eq!(m.vms_used_kb, Some((6 + 10 + 12) * gib));
+        assert_eq!(m.vms_unmeasured, Some(1));
+        assert_eq!(m.load_kb(), (108 - 92 + 28) * gib, "the host's own 16 GiB, plus what the VMs use");
+        assert_eq!(m.used_percent(), 86, "what the host reports stays as it was");
+        assert_eq!(m.display_gb(), "44 / 126 GB");
+        let note = m.vm_note().unwrap();
+        assert!(note.starts_with("3 VMs reserve 92 GB and use 28 GB of it. 1 isn't a host in Yggdrasil"), "{note}");
+        assert!(note.ends_with("The host reports 108 GB in use, counting what its VMs reserve."), "{note}");
+        assert!((crate::history::Sample::of(&HostHealth { memory: Some(m), ..blank() }).mem.unwrap() as i32 - 35).abs() <= 1, "history records what's in use");
+
+        // Never more than the host reports, and no VMs: nothing changes.
+        let greedy = guest(200, 199, None);
+        count_vm_use(&mut m, &[&greedy]);
+        assert_eq!(m.vms_used_kb, Some(92 * gib), "capped at what the VMs hold");
+        let mut plain = Memory { total_kb: 8 * gib, available_kb: 4 * gib, vms: Some(0), vms_kb: Some(0), ..Default::default() };
+        count_vm_use(&mut plain, &[&a]);
+        assert_eq!((plain.vms_used_kb, plain.load_kb(), plain.vm_note()), (None, 4 * gib, None));
     }
 }

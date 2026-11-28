@@ -77,7 +77,18 @@ that apply everywhere:
   in `/proc/zoneinfo`; `null` for containers, which see their host's);
   `zfs_cache_kb` is ZFS's cache above its minimum (`/proc/spl/kstat/zfs/arcstats`),
   which the kernel doesn't count as available but which is given back on
-  demand. In use = total − (available + ZFS cache).
+  demand. What the host reports as used = total − (available + ZFS cache).
+- `memory` on a host running VMs (QEMU/KVM) also has `vms` and `vms_kb`: how
+  many VMs and the memory they hold, which the host counts as used whatever
+  the VMs do with it (their proportional share, `Pss` in
+  `/proc/<pid>/smaps_rollup`, where the check can read it, else `VmRSS`). The
+  service adds `vms_used_kb`, what they actually use: each VM that's a host
+  here (its Runs on names this host) at what its own latest check says it uses,
+  and whatever the VMs hold beyond those guests' size at what it is;
+  `vms_unmeasured` counts the VMs that aren't hosts here. **In use** (the
+  Overview, the Hosts page, the history) = what the host reports − `vms_kb` +
+  `vms_used_kb`, never more than what the host reports. The 80% readings use
+  what the host reports, since memory a VM holds isn't free for anything else.
 
 **`runs`**, key = run number → `RunRecord` (`ygg-core/src/run.rs`)
 
@@ -198,6 +209,12 @@ Exposure lives on the host: the `internet_facing` group, plus `exposed_ports`
 What it runs on lives there too: `runs_on` in its vars, another host's name
 or IP for a VM or container (`"runs_on": "pve.example.lan"`), or a place
 outside the inventory (`"a hosting provider"`). No `runs_on` = its own hardware.
+Monitoring is `monitor` in its vars (`false` = not monitored; no `monitor` =
+monitored), and `monitored_since` (Unix seconds) is when it was last turned
+back on: set by the service, it leaves the host's earlier checks out of the
+figures, since it wasn't being watched. Those checks are kept. An update that
+sends no vars keeps the stored ones, except `monitor`: leaving it out means
+monitored.
 
 **`settings`**, key = name → any JSON:
 
@@ -208,6 +225,7 @@ outside the inventory (`"a hosting provider"`). No `runs_on` = its own hardware.
 | `system_schedules` | The built-in jobs' timings (health checks, vulnerability check) | Schedules page, `yggdrasil schedules system` |
 | `accepted_risks` | Accepted risks: `[{ip \| group \| all, internet_facing?, key, what, reason, accepted_at, expires_at}]`: one of `ip` (one host), `group` or `all: true`; `internet_facing: true` when a group's or every host's covers internet-facing hosts too. Ones from before groups have only `ip` ([Accepted risks](workflows/accepted-risks.md)) | Accept…, `yggdrasil accept` |
 | `devices` | Devices allowed to connect: `[{name, role, key, added_at}]`, `key` as `TYPE BASE64` ([Remote access](remote-access.md)) | `yggdrasil devices` |
+| `memory_load_since` | When this server began counting a VM host's memory by what its VMs use (Unix seconds); history from before counts what they hold, and the Overview says from when | the service, once, at its first start with this version |
 | `fleet_key` | Yggdrasil's own key: `{current: {name, created_at}, previous?}`, `previous` only while a rotation is unfinished. The key itself is a file in the service account's `~/.ssh`; which hosts use it, their `ssh_key` says ([ADR 0006](adr/0006-yggdrasils-own-key-and-new-host-keys.md)) | Status page, `yggdrasil key` |
 
 **`health_history`**, key = (Unix seconds, IP) → `Sample`, written with every
@@ -219,7 +237,8 @@ outside the inventory (`"a hosting provider"`). No `runs_on` = its own hardware.
 
 `up`: the host answered (anything but Unreachable or a failed check); `load`: the
 1-minute load as a % of the CPUs (`null` for containers); `mem`: memory in use,
-%; `disk`: the fullest filesystem not under `/mnt`, %; `cpus` and `mem_mb` weight
+% (a VM host's VMs at what they use; before the `memory_load_since` setting, at
+what they hold); `disk`: the fullest filesystem not under `/mnt`, %; `cpus` and `mem_mb` weight
 the fleet's figures. Time comes first in the key so taking everything older than
 30 days is one range. About 13 hosts × 288 checks a day × 30 days ≈ 110,000 small
 rows (about 10 MB).

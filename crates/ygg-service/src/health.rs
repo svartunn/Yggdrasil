@@ -63,9 +63,13 @@ pub async fn run(state: &Arc<State>, only: &[IpAddr]) -> Result<Vec<HostHealth>>
     results.sort_by_key(|h| h.ip);
 
     let store = state.store.clone();
-    let to_save = results.clone();
-    tokio::task::spawn_blocking(move || to_save.iter().try_for_each(|h| store.put_health(h)))
-        .await??;
+    let results = tokio::task::spawn_blocking(move || -> Result<Vec<HostHealth>> {
+        let mut results = results;
+        count_vm_use(&store, &mut results)?;
+        results.iter().try_for_each(|h| store.put_health(h))?;
+        Ok(results)
+    })
+    .await??;
     // Hosts still on Yggdrasil's old key that answered move to the new one.
     crate::fleet::after_health(state, &results);
     if only.is_empty() {
@@ -103,15 +107,25 @@ pub async fn trends(state: &Arc<State>) -> Result<ygg_core::history::Trends> {
         let hosts = store.hosts()?;
         // Hosts not monitored are still checked and their history kept, but
         // left out of the figures.
-        let watched: std::collections::BTreeSet<std::net::IpAddr> = hosts.iter().filter(|h| h.monitored()).map(|h| h.ip).collect();
-        samples.retain(|(_, ip, _)| watched.contains(ip));
-        hourly.retain(|(_, ip, _)| watched.contains(ip));
+        watched_only(&hosts, &mut samples, &mut hourly);
         let guests = ygg_core::guests(&hosts);
-        Ok(ygg_core::history::trends(&samples, &hourly, now, ygg_core::schedule::local_day_start, &guests))
+        let mut t = ygg_core::history::trends(&samples, &hourly, now, ygg_core::schedule::local_day_start, &guests);
+        t.memory_load_since = store.setting(ygg_core::history::MEMORY_LOAD_SETTING)?;
+        Ok(t)
     })
     .await??;
     *state.trends.lock().unwrap() = Some((now, t.clone()));
     Ok(t)
+}
+
+/// Keeps the checks that count in the figures: monitored hosts', from when
+/// their monitoring was last turned back on (before, they weren't being
+/// watched, and were often off with every check missed). Hours that began
+/// before then are left out whole.
+fn watched_only(hosts: &[Host], samples: &mut Vec<(u64, IpAddr, ygg_core::history::Sample)>, hourly: &mut Vec<(u64, IpAddr, ygg_core::history::Hourly)>) {
+    let since: std::collections::BTreeMap<IpAddr, u64> = hosts.iter().filter(|h| h.monitored()).map(|h| (h.ip, h.monitored_since().unwrap_or(0))).collect();
+    samples.retain(|(at, ip, _)| since.get(ip).is_some_and(|s| at >= s));
+    hourly.retain(|(hour, ip, _)| since.get(ip).is_some_and(|s| hour >= s));
 }
 
 /// Stores a check done elsewhere (health-hosts-fallback.yaml) as if the
@@ -128,9 +142,36 @@ pub async fn record(state: &Arc<State>, ip: IpAddr, report: ProbeReport) -> Resu
     let result = HostHealth::from_probe(ip, now_unix(), prev.as_ref(), &report);
     log_change(&host, prev.as_ref(), &result);
     let store = state.store.clone();
-    let saved = result.clone();
-    tokio::task::spawn_blocking(move || store.put_health(&saved)).await??;
+    let result = tokio::task::spawn_blocking(move || -> Result<HostHealth> {
+        let mut saved = [result];
+        count_vm_use(&store, &mut saved)?;
+        store.put_health(&saved[0])?;
+        let [saved] = saved;
+        Ok(saved)
+    })
+    .await??;
     Ok(result)
+}
+
+/// For each host here running VMs: what its VMs actually use, from those VMs'
+/// latest checks (this round's, else the last stored). A VM is a host whose
+/// Runs on names it.
+fn count_vm_use(store: &ygg_store::Store, results: &mut [HostHealth]) -> Result<()> {
+    if !results.iter().any(|r| r.memory.is_some_and(|m| m.vms.unwrap_or(0) > 0)) {
+        return Ok(());
+    }
+    let hosts = store.hosts()?;
+    let latest: Vec<HostHealth> = results.to_vec();
+    for r in results.iter_mut() {
+        let Some(m) = r.memory.as_mut().filter(|m| m.vms.unwrap_or(0) > 0) else { continue };
+        let guests: Vec<HostHealth> = hosts
+            .iter()
+            .filter(|h| h.ip != r.ip && h.runs_on().and_then(|on| ygg_core::find_host(&hosts, on)).is_some_and(|p| p.ip == r.ip))
+            .filter_map(|h| latest.iter().find(|x| x.ip == h.ip).cloned().map(Ok).or_else(|| store.health(h.ip).transpose()))
+            .collect::<Result<_, _>>()?;
+        ygg_core::health::count_vm_use(m, &guests.iter().collect::<Vec<_>>());
+    }
+    Ok(())
 }
 
 fn log_change(host: &Host, prev: Option<&HostHealth>, now: &HostHealth) {
@@ -198,4 +239,26 @@ fn ssh(host: &Host) -> Command {
     cmd.arg("--").arg(host.ip.to_string()).arg(PROBE);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_turned_back_on_counts_from_then() {
+        use ygg_core::history::{Hourly, Sample};
+        let sample = |up| Sample { up, load: None, mem: None, disk: None, latency_ms: None, cpus: None, mem_mb: None };
+        let (always, back, off): (IpAddr, IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap(), "192.0.2.3".parse().unwrap());
+        let mut hosts = vec![Host::new(always), Host::new(back), Host::new(off)];
+        hosts[1].vars.insert(ygg_core::MONITORED_SINCE.into(), serde_json::json!(1000));
+        hosts[2].set_monitored(false);
+        let mut samples = vec![(500, always, sample(true)), (500, back, sample(false)), (1500, back, sample(true)), (1500, off, sample(true))];
+        let mut hourly = vec![(0, always, Hourly::default()), (0, back, Hourly::default()), (3600, back, Hourly::default())];
+        watched_only(&hosts, &mut samples, &mut hourly);
+        let kept: Vec<(u64, IpAddr)> = samples.iter().map(|(t, ip, _)| (*t, *ip)).collect();
+        assert_eq!(kept, [(500, always), (1500, back)], "before it came back, and hosts not monitored, are left out");
+        let hours: Vec<(u64, IpAddr)> = hourly.iter().map(|(t, ip, _)| (*t, *ip)).collect();
+        assert_eq!(hours, [(0, always), (3600, back)]);
+    }
 }

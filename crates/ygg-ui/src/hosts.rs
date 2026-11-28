@@ -125,7 +125,7 @@ fn load_text(r: &HostHealth) -> Option<String> {
 
 /// Sorts by memory in use.
 fn mem(h: Option<&HostHealth>) -> Option<u64> {
-    h?.memory.map(|m| m.used_kb())
+    h?.memory.map(|m| m.load_kb())
 }
 
 /// The fullest filesystem that counts (not under /mnt): (mount, percent).
@@ -2113,6 +2113,10 @@ fn details(s: &State, k: &Kit) -> El {
     }
     if let Some(m) = r.memory {
         health = health.child(field(k, "Memory", m.display_gb()));
+        // A VM host: what its VMs reserve, what they use, and what it reports.
+        if let Some(note) = m.vm_note() {
+            health = health.child(text(note).font(k.ty.text_small).color(theme::muted()).wrap().key("details-vm-memory"));
+        }
         // Installed vs what Linux can hand out (the firmware and kernel keep the rest).
         if let Some(installed) = m.installed_kb {
             let (a, b) = (ygg_core::health::gb(installed), ygg_core::health::gb(m.total_kb));

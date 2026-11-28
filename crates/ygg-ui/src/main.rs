@@ -2607,6 +2607,46 @@ mod tests {
         assert_eq!(trust, Some(Some(fp)), "trusts the confirmed key, then saves");
     }
 
+    #[test]
+    fn memory_counts_what_vms_use_and_says_what_they_reserve() {
+        use ygg_core::health::Memory;
+        let gib = 1024 * 1024;
+        let (mut s, _rx) = hosts_page_with_222();
+        let (pve, vm): (IpAddr, IpAddr) = ("198.51.100.10".parse().unwrap(), "198.51.100.11".parse().unwrap());
+        let mut host = Host::new(pve);
+        host.name = Some("pve.example.lan".into());
+        let mut guest = Host::new(vm);
+        guest.vars.insert(ygg_core::RUNS_ON.into(), serde_json::json!("pve.example.lan"));
+        s.hosts = vec![host, guest];
+        let mut r = healthy(pve, Status::Ok);
+        r.memory = Some(Memory {
+            total_kb: 126 * gib,
+            available_kb: 18 * gib,
+            vms: Some(3),
+            vms_kb: Some(92 * gib),
+            vms_used_kb: Some(28 * gib),
+            vms_unmeasured: Some(1),
+            ..Default::default()
+        });
+        s.health.insert(pve, r);
+        s.health.insert(vm, healthy(vm, Status::Ok));
+        s.page = Page::Overview;
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 1400.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "44 / 126 GB"), "what's actually in use: {t:?}");
+        assert!(t.iter().any(|t| t.starts_with("Memory counts what VMs actually use. They reserve 92 GB in all") && t.contains("1 VM isn't a host in Yggdrasil")), "{t:?}");
+        assert!(t.iter().any(|t| t.contains("pve's memory 86% in use, counting what its VMs reserve")), "the reading is what the host reports: {t:?}");
+
+        rt.update(|s, _| {
+            s.page = Page::Hosts;
+            s.pick_host("198.51.100.10");
+        });
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t.starts_with("3 VMs reserve 92 GB and use 28 GB of it.")), "the details say how it adds up");
+    }
+
     fn docker_page() -> (State, mpsc::Receiver<Cmd>) {
         use ygg_core::docker::{ComposeProject, Container, Docker, DockerHost};
         let (tx, rx) = mpsc::channel();

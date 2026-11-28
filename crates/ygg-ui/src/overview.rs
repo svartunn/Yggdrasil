@@ -108,8 +108,11 @@ fn near_limits(s: &State) -> Vec<String> {
         if let Some(d) = sample.disk.filter(|d| (80..ygg_core::health::DISK_WARN_PERCENT).contains(d)) {
             near.push((u32::from(d), format!("{who}'s disk {d}% full")));
         }
-        if let Some(m) = sample.mem.filter(|m| *m >= 80) {
-            near.push((u32::from(m), format!("{who}'s memory {m}% in use")));
+        // What the host reports, VMs at what they reserve: that's what can run out.
+        if let Some(mem) = r.memory.filter(|m| m.total_kb > 0 && m.used_percent() >= 80) {
+            let m = mem.used_percent();
+            let vms = if mem.vms_kb.unwrap_or(0) > 0 { ", counting what its VMs reserve" } else { "" };
+            near.push((u32::from(m), format!("{who}'s memory {m}% in use{vms}")));
         }
         if let Some(l) = sample.load.filter(|l| *l >= 80) {
             near.push((l, format!("{who}'s CPU {l}% busy")));
@@ -265,7 +268,10 @@ fn performance(s: &State, k: &Kit) -> El {
     let watched = monitored(s);
     let machines: Vec<&ygg_core::health::HostHealth> = watched.iter().filter(|h| !guests.contains(&h.ip)).filter_map(|h| s.health.get(&h.ip)).collect();
     let (load, cpus) = machines.iter().filter(|h| h.container.is_none()).filter_map(|h| Some((h.load?[0], h.cpus?))).fold((0.0, 0), |(l, c), (load, cpus)| (l + load, c + cpus));
-    let (used, total) = machines.iter().filter_map(|h| h.memory).fold((0u64, 0u64), |(u, t), m| (u + m.used_kb(), t + m.total_kb));
+    // What's actually in use: a VM host's VMs at what they use, not what they hold.
+    let (used, total) = machines.iter().filter_map(|h| h.memory).fold((0u64, 0u64), |(u, t), m| (u + m.load_kb(), t + m.total_kb));
+    let reserved: u64 = machines.iter().filter_map(|h| h.memory?.vms_kb).sum();
+    let unmeasured: u32 = machines.iter().filter_map(|h| h.memory?.vms_unmeasured).sum();
     // Installed RAM, when every machine reports it.
     let installed: Option<u64> = machines.iter().map(|h| h.memory.and_then(|m| m.installed_kb)).sum();
     let mut lat: Vec<u32> = watched.iter().filter_map(|h| s.health.get(&h.ip)?.latency_ms).collect();
@@ -322,6 +328,23 @@ fn performance(s: &State, k: &Kit) -> El {
                 ))
                 .pt(4.0),
         )
+        .child(if reserved == 0 {
+            el()
+        } else {
+            let mut note = format!(
+                "Memory counts what VMs actually use. They reserve {} GB in all, which their hosts count as in use.",
+                ygg_core::health::gb(reserved)
+            );
+            match unmeasured {
+                0 => {}
+                1 => note.push_str(" 1 VM isn't a host in Yggdrasil, so it counts at what it reserves."),
+                n => note.push_str(&format!(" {n} VMs aren't hosts in Yggdrasil, so they count at what they reserve.")),
+            }
+            if let Some(t) = s.trends.memory_load_since.filter(|t| s.trends.hours.first().is_some_and(|h| h.at < *t)) {
+                note.push_str(&format!(" The memory chart counts this way from {}; earlier points count what VMs reserve.", local_time(t)));
+            }
+            text(note).font(k.ty.text_small).color(k.c.text_faint).wrap().key("ov-reserved").pt(2.0)
+        })
         .child(if unset.is_empty() {
             el()
         } else {

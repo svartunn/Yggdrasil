@@ -270,6 +270,21 @@ each host it adds by name and IP.
 | Red | Broken | Unreachable; key refused; host key changed; check failed |
 | Blue | Busy | A run or check is working on it |
 
+**Memory on a host that runs VMs.** The host itself counts all the memory its
+VMs hold as in use, even when they're idle. Yggdrasil shows what's actually in
+use instead: the host's own use plus what each VM uses inside, from that VM's
+own health check. For this, add each VM as a host and set its **Runs on** to
+the host it runs on. A VM that isn't a host in Yggdrasil counts at what it
+holds. The host's details also show what its VMs reserve and what the host
+itself reports. The Overview notes the total the VMs reserve, and its "closest
+to a limit" readings use what each host reports, since memory a VM holds isn't
+free for anything else.
+
+**Monitoring.** Turning **Monitored** off leaves a host out of the Overview's
+figures and alerts; it's still checked. When you turn it back on, its uptime
+counts from that moment: the time it wasn't being watched (often switched off,
+with every check missed) doesn't count against it. Its older checks are kept.
+
 ## Updates, reboots and playbooks
 
 | Task | In the window | On the command line |
@@ -466,7 +481,7 @@ and saves the result. Every record is stored as JSON.
 |---|---|---|---|
 | Inventory | `hosts`, `groups` | Each host's IP (its identity), name, sign-in account, key, groups and Ansible variables; each group's variables. | Until you delete them |
 | Health | `health` | Each host's latest health check: status, uptime, load, memory, disks, latency. | Latest only |
-| | `health_history` | Every check, reduced to a few numbers, for the Overview's charts. | 30 days |
+| | `health_history` | Every check, reduced to a few numbers, for the Overview's charts (a VM host's memory at what its VMs actually use). | 30 days |
 | | `health_hourly` | Older checks summed by host and hour. | 1 year |
 | Runs | `runs`, `run_events` | Every run (what ran, on which hosts, who started it, how each host did) and every line of its log. | In full |
 | Schedules | `schedules` | Your schedules: name, timing, playbooks in order, hosts and groups, last results. | Until you delete them |

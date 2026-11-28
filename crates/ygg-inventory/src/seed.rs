@@ -97,15 +97,17 @@ pub fn import(seed: &Seed, store: &Store) -> Result<ImportReport> {
     let entries = seed.hosts.iter().map(|(ip, h)| (None, ip, h)).chain(
         seed.groups.iter().flat_map(|(g, gs)| gs.hosts.iter().map(move |(ip, h)| (Some(g), ip, h))),
     );
-    let mut hosts: BTreeMap<IpAddr, (Host, bool)> = BTreeMap::new();
+    // Each host with whether it's new and whether it was monitored before.
+    let mut hosts: BTreeMap<IpAddr, (Host, bool, bool)> = BTreeMap::new();
     for (group_name, ip_text, host_seed) in entries {
         let ip: IpAddr = ip_text.parse().map_err(|_| Error::BadIp(ip_text.clone()))?;
-        let (host, _) = match hosts.entry(ip) {
+        let (host, _, _) = match hosts.entry(ip) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
                 let existing = store.host(ip)?;
                 let is_new = existing.is_none();
-                e.insert((existing.unwrap_or_else(|| Host::new(ip)), is_new))
+                let was = existing.as_ref().is_none_or(Host::monitored);
+                e.insert((existing.unwrap_or_else(|| Host::new(ip)), is_new, was))
             }
         };
         apply(seed, &seed.defaults, host, false);
@@ -125,7 +127,9 @@ pub fn import(seed: &Seed, store: &Store) -> Result<ImportReport> {
         report.groups += 1;
     }
 
-    for (host, is_new) in hosts.into_values() {
+    for (mut host, is_new, was) in hosts.into_values() {
+        // Turned back on by the file: its checks count from now.
+        host.note_monitoring(was, ygg_core::health::now_unix());
         if is_new {
             report.hosts_added += 1;
         } else {
@@ -231,6 +235,19 @@ groups:
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(&tmp.path().join("db.redb")).unwrap();
         (tmp, store)
+    }
+
+    #[test]
+    fn a_file_that_turns_monitoring_back_on_records_when() {
+        let (_tmp, store) = store();
+        let mut h = Host::new("198.51.100.42".parse().unwrap());
+        h.set_monitored(false);
+        store.put_host(&h).unwrap();
+        import(&Seed::parse("hosts:\n  198.51.100.42: { name: back }\n").unwrap(), &store).unwrap();
+        assert_eq!(store.host(h.ip).unwrap().unwrap().monitored_since(), None, "still off: the file didn't say");
+        import(&Seed::parse("hosts:\n  198.51.100.42: { monitor: true }\n").unwrap(), &store).unwrap();
+        let back = store.host(h.ip).unwrap().unwrap();
+        assert!(back.monitored() && back.monitored_since().is_some(), "turned back on by the file");
     }
 
     #[test]

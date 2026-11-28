@@ -769,8 +769,13 @@ fn update_host(store: &Store, mut host: Host) -> Result<()> {
         validate_group_name(g).map_err(anyhow::Error::msg)?;
     }
     if host.vars.is_empty() {
-        host.vars = existing.vars;
+        host.vars = existing.vars.clone();
+        // Except monitoring: no `monitor` means monitored, so an update that
+        // turned it back on (leaving no variables at all) is taken at its word.
+        host.vars.remove(ygg_core::MONITOR);
     }
+    // Turned back on: its checks count from now (the earlier ones are kept).
+    host.note_monitoring(existing.monitored(), ygg_core::health::now_unix());
     Ok(store.put_host(&host)?)
 }
 
@@ -1088,6 +1093,32 @@ mod tests {
         assert!(old_client.starts_with("protocol mismatch") && old_client.contains("Close it and open it again"));
         let old_service = mismatch_message(PROTOCOL_VERSION + 1);
         assert!(old_service.contains("systemctl restart yggdrasild"));
+    }
+
+    #[test]
+    fn turning_monitoring_back_on_records_when() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("db.redb")).unwrap();
+        let mut h = Host::new("198.51.100.61".parse().unwrap());
+        h.set_monitored(false);
+        store.put_host(&h).unwrap();
+
+        let mut renamed = h.clone();
+        renamed.name = Some("off.example.lan".into());
+        update_host(&store, renamed).unwrap();
+        assert_eq!(store.host(h.ip).unwrap().unwrap().monitored_since(), None, "still off");
+
+        let before = ygg_core::health::now_unix();
+        let mut on = store.host(h.ip).unwrap().unwrap();
+        on.set_monitored(true);
+        update_host(&store, on).unwrap();
+        let since = store.host(h.ip).unwrap().unwrap().monitored_since().expect("turned back on: recorded");
+        assert!(since >= before);
+
+        let mut again = store.host(h.ip).unwrap().unwrap();
+        again.name = Some("on.example.lan".into());
+        update_host(&store, again).unwrap();
+        assert_eq!(store.host(h.ip).unwrap().unwrap().monitored_since(), Some(since), "other changes keep it");
     }
 
     #[test]

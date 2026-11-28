@@ -2045,6 +2045,9 @@ fn show_health(host: &Host, r: Option<&HostHealth>) -> Result<()> {
     }
     if let Some(m) = r.memory {
         out!("  memory     {} used", m.display_gb());
+        if let Some(note) = m.vm_note() {
+            out!("             {note}");
+        }
     }
     if r.filesystems.is_empty() {
         return Ok(());
