@@ -1,0 +1,57 @@
+---
+# First-time setup for a new server.
+#
+# Logs in with a password you type at the prompt (never stored), installs your
+# SSH public key, confirms that key login works, and runs the host's first ABOM
+# scan. After this, normal runs use the key and no password is needed.
+#
+#   1. Add the host:        yggdrasil inventory add <ip> --name <name>   (asks who it logs in as)
+#   2. Accept its host key: ssh <user>@<ip>   (check the fingerprint, then Ctrl-C at the password prompt)
+#   3. Run:                 yggdrasil run first-time-server-setup -l <ip or name> -e ssh_key=<key name> -k
+#
+# The key is one of yours in ~/.ssh, by name (`homelab` means ~/.ssh/homelab.pub);
+# without one it stops and lists them. Nothing about your setup is assumed.
+#
+# -k asks for the SSH password. If the login user isn't root and a task needs
+# sudo, add -K to be asked for the sudo password too.
+#
+# Safe to re-run: every step only changes something if it's missing.
+
+- name: First-time setup
+  hosts: all
+  gather_facts: false
+
+  vars:
+    # The window's Playbooks page: this one logs in with a typed password.
+    yggdrasil_form:
+      password: true
+      fields:
+        - name: ssh_key
+          label: Key
+          type: ssh_key
+          required: true
+          help: Which of your keys to install; Yggdrasil logs in with it from then on.
+      vars_help:
+        - name: ssh_access_pubkey_file
+          help: Instead of a key name, the public key's full path.
+        - name: ssh_access_users
+          help: 'Accounts that get it, as JSON: {"ssh_access_users": ["root", "admin"]} (the login user).'
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the new server(s) with -l <ip or name>"
+        quiet: true
+      run_once: true
+
+  roles:
+    - ssh_access
+    # Add more first-time setup roles here (base packages, users, hardening, ...).
+
+  post_tasks:
+    # Now that key login works: the first look at what's on it (kernel,
+    # packages, ports, security settings, Docker), shown on the ABOM page.
+    - name: First ABOM scan
+      ansible.builtin.include_role:
+        name: abom_scan

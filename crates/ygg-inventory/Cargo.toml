@@ -1,0 +1,21 @@
+[package]
+name = "ygg-inventory"
+description = "Inventory import and Ansible dynamic-inventory output for Yggdrasil"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ygg-core.workspace = true
+ygg-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

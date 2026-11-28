@@ -1,0 +1,1187 @@
+//! Unix socket server: one task per connection, one JSON line per request.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tracing::{debug, info, warn};
+use ygg_core::run::{RunEvent, RunId};
+use ygg_core::{Host, validate_group_name};
+use ygg_inventory::{Seed, dynamic_inventory, host_vars, import};
+use ygg_inventory::seed::export;
+use ygg_core::schedule::{Schedule, ScheduleId};
+use ygg_ipc::{Access, Envelope, ImportSummary, MAX_LINE, PROTOCOL_VERSION, Request, Response, ScheduleView, SystemScheduleView, role_allows};
+use ygg_core::device::Role;
+use ygg_store::Store;
+
+use crate::{State, devices, fleet, health, hostkeys, playbooks, runner};
+
+/// Who's on the other end of a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Peer {
+    /// A process on this machine running as the service's own user (the CLI on
+    /// the server, Ansible's inventory lookups, playbook callbacks): anything goes.
+    Local,
+    /// A device through `yggdrasil bridge`, as the device list says.
+    Device { name: String, role: Role },
+}
+
+impl Peer {
+    fn allows(&self, access: Access) -> bool {
+        match self {
+            Peer::Local => true,
+            Peer::Device { role, .. } => role_allows(*role, access),
+        }
+    }
+
+    pub fn device(&self) -> Option<&str> {
+        match self {
+            Peer::Local => None,
+            Peer::Device { name, .. } => Some(name),
+        }
+    }
+
+    /// Why a request was turned down, in words.
+    fn refusal(&self, access: Access) -> String {
+        let Peer::Device { name, role } = self else { return "not allowed".into() };
+        match access {
+            Access::ServerOnly => "that can only be done on the server itself".into(),
+            Access::Admin => format!("{name} is {} {}: that needs an admin device", article(*role), role.label()),
+            Access::Operate => format!("{name} is {} {}: that needs an operator or admin device", article(*role), role.label()),
+            Access::Read => "not allowed".into(),
+        }
+    }
+}
+
+fn article(r: Role) -> &'static str {
+    if r == Role::Operator || r == Role::Admin { "an" } else { "a" }
+}
+
+/// Resolves when `peer` (a device) is revoked or its role changes, so its
+/// connection closes and the next one gets what the list now says. Missed
+/// news (a lagging receiver) closes it too: fail closed.
+async fn revoked(rx: &mut tokio::sync::broadcast::Receiver<String>, peer: &Peer) {
+    let Peer::Device { name, .. } = peer else { return std::future::pending().await };
+    loop {
+        match rx.recv().await {
+            Ok(n) if &n == name => return,
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// The request's name, for the log ("StartRun"), without its contents.
+fn op_name(req: &Request) -> String {
+    let full = format!("{req:?}");
+    full.split([' ', '(', '{']).next().unwrap_or("?").to_owned()
+}
+
+pub fn bind(socket: &Path) -> Result<UnixListener> {
+    if socket.exists() {
+        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            bail!("another yggdrasild is already listening on {}", socket.display());
+        }
+        fs::remove_file(socket).with_context(|| format!("removing stale {}", socket.display()))?;
+    }
+    let listener =
+        UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+pub async fn serve(listener: UnixListener, state: Arc<State>) -> Result<()> {
+    let me = rustix::process::getuid().as_raw();
+    loop {
+        let (stream, _) = listener.accept().await?;
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == me => {}
+            Ok(cred) => {
+                warn!(uid = cred.uid(), "rejected connection from another user");
+                continue;
+            }
+            Err(e) => {
+                warn!("rejected connection without peer credentials: {e}");
+                continue;
+            }
+        }
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = connection(stream, state).await {
+                debug!("connection ended: {e:#}");
+            }
+        });
+    }
+}
+
+async fn connection(stream: UnixStream, state: Arc<State>) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    let mut peer = Peer::Local;
+    let mut first = true;
+    let mut news = state.revoked.subscribe();
+    loop {
+        let mut line = Vec::new();
+        let n = {
+            let mut limited = (&mut reader).take(MAX_LINE as u64 + 1);
+            tokio::select! {
+                n = limited.read_until(b'\n', &mut line) => n?,
+                () = revoked(&mut news, &peer) => return Ok(()),
+            }
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        if line.last() != Some(&b'\n') {
+            bail!("request too long or truncated");
+        }
+        let is_first = std::mem::replace(&mut first, false);
+
+        let env = match serde_json::from_slice::<Envelope>(&line) {
+            Err(e) => {
+                send(&mut write, &Response::Error(format!("bad request: {e}"))).await?;
+                continue;
+            }
+            Ok(env) if env.v != PROTOCOL_VERSION => {
+                send(&mut write, &Response::Error(mismatch_message(env.v))).await?;
+                continue;
+            }
+            Ok(env) => env,
+        };
+
+        // The bridge's greeting, and only as the very first line: from then on
+        // this connection is the device its key belongs to. Anything else ends it.
+        if let Request::Hello { key } = &env.req {
+            if !is_first || peer != Peer::Local {
+                send(&mut write, &Response::Error("the greeting only comes first".into())).await?;
+                return Ok(());
+            }
+            let key = key.clone();
+            match blocking(&state, move |s| devices::by_key(s, &key)).await {
+                Ok(Some(d)) => {
+                    debug!(device = %d.name, role = d.role.label(), "device connected");
+                    peer = Peer::Device { name: d.name.clone(), role: d.role };
+                    send(&mut write, &Response::Hello { device: d.name, role: d.role }).await?;
+                    continue;
+                }
+                Ok(None) => {
+                    warn!("a key that isn't a device tried to connect");
+                    send(&mut write, &Response::Error("this key isn't a device here. On the server: yggdrasil devices add <name> --role viewer|operator|admin --key \"<its .pub>\"".into())).await?;
+                }
+                Err(e) => send(&mut write, &Response::Error(format!("{e:#}"))).await?,
+            }
+            return Ok(());
+        }
+
+        let access = env.req.access();
+        if !peer.allows(access) {
+            warn!(device = peer.device().unwrap_or("?"), op = %op_name(&env.req), "refused");
+            send(&mut write, &Response::Error(peer.refusal(access))).await?;
+            continue;
+        }
+        if let Some(device) = peer.device()
+            && matches!(access, Access::Operate | Access::Admin)
+        {
+            info!(device, op = %op_name(&env.req), "device request");
+        }
+
+        match env.req {
+            // The one streaming request: many responses, so it writes its own.
+            Request::FollowRun { id } => {
+                tokio::select! {
+                    r = follow(&state, id, &mut write) => r?,
+                    () = revoked(&mut news, &peer) => return Ok(()),
+                }
+            }
+            req => {
+                let response = tokio::select! {
+                    r = handle(&state, &peer, req) => with_accepted(&state, r).await,
+                    () = revoked(&mut news, &peer) => return Ok(()),
+                };
+                send(&mut write, &response).await?;
+            }
+        }
+    }
+}
+
+/// Applies the accepted risks to what's handed out: health, vulnerabilities,
+/// ABOM summaries and Docker images, however they were asked for (a list, a
+/// check, a scan). What's stored is never changed, so an acceptance that's
+/// taken back or runs out shows the alert again at once.
+async fn with_accepted(state: &Arc<State>, mut r: Response) -> Response {
+    if !matches!(r, Response::Health(_) | Response::Vulns(_) | Response::AbomList(_) | Response::Docker(_)) {
+        return r;
+    }
+    // Group and every-host acceptances go by each host's groups and exposure.
+    let (all, hosts) = match blocking(state, |s| Ok((accepted_list(s), s.hosts()?))).await {
+        Ok(both) => both,
+        Err(e) => return Response::Error(format!("reading the accepted risks: {e:#}")),
+    };
+    let acc = ygg_core::accept::Accepted::new(&all, ygg_core::health::now_unix(), &hosts);
+    if acc.is_empty() {
+        return r;
+    }
+    match &mut r {
+        Response::Health(list) => list.iter_mut().for_each(|h| ygg_core::accept::apply_health(h, &acc)),
+        Response::Vulns(list) => list.iter_mut().for_each(|v| ygg_core::accept::apply_vulns(v, &acc)),
+        Response::AbomList(list) => list.iter_mut().for_each(|a| ygg_core::accept::apply_abom(a, &acc)),
+        Response::Docker(list) => list.iter_mut().for_each(|d| ygg_core::accept::apply_docker(d, &acc)),
+        _ => {}
+    }
+    r
+}
+
+/// On a server (`YGG_AUTHORIZED_KEYS` set), keeps the account's `authorized_keys`
+/// matching the device list; elsewhere there's nothing to keep.
+fn keep_authorized_keys(list: &[ygg_core::device::Device], socket: &Path) -> Result<()> {
+    if let Some(file) = devices::authorized_keys_file() {
+        devices::sync_authorized_keys(&file, list, &devices::bridge_command(socket)?)?;
+    }
+    Ok(())
+}
+
+/// Every accepted risk (none when nothing's been accepted).
+pub fn accepted_list(s: &Store) -> Vec<ygg_core::accept::Acceptance> {
+    s.setting(ygg_core::accept::SETTING).ok().flatten().unwrap_or_default()
+}
+
+/// Says which side is out of date and what fixes it. Clients recognise the
+/// "protocol mismatch" prefix.
+pub fn mismatch_message(client: u32) -> String {
+    if client < PROTOCOL_VERSION {
+        format!(
+            "protocol mismatch: this program is older than the service (it speaks v{client}, the service v{PROTOCOL_VERSION}). \
+             Close it and open it again; if that doesn't help, reinstall it."
+        )
+    } else {
+        format!(
+            "protocol mismatch: the service is older than this program (it speaks v{PROTOCOL_VERSION}, this program v{client}). \
+             Update the server's yggdrasil packages (dnf upgrade), then restart it: systemctl restart yggdrasild."
+        )
+    }
+}
+
+async fn send(write: &mut (impl AsyncWriteExt + Unpin), response: &Response) -> Result<()> {
+    let mut out = serde_json::to_vec(response)?;
+    out.push(b'\n');
+    write.write_all(&out).await?;
+    Ok(())
+}
+
+/// Replays a run's events and, if it's still going, streams the rest.
+/// Always ends with a `Finished` event (or an error).
+async fn follow(state: &Arc<State>, id: RunId, write: &mut (impl AsyncWriteExt + Unpin)) -> Result<()> {
+    if let Some(live) = state.runner.get(id) {
+        let (backlog, mut rx) = live.subscribe();
+        drop(live);
+        for ev in backlog {
+            let done = matches!(ev, RunEvent::Finished { .. });
+            send(write, &Response::RunEvent(ev)).await?;
+            if done {
+                return Ok(());
+            }
+        }
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(ev, RunEvent::Finished { .. });
+            send(write, &Response::RunEvent(ev)).await?;
+            if done {
+                return Ok(());
+            }
+        }
+        // Channel closed without a Finished; fall through to the stored record.
+    }
+
+    let (record, events) = blocking(state, move |s| Ok((s.run(id)?, s.run_events(id)?))).await?;
+    let Some(record) = record else {
+        return send(write, &Response::Error(format!("no run #{id}"))).await;
+    };
+    for ev in events {
+        send(write, &Response::RunEvent(ev)).await?;
+    }
+    send(write, &Response::RunEvent(RunEvent::Finished { record })).await
+}
+
+/// Runs a synchronous store operation off the async threads.
+async fn blocking<T, F>(state: &State, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T> + Send + 'static,
+{
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || f(&store)).await?
+}
+
+async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
+    let result: Result<Response> = async {
+        Ok(match req {
+            Request::Ping => Response::Pong {
+                version: env!("CARGO_PKG_VERSION").into(),
+                protocol: PROTOCOL_VERSION,
+                build: ygg_core::BUILD_ID.into(),
+            },
+            Request::Hosts => Response::Hosts(blocking(state, |s| Ok(s.hosts()?)).await?),
+            Request::Host { ip } => Response::Host(blocking(state, move |s| Ok(s.host(ip)?)).await?),
+            Request::AddHost { host } => {
+                if let Some(k) = &host.ssh_key {
+                    devices::check_key_path(k)?;
+                }
+                blocking(state, move |s| add_host(s, &host)).await?;
+                // Which hosts count may have changed.
+                *state.trends.lock().unwrap() = None;
+                Response::Done
+            }
+            Request::UpdateHost { host } => {
+                if let Some(k) = &host.ssh_key {
+                    devices::check_key_path(k)?;
+                }
+                let ip = host.ip;
+                blocking(state, move |s| update_host(s, host)).await?;
+                // Monitor and Runs on change what the Overview's figures count.
+                *state.trends.lock().unwrap() = None;
+                // A change of exposure re-ranks its vulnerabilities (no new scan needed).
+                let st = state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::vulns::refresh(&st, Some(vec![ip]), false, &crate::vulns::quiet).await {
+                        tracing::warn!("vulnerability refresh after editing {ip}: {e:#}");
+                    }
+                });
+                Response::Done
+            }
+            Request::SetName { ip, name } => {
+                blocking(state, move |s| {
+                    let mut host = s.host(ip)?.with_context(|| format!("no host {ip}"))?;
+                    host.name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+                    Ok(s.put_host(&host)?)
+                })
+                .await?;
+                Response::Done
+            }
+            Request::RemoveHost { ip } => {
+                *state.trends.lock().unwrap() = None;
+                Response::Removed(
+                    blocking(state, move |s| {
+                        // Its own accepted risks go with it (a group's stay for the group).
+                        let mut all = accepted_list(s);
+                        let own = ygg_core::accept::Scope::Host(ip);
+                        if all.iter().any(|a| a.scope == own) {
+                            all.retain(|a| a.scope != own);
+                            s.put_setting(ygg_core::accept::SETTING, &all)?;
+                        }
+                        Ok(s.remove_host(ip)?)
+                    })
+                    .await?,
+                )
+            }
+            Request::ImportSeed { yaml } => {
+                let r = blocking(state, move |s| Ok(import(&Seed::parse(&yaml)?, s)?)).await?;
+                Response::Imported(ImportSummary {
+                    added: r.hosts_added,
+                    updated: r.hosts_updated,
+                    groups: r.groups,
+                    unnamed: r.unnamed,
+                })
+            }
+            Request::ExportSeed => {
+                let when = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+                let yaml = blocking(state, move |s| Ok(export(&s.hosts()?, &s.groups()?).to_yaml(&when)?)).await?;
+                Response::Json(serde_json::Value::String(yaml))
+            }
+            Request::AnsibleList => Response::Json(
+                blocking(state, |s| Ok(dynamic_inventory(&s.hosts()?, &s.groups()?))).await?,
+            ),
+            Request::AnsibleHost { host } => {
+                let vars = match host.parse() {
+                    Ok(ip) => blocking(state, move |s| Ok(s.host(ip)?)).await?.map(|h| host_vars(&h)),
+                    Err(_) => None,
+                };
+                Response::Json(vars.unwrap_or_else(|| serde_json::json!({})))
+            }
+            Request::Health => Response::Health(blocking(state, |s| Ok(s.health_all()?)).await?),
+            Request::HealthCheck { ip, ips } => Response::Health(health::run(state, &ip.into_iter().chain(ips).collect::<Vec<_>>()).await?),
+            Request::HealthReport { ip, report } => Response::Health(vec![health::record(state, ip, report).await?]),
+            Request::StartRun(start) => Response::RunStarted(runner::start_as(state, start, None, peer.device().map(str::to_owned)).await?),
+            Request::FollowRun { .. } => unreachable!("handled in connection()"),
+            Request::CancelRun { id } => {
+                let live = state
+                    .runner
+                    .get(id)
+                    .with_context(|| format!("run #{id} isn't running"))?;
+                live.cancel();
+                Response::Done
+            }
+            Request::Runs { limit } => {
+                Response::Runs(blocking(state, move |s| Ok(s.runs(limit.clamp(1, 1000))?)).await?)
+            }
+            Request::Run { id } => Response::Run(blocking(state, move |s| Ok(s.run(id)?)).await?),
+            Request::Playbooks => {
+                let dirs = playbooks::all(&playbook_dirs(state).await?);
+                Response::Playbooks(
+                    tokio::task::spawn_blocking(move || {
+                        let mut found = playbooks::find(&dirs);
+                        for p in &mut found {
+                            p.builtin = playbooks::is_builtin(&p.path);
+                        }
+                        found
+                    })
+                    .await?,
+                )
+            }
+            Request::PlaybookDirs => Response::PlaybookDirs(playbook_dirs(state).await?),
+            Request::ReadPlaybook { path } => {
+                let dirs = playbooks::all(&playbook_dirs(state).await?);
+                Response::PlaybookText(tokio::task::spawn_blocking(move || playbooks::read(&dirs, &path)).await??)
+            }
+            Request::SavePlaybook { path, text, force } => {
+                if playbooks::is_builtin(&path) {
+                    bail!("{} comes with Yggdrasil, so it can't be changed here: copy it into your own playbook folder to make a version of your own", path.display());
+                }
+                let dirs = playbook_dirs(state).await?;
+                let (saved, problems) = tokio::task::spawn_blocking(move || -> Result<(bool, Vec<String>)> {
+                    let real = playbooks::editable(&dirs, &path)?;
+                    let problems = playbooks::check(&real, &text);
+                    if problems.is_empty() || force {
+                        playbooks::save(&real, &text)?;
+                        tracing::info!(path = %real.display(), forced = !problems.is_empty(), "playbook edited");
+                        Ok((true, problems))
+                    } else {
+                        Ok((false, problems))
+                    }
+                })
+                .await??;
+                Response::PlaybookSaved { saved, problems }
+            }
+            Request::CreatePlaybook { name, text } => {
+                let file = ygg_core::playbook_file_name(&name).map_err(anyhow::Error::msg)?;
+                let dirs = playbook_dirs(state).await?;
+                let made = tokio::task::spawn_blocking(move || playbooks::create(&dirs, &file, &text)).await??;
+                if let Ok(path) = &made {
+                    tracing::info!(path = %path.display(), "playbook created");
+                }
+                let (path, problems) = match made {
+                    Ok(path) => (Some(path), Vec::new()),
+                    Err(problems) => (None, problems),
+                };
+                Response::PlaybookCreated { path, problems }
+            }
+            Request::DeletePlaybook { path } => {
+                if playbooks::is_builtin(&path) {
+                    bail!("{} comes with Yggdrasil, so it can't be deleted", path.display());
+                }
+                let dirs = playbook_dirs(state).await?;
+                let gone = blocking(state, move |s| {
+                    let real = playbooks::editable(&dirs, &path)?;
+                    // A schedule runs it by its path: deleting it would break the schedule.
+                    let using: Vec<String> = s
+                        .schedules()?
+                        .into_iter()
+                        .filter(|v| v.steps.iter().any(|p| *p == real || *p == path || std::fs::canonicalize(p).is_ok_and(|p| p == real)))
+                        .map(|v| v.name)
+                        .collect();
+                    if !using.is_empty() {
+                        bail!("the schedule{} {} {} it: take it out of {} first", if using.len() == 1 { "" } else { "s" }, using.join(", "), if using.len() == 1 { "runs" } else { "run" }, if using.len() == 1 { "it" } else { "them" });
+                    }
+                    playbooks::delete(&dirs, &path)
+                })
+                .await?;
+                tracing::info!(path = %gone.display(), "playbook deleted");
+                Response::Done
+            }
+            Request::AppStatus => Response::AppStatus(Box::new(crate::status::collect(state).await?)),
+            Request::AbomList => Response::AbomList(blocking(state, |s| Ok(s.abom_summaries()?)).await?),
+            Request::AbomHost { ip } => {
+                Response::Abom(blocking(state, move |s| Ok(s.abom(ip)?)).await?.map(Box::new))
+            }
+            Request::AbomScan { ip, parent } => {
+                let list = crate::abom::scan(state, ip.map(|ip| vec![ip]), parent).await?;
+                // Hosts whose packages changed (updates installed) get checked again, in the background.
+                let st = state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::vulns::refresh(&st, ip.map(|ip| vec![ip]), false, &crate::vulns::quiet).await {
+                        tracing::warn!("vulnerability refresh after a scan: {e:#}");
+                    }
+                });
+                Response::AbomList(list)
+            }
+            Request::Trends => Response::Trends(Box::new(crate::health::trends(state).await?)),
+            Request::Vulns => Response::Vulns(blocking(state, |s| Ok(s.vulns_all()?)).await?),
+            Request::AppBom => Response::AppBom(Box::new(crate::vulns::app_bom(state).await)),
+            Request::Setup => Response::Setup(setup_info(state).await?),
+            Request::SystemSchedules => {
+                let st = state.clone();
+                let (timings, last_vuln) = blocking(state, |s| {
+                    Ok((crate::schedules::system_timings(s), s.vulns_all()?.iter().map(|v| v.checked_at).max()))
+                })
+                .await?;
+                let now = ygg_core::health::now_unix();
+                let last_health = st.last_health_round.load(std::sync::atomic::Ordering::Relaxed);
+                let running = st.scheduler.system_running.lock().unwrap().clone();
+                Response::SystemSchedules(
+                    ygg_core::schedule::SystemJob::ALL
+                        .iter()
+                        .map(|&job| {
+                            let timing = timings.get(job).clone();
+                            SystemScheduleView {
+                                job,
+                                next_fire: if timing.enabled { ygg_core::schedule::next_fire(&timing.cron, now).ok().flatten() } else { None },
+                                last_ran: match job {
+                                    ygg_core::schedule::SystemJob::Health => (last_health > 0).then_some(last_health),
+                                    ygg_core::schedule::SystemJob::Vulns => last_vuln,
+                                },
+                                running: running.contains(&job),
+                                timing,
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            Request::SaveSystemSchedule { job, mut timing } => {
+                timing.cron = timing.cron.split_whitespace().collect::<Vec<_>>().join(" ");
+                ygg_core::schedule::parse_cron(&timing.cron).map_err(anyhow::Error::msg)?;
+                blocking(state, move |s| {
+                    let mut all = crate::schedules::system_timings(s);
+                    all.set(job, timing);
+                    Ok(s.put_setting(ygg_core::schedule::SYSTEM_SETTING, &all)?)
+                })
+                .await?;
+                state.scheduler.system_changed.notify_waiters();
+                Response::Done
+            }
+            Request::SearchRuns { text } => Response::RunIds(blocking(state, move |s| Ok(s.search_runs(&text)?)).await?),
+            Request::SaveSetup { defaults } => {
+                if let Some(u) = &defaults.login_user {
+                    anyhow::ensure!(!u.trim().is_empty() && !u.contains(char::is_whitespace), "`{u}` isn't a user name");
+                }
+                for g in &defaults.groups {
+                    ygg_core::validate_group_name(g).map_err(anyhow::Error::msg)?;
+                }
+                for n in &defaults.networks {
+                    ygg_core::setup::parse_cidr(n).map_err(anyhow::Error::msg)?;
+                }
+                blocking(state, move |s| Ok(s.put_setting(ygg_core::setup::SETTING, &defaults)?)).await?;
+                Response::Done
+            }
+            Request::VulnCheck { ip, ips } => Response::Vulns(crate::vulns::check(state, ygg_core::run::scan_hosts(ip, &ips)).await?),
+            Request::Docker => Response::Docker(blocking(state, |s| Ok(s.docker_hosts()?)).await?),
+            Request::ForgetCompose { ip, project } => {
+                let _guard = state.abom_lock.lock().await;
+                let p = project.clone();
+                if !blocking(state, move |s| Ok(s.forget_compose(ip, &p)?)).await? {
+                    anyhow::bail!("{project} on {ip} still has containers (or isn't known)");
+                }
+                Response::Done
+            }
+            Request::DockerImages { ip, checks } => {
+                // Same lock as scans, so a scan can't overwrite this with older data.
+                let _guard = state.abom_lock.lock().await;
+                let now = ygg_core::health::now_unix();
+                if !blocking(state, move |s| Ok(s.put_image_checks(ip, checks, now)?)).await? {
+                    anyhow::bail!("no Docker data for {ip} yet; scan it first: yggdrasil abom scan {ip}");
+                }
+                Response::Done
+            }
+            Request::Schedules => {
+                let list = blocking(state, |s| Ok(s.schedules()?)).await?;
+                let now = ygg_core::health::now_unix();
+                Response::Schedules(
+                    list.into_iter()
+                        .map(|schedule| ScheduleView {
+                            next_fire: if schedule.enabled {
+                                ygg_core::schedule::next_fire(&schedule.cron, now).ok().flatten()
+                            } else {
+                                None
+                            },
+                            running: state.scheduler.is_firing(schedule.id),
+                            schedule,
+                        })
+                        .collect(),
+                )
+            }
+            Request::SaveSchedule { schedule } => {
+                let id = blocking(state, move |s| save_schedule(s, schedule)).await?;
+                state.scheduler.changed.notify_one();
+                Response::ScheduleSaved(id)
+            }
+            Request::DeleteSchedule { id } => {
+                if !blocking(state, move |s| Ok(s.delete_schedule(id)?)).await? {
+                    bail!("no schedule {id}");
+                }
+                state.scheduler.changed.notify_one();
+                Response::Done
+            }
+            Request::RunScheduleNow { id } => {
+                if state.scheduler.is_firing(id) {
+                    bail!("it's still running from last time");
+                }
+                if blocking(state, move |s| Ok(s.schedule(id)?)).await?.is_none() {
+                    bail!("no schedule {id}");
+                }
+                let st = state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::schedules::fire(&st, id).await {
+                        tracing::warn!(schedule = id, "{e:#}");
+                    }
+                });
+                Response::Done
+            }
+            Request::Accepted => Response::Accepted(blocking(state, |s| Ok(accepted_list(s))).await?),
+            Request::Hello { .. } => bail!("the greeting only comes first"),
+            Request::WhoAmI => Response::Me {
+                device: peer.device().map(str::to_owned),
+                role: match peer {
+                    Peer::Local => Role::Admin,
+                    Peer::Device { role, .. } => *role,
+                },
+            },
+            Request::SshKeys => Response::SshKeys(tokio::task::spawn_blocking(devices::ssh_keys).await??),
+            Request::Devices => Response::Devices(blocking(state, devices::list).await?),
+            Request::AddDevice { name, role, key } => {
+                let socket = state.paths.socket.clone();
+                let list = blocking(state, move |s| {
+                    let list = devices::add(s, &name, role, &key, ygg_core::health::now_unix())?;
+                    info!(device = %name, role = role.label(), "device added");
+                    keep_authorized_keys(&list, &socket)?;
+                    Ok(list)
+                })
+                .await?;
+                Response::Devices(list)
+            }
+            Request::SetDeviceRole { name, role } => {
+                let (socket, n) = (state.paths.socket.clone(), name.clone());
+                let list = blocking(state, move |s| {
+                    let list = devices::set_role(s, &n, role)?;
+                    keep_authorized_keys(&list, &socket)?;
+                    Ok(list)
+                })
+                .await?;
+                info!(device = %name, role = role.label(), by = peer.device().unwrap_or("the server"), "device role changed");
+                // Its open connections close; the next ones get the new role.
+                let _ = state.revoked.send(name);
+                Response::Devices(list)
+            }
+            Request::RemoveDevice { name } => {
+                let (socket, n) = (state.paths.socket.clone(), name.clone());
+                let list = blocking(state, move |s| {
+                    let list = devices::remove(s, &n)?;
+                    keep_authorized_keys(&list, &socket)?;
+                    Ok(list)
+                })
+                .await?;
+                info!(device = %name, by = peer.device().unwrap_or("the server"), "device removed");
+                let _ = state.revoked.send(name);
+                Response::Devices(list)
+            }
+            Request::FleetKey => Response::FleetKey(fleet::status(state).await?),
+            Request::MakeFleetKey => Response::FleetKey(fleet::make(state).await?),
+            Request::InstallFleetKey { ips, password, via } => {
+                Response::RunStarted(fleet::install(state, ips, password, via, peer.device().map(str::to_owned)).await?)
+            }
+            Request::RotateFleetKey => Response::RunStarted(fleet::rotate(state, peer.device().map(str::to_owned)).await?),
+            Request::ScanHostKey { ip } => Response::HostKeys(hostkeys::scan(ip).await?),
+            Request::TrustHostKey { ip, fingerprint } => {
+                let scan = hostkeys::trust(state, ip, &fingerprint).await?;
+                info!(%ip, by = peer.device().unwrap_or("the server"), "host key trusted");
+                Response::HostKeys(scan)
+            }
+            Request::Accept { scope, key, what, reason, days, internet_facing } => {
+                use ygg_core::accept::Scope;
+                ygg_core::accept::validate(&key).map_err(anyhow::Error::msg)?;
+                ygg_core::accept::validate_scope(&scope, &key).map_err(anyhow::Error::msg)?;
+                let what = what.trim().to_owned();
+                anyhow::ensure!(!what.is_empty() && what.len() <= 300 && !what.contains(char::is_control), "say what's accepted in a line (up to 300 characters)");
+                let reason = reason.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+                if let Some(r) = &reason {
+                    anyhow::ensure!(r.chars().count() <= ygg_core::accept::REASON_MAX, "the reason is longer than {} characters", ygg_core::accept::REASON_MAX);
+                }
+                anyhow::ensure!(days.is_none_or(|d| (1..=3650).contains(&d)), "accept it for 1 to 3650 days, or until revoked");
+                // Only a group's or every host's can take in internet-facing hosts.
+                let internet_facing = internet_facing && !matches!(scope, Scope::Host(_));
+                let by = peer.device().unwrap_or("the server").to_owned();
+                let list = blocking(state, move |s| {
+                    match &scope {
+                        Scope::Host(ip) => anyhow::ensure!(s.host(*ip)?.is_some(), "{ip} isn't in the inventory"),
+                        // A typo would accept nothing, quietly.
+                        Scope::Group(g) => anyhow::ensure!(s.hosts()?.iter().any(|h| h.groups.contains(g)), "no host is in a group called {g}"),
+                        Scope::All => {}
+                    }
+                    let now = ygg_core::health::now_unix();
+                    let mut all = accepted_list(s);
+                    all.retain(|a| !(a.scope == scope && a.key == key));
+                    tracing::info!(scope = %scope.describe(), key = %key, ?days, internet_facing, %by, "risk accepted");
+                    all.push(ygg_core::accept::Acceptance {
+                        scope,
+                        internet_facing,
+                        key,
+                        what,
+                        reason,
+                        accepted_at: now,
+                        expires_at: days.map(|d| now + u64::from(d) * 86_400),
+                    });
+                    s.put_setting(ygg_core::accept::SETTING, &all)?;
+                    Ok(all)
+                })
+                .await?;
+                Response::Accepted(list)
+            }
+            Request::Unaccept { scope, key } => {
+                let by = peer.device().unwrap_or("the server").to_owned();
+                let list = blocking(state, move |s| {
+                    let mut all = accepted_list(s);
+                    let before = all.len();
+                    all.retain(|a| !(a.scope == scope && a.key == key));
+                    anyhow::ensure!(all.len() < before, "nothing accepted as {key} for {}", scope.describe());
+                    tracing::info!(scope = %scope.describe(), key = %key, %by, "accepted risk revoked");
+                    s.put_setting(ygg_core::accept::SETTING, &all)?;
+                    Ok(all)
+                })
+                .await?;
+                Response::Accepted(list)
+            }
+            Request::SetPlaybookDirs { dirs } => {
+                if let Some(bad) = dirs.iter().find(|d| !d.is_absolute()) {
+                    bail!("playbook directory must be an absolute path: {}", bad.display());
+                }
+                blocking(state, move |s| Ok(s.put_setting(playbooks::DIRS_SETTING, &dirs)?)).await?;
+                Response::Done
+            }
+        })
+    }
+    .await;
+    result.unwrap_or_else(|e| Response::Error(format!("{e:#}")))
+}
+
+/// Your playbook folders (Yggdrasil's own aren't among them: `playbooks::all` adds those).
+async fn playbook_dirs(state: &Arc<State>) -> Result<Vec<PathBuf>> {
+    blocking(state, |s| Ok(playbooks::own(s.setting(playbooks::DIRS_SETTING)?))).await
+}
+
+/// Replaces a host's details. The IP is the identity, so it must already exist;
+/// changing an IP is a new host. Variables set elsewhere (e.g. the seed file)
+/// are kept unless the update brings its own.
+fn update_host(store: &Store, mut host: Host) -> Result<()> {
+    let Some(existing) = store.host(host.ip)? else {
+        bail!("no host {}; a new IP is added as a new host", host.ip);
+    };
+    for g in &host.groups {
+        validate_group_name(g).map_err(anyhow::Error::msg)?;
+    }
+    if host.vars.is_empty() {
+        host.vars = existing.vars;
+    }
+    Ok(store.put_host(&host)?)
+}
+
+/// Checks a schedule and saves it. Hosts named directly must be manageable
+/// unattended; group members that aren't are skipped when it fires instead.
+fn save_schedule(store: &Store, mut s: Schedule) -> Result<ScheduleId> {
+    s.name = s.name.trim().to_owned();
+    s.cron = s.cron.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.name.is_empty() {
+        bail!("Enter a name for this schedule.");
+    }
+    ygg_core::schedule::parse_cron(&s.cron).map_err(anyhow::Error::msg)?;
+    if s.steps.is_empty() {
+        bail!("Pick at least one playbook to run.");
+    }
+    for step in &s.steps {
+        if !step.is_file() {
+            bail!("No such playbook: {}", step.display());
+        }
+    }
+    if s.hosts.is_empty() && s.groups.is_empty() {
+        bail!("Pick at least one host or group.");
+    }
+    let hosts = store.hosts()?;
+    let health = store.health_all()?;
+    for ip in &s.hosts {
+        let h = hosts.iter().find(|h| &h.ip == ip).with_context(|| format!("No host {ip}."))?;
+        if let Err(why) = ygg_core::schedule::unattended(h, health.iter().find(|r| r.ip == *ip)) {
+            bail!("{h} can't run on a schedule: {why}.");
+        }
+    }
+    for g in &s.groups {
+        if !hosts.iter().any(|h| h.groups.contains(g)) {
+            bail!("No hosts are in the group \"{g}\".");
+        }
+    }
+    // Keep the run history; the window only edits the definition.
+    if s.id != 0
+        && let Some(old) = store.schedule(s.id)?
+    {
+        s.last_fired = old.last_fired;
+        s.last_runs = old.last_runs;
+        s.last_status = old.last_status;
+        s.last_skipped = old.last_skipped;
+    }
+    Ok(store.put_schedule(&s)?)
+}
+
+fn add_host(store: &Store, host: &Host) -> Result<()> {
+    if store.host(host.ip)?.is_some() {
+        bail!("host {} already exists", host.ip);
+    }
+    for g in &host.groups {
+        validate_group_name(g).map_err(anyhow::Error::msg)?;
+    }
+    Ok(store.put_host(host)?)
+}
+
+/// Saved defaults, plus what this machine can tell: the networks it's on
+/// (from `ip -o addr`), its own addresses, and who the service runs as.
+async fn setup_info(state: &Arc<State>) -> Result<ygg_core::setup::SetupInfo> {
+    let defaults = blocking(state, |s| Ok(s.setting::<ygg_core::setup::SetupDefaults>(ygg_core::setup::SETTING)?)).await?.unwrap_or_default();
+    let out = tokio::process::Command::new("ip").args(["-o", "addr", "show", "scope", "global"]).output().await;
+    let (mut networks, mut own) = (Vec::new(), Vec::new());
+    if let Ok(o) = out {
+        // "2: enp9s0    inet 192.0.2.100/24 brd … scope global …"
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let Some(i) = f.iter().position(|w| *w == "inet" || *w == "inet6") else { continue };
+            let Some((addr, len)) = f.get(i + 1).and_then(|a| a.split_once('/')) else { continue };
+            let (Ok(ip), Ok(len)) = (addr.parse::<std::net::IpAddr>(), len.parse::<u8>()) else { continue };
+            own.push(ip);
+            let net = ygg_core::setup::network_of(ip, len);
+            if !networks.contains(&net) {
+                networks.push(net);
+            }
+        }
+    }
+    Ok(ygg_core::setup::SetupInfo {
+        defaults,
+        networks,
+        own_addresses: own,
+        local_user: std::env::var("USER").unwrap_or_default(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every settings key (any `…SETTING: &str = "…"` in the crates) is in
+    /// docs/data.md's table, so the docs can't fall behind.
+    #[test]
+    fn every_setting_is_documented() {
+        fn sources(dir: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() && p.file_name().is_some_and(|n| n != "target") {
+                    sources(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(std::fs::read_to_string(&p).unwrap());
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        sources(crates, &mut files);
+        let keys: Vec<String> = files
+            .iter()
+            .flat_map(|f| f.lines())
+            .filter(|l| l.trim_start().starts_with("pub const") || l.trim_start().starts_with("const"))
+            .filter(|l| l.contains("SETTING: &str = \""))
+            .filter_map(|l| l.split('"').nth(1).map(str::to_owned))
+            .collect();
+        assert!(keys.len() >= 5, "found the settings: {keys:?}");
+        let doc = include_str!("../../../docs/data.md");
+        let missing: Vec<&String> = keys.iter().filter(|k| !doc.contains(&format!("| `{k}` |"))).collect();
+        assert!(missing.is_empty(), "settings missing from docs/data.md: {missing:?}");
+    }
+    use std::path::PathBuf;
+    use tokio::io::AsyncBufReadExt;
+
+    /// A real service on a temporary socket, with a viewer and an operator device.
+    async fn service() -> (tempfile::TempDir, PathBuf, Arc<State>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("db.redb")).unwrap();
+        devices::add(&store, "laptop", Role::Viewer, VIEWER_KEY, 1).unwrap();
+        devices::add(&store, "desktop", Role::Operator, OPERATOR_KEY, 1).unwrap();
+        let socket = tmp.path().join("ygg.sock");
+        let state = Arc::new(State {
+            store: Arc::new(store),
+            health_lock: Default::default(),
+            runner: Default::default(),
+            paths: ygg_core::paths::Paths {
+                treeroot: tmp.path().join("treeroot"),
+                saplings: tmp.path().join("saplings"),
+                database: tmp.path().join("db.redb"),
+                socket: socket.clone(),
+            },
+            started_at: 0,
+            last_health_round: Default::default(),
+            ansible: Default::default(),
+            scheduler: Default::default(),
+            abom_lock: Default::default(),
+            vuln_lock: Default::default(),
+            trends: Default::default(),
+            revoked: tokio::sync::broadcast::channel(16).0,
+            fleet_lock: Default::default(),
+            fleet_tried: Default::default(),
+            known_hosts_lock: Default::default(),
+        });
+        let listener = bind(&socket).unwrap();
+        tokio::spawn(serve(listener, state.clone()));
+        (tmp, socket, state)
+    }
+
+    const VIEWER_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGwNdHnI7wKxDKcuK3T3nKt8m9yL0sMrAXRr2Nc8ZdYr";
+    const OPERATOR_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEwNdHnI7wKxDKcuK3T3nKt8m9yL0sMrAXRr2Nc8ZdYs";
+
+    struct Conn {
+        r: BufReader<tokio::net::unix::OwnedReadHalf>,
+        w: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    impl Conn {
+        async fn open(socket: &Path) -> Conn {
+            let (r, w) = UnixStream::connect(socket).await.unwrap().into_split();
+            Conn { r: BufReader::new(r), w }
+        }
+
+        /// Sends one request; the answer, or `None` when the service hangs up.
+        async fn ask(&mut self, req: Request) -> Option<Response> {
+            let mut line = serde_json::to_vec(&Envelope { v: PROTOCOL_VERSION, req }).unwrap();
+            line.push(b'\n');
+            if self.w.write_all(&line).await.is_err() {
+                return None;
+            }
+            self.next().await
+        }
+
+        async fn next(&mut self) -> Option<Response> {
+            let mut buf = String::new();
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), self.r.read_line(&mut buf)).await.expect("an answer in time").ok()?;
+            (n > 0).then(|| serde_json::from_str(&buf).unwrap())
+        }
+
+        /// A connection that greets as the device with this key, as the bridge does.
+        async fn device(socket: &Path, key: &str) -> (Conn, Option<Response>) {
+            let mut c = Conn::open(socket).await;
+            let hello = c.ask(Request::Hello { key: key.into() }).await;
+            (c, hello)
+        }
+    }
+
+    fn refused(r: Option<Response>) -> String {
+        match r {
+            Some(Response::Error(e)) => e,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_itself_may_do_anything() {
+        let (_tmp, socket, _state) = service().await;
+        let mut c = Conn::open(&socket).await;
+        assert!(matches!(c.ask(Request::WhoAmI).await, Some(Response::Me { device: None, role: Role::Admin })));
+        assert!(matches!(c.ask(Request::Devices).await, Some(Response::Devices(d)) if d.len() == 2));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_is_turned_away() {
+        let (_tmp, socket, _state) = service().await;
+        let stranger = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA0NdHnI7wKxDKcuK3T3nKt8m9yL0sMrAXRr2Nc8ZdYr";
+        let (mut c, hello) = Conn::device(&socket, stranger).await;
+        assert!(refused(hello).contains("isn't a device"));
+        assert!(c.ask(Request::Hosts).await.is_none(), "and the connection is closed");
+    }
+
+    #[tokio::test]
+    async fn a_viewer_reads_but_changes_nothing() {
+        let (_tmp, socket, _state) = service().await;
+        let (mut c, hello) = Conn::device(&socket, VIEWER_KEY).await;
+        assert!(matches!(hello, Some(Response::Hello { ref device, role: Role::Viewer }) if device == "laptop"));
+        assert!(matches!(c.ask(Request::WhoAmI).await, Some(Response::Me { device: Some(ref d), role: Role::Viewer }) if d == "laptop"));
+        assert!(matches!(c.ask(Request::Hosts).await, Some(Response::Hosts(_))));
+        assert!(refused(c.ask(Request::CancelRun { id: 9 }).await).contains("laptop is a viewer: that needs an operator"));
+        assert!(refused(c.ask(Request::ExportSeed).await).contains("needs an admin"));
+        let report = Request::DockerImages { ip: "192.0.2.1".parse().unwrap(), checks: vec![] };
+        assert!(refused(c.ask(report).await).contains("only be done on the server itself"), "devices can't forge callbacks");
+        assert!(refused(c.ask(Request::AddDevice { name: "x".into(), role: Role::Admin, key: OPERATOR_KEY.into() }).await).contains("server itself"));
+        assert!(matches!(c.ask(Request::Hosts).await, Some(Response::Hosts(_))), "a refusal leaves the connection usable");
+        // Yggdrasil's key: anyone may see it; only an admin makes, places or
+        // rotates it, or trusts a host's key.
+        assert!(matches!(c.ask(Request::FleetKey).await, Some(Response::FleetKey(_))));
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        for req in [
+            Request::MakeFleetKey,
+            Request::RotateFleetKey,
+            Request::InstallFleetKey { ips: vec![ip], password: None, via: None },
+            Request::ScanHostKey { ip },
+            Request::TrustHostKey { ip, fingerprint: "SHA256:x".into() },
+        ] {
+            assert!(refused(c.ask(req).await).contains("needs an admin"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_operates_but_doesnt_administer() {
+        let (_tmp, socket, _state) = service().await;
+        let (mut c, _) = Conn::device(&socket, OPERATOR_KEY).await;
+        // Past the role check: the service answers about the run itself.
+        assert!(refused(c.ask(Request::CancelRun { id: 9 }).await).contains("run #9 isn't running"));
+        assert!(refused(c.ask(Request::SetName { ip: "192.0.2.1".parse().unwrap(), name: None }).await).contains("needs an admin"));
+        assert!(refused(c.ask(Request::RotateFleetKey).await).contains("needs an admin"));
+    }
+
+    #[tokio::test]
+    async fn risks_are_accepted_for_a_group_or_every_host_but_host_problems_per_host() {
+        use ygg_core::accept::Scope;
+        let (_tmp, socket, _state) = service().await;
+        let mut c = Conn::open(&socket).await;
+        let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        let mut host = Host::new(ip);
+        host.groups.insert("lan".into());
+        assert!(matches!(c.ask(Request::AddHost { host }).await, Some(Response::Done)));
+        let accept = |scope: Scope, key: &str| Request::Accept {
+            scope,
+            key: key.into(),
+            what: "something".into(),
+            reason: None,
+            days: Some(30),
+            internet_facing: true,
+        };
+        let Some(Response::Accepted(list)) = c.ask(accept(Scope::Group("lan".into()), "vuln:CVE-2026-1")).await else { panic!("accepted for lan") };
+        assert_eq!((list[0].scope.clone(), list[0].internet_facing), (Scope::Group("lan".into()), true));
+        assert!(refused(c.ask(accept(Scope::Group("lna".into()), "vuln:CVE-2026-1")).await).contains("no host is in a group called lna"));
+        assert!(refused(c.ask(accept(Scope::All, "health:unreachable")).await).contains("one host at a time"));
+        // Taken in for one host, internet_facing means nothing.
+        let Some(Response::Accepted(list)) = c.ask(accept(Scope::Host(ip), "health:unreachable")).await else { panic!("accepted on the host") };
+        assert!(list.iter().any(|a| a.scope == Scope::Host(ip) && !a.internet_facing));
+        // Removing the host takes its own with it; the group's stays.
+        assert!(matches!(c.ask(Request::RemoveHost { ip }).await, Some(Response::Removed(true))));
+        let Some(Response::Accepted(list)) = c.ask(Request::Accepted).await else { panic!("the list") };
+        assert_eq!(list.len(), 1);
+        assert!(matches!(c.ask(Request::Unaccept { scope: Scope::Group("lan".into()), key: "vuln:CVE-2026-1".into() }).await, Some(Response::Accepted(l)) if l.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_device_cannot_greet_twice_or_rename_itself() {
+        let (_tmp, socket, _state) = service().await;
+        let (mut c, _) = Conn::device(&socket, VIEWER_KEY).await;
+        assert!(refused(c.ask(Request::Hello { key: OPERATOR_KEY.into() }).await).contains("only comes first"));
+        assert!(c.ask(Request::Hosts).await.is_none(), "trying ends the connection");
+        // Nor can a local connection greet after it has asked something.
+        let mut local = Conn::open(&socket).await;
+        local.ask(Request::Ping).await.unwrap();
+        assert!(refused(local.ask(Request::Hello { key: VIEWER_KEY.into() }).await).contains("only comes first"));
+    }
+
+    #[tokio::test]
+    async fn removing_a_device_closes_its_open_connections() {
+        let (_tmp, socket, _state) = service().await;
+        let (mut laptop, _) = Conn::device(&socket, VIEWER_KEY).await;
+        assert!(laptop.ask(Request::Hosts).await.is_some());
+        let mut server = Conn::open(&socket).await;
+        assert!(matches!(server.ask(Request::RemoveDevice { name: "laptop".into() }).await, Some(Response::Devices(d)) if d.len() == 1));
+        assert!(laptop.next().await.is_none(), "the laptop's open connection was closed");
+        let (_, hello) = Conn::device(&socket, VIEWER_KEY).await;
+        assert!(refused(hello).contains("isn't a device"), "and it can't come back");
+    }
+
+    #[test]
+    fn mismatch_says_which_side_to_fix() {
+        let old_client = mismatch_message(PROTOCOL_VERSION - 1);
+        assert!(old_client.starts_with("protocol mismatch") && old_client.contains("Close it and open it again"));
+        let old_service = mismatch_message(PROTOCOL_VERSION + 1);
+        assert!(old_service.contains("systemctl restart yggdrasild"));
+    }
+
+    #[test]
+    fn update_keeps_ip_and_vars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("db.redb")).unwrap();
+        let mut h = Host::new("198.51.100.60".parse().unwrap());
+        h.vars.insert("http_port".into(), serde_json::json!(8080));
+        store.put_host(&h).unwrap();
+
+        let mut changed = Host::new(h.ip);
+        changed.name = Some("nas.example.com".into());
+        changed.groups.insert("storage".into());
+        update_host(&store, changed).unwrap();
+        let saved = store.host(h.ip).unwrap().unwrap();
+        assert_eq!(saved.name.as_deref(), Some("nas.example.com"));
+        assert_eq!(saved.vars["http_port"], 8080, "existing variables are kept");
+
+        assert!(update_host(&store, Host::new("10.9.9.9".parse().unwrap())).is_err(), "unknown IPs aren't created");
+        let mut bad = Host::new(h.ip);
+        bad.groups.insert("not-valid".into());
+        assert!(update_host(&store, bad).is_err(), "group names are checked");
+    }
+
+    #[test]
+    fn schedules_only_take_hosts_that_need_no_password() {
+        use ygg_core::health::{HostHealth, Privilege, Status};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("db.redb")).unwrap();
+        let playbook = tmp.path().join("install-available-updates.yaml");
+        std::fs::write(&playbook, "- hosts: all\n  tasks: []\n").unwrap();
+
+        let add = |ip: &str, user: &str, privilege: Option<Privilege>| {
+            let mut h = Host::new(ip.parse().unwrap());
+            h.ansible_user = Some(user.into());
+            h.groups.insert("lan".into());
+            store.put_host(&h).unwrap();
+            store
+                .put_health(&HostHealth {
+                    ip: h.ip,
+                    status: Status::Ok,
+                    detail: None,
+                    checked_at: 1,
+                    last_seen: Some(1),
+                    latency_ms: None,
+                    uptime_secs: None,
+                    load: None,
+                    cpus: None,
+                    container: None,
+                    memory: None,
+                    privilege,
+                    filesystems: vec![],
+                    accepted: None,
+                })
+                .unwrap();
+        };
+        add("198.51.100.110", "root", Some(Privilege::Root));
+        add("198.51.100.200", "ops", Some(Privilege::NeedsPassword));
+
+        let good = Schedule {
+            id: 0,
+            name: " Sunday updates ".into(),
+            description: String::new(),
+            cron: "0  4 * * 0".into(),
+            enabled: true,
+            steps: vec![playbook.clone()],
+            hosts: ["198.51.100.110".parse().unwrap()].into(),
+            groups: Default::default(),
+            last_fired: None,
+            last_runs: vec![],
+            last_status: None,
+            last_skipped: vec![],
+        };
+        let err = |s: Schedule| save_schedule(&store, s).unwrap_err().to_string();
+
+        assert!(err(Schedule { name: "  ".into(), ..good.clone() }).contains("name"));
+        assert!(err(Schedule { cron: "0 4 * *".into(), ..good.clone() }).contains("5 fields"));
+        assert!(err(Schedule { steps: vec![], ..good.clone() }).contains("playbook"));
+        assert!(err(Schedule { steps: vec!["/nope.yml".into()], ..good.clone() }).contains("No such playbook"));
+        assert!(err(Schedule { hosts: Default::default(), ..good.clone() }).contains("host or group"));
+        let proxmox = err(Schedule { hosts: ["198.51.100.200".parse().unwrap()].into(), ..good.clone() });
+        assert!(proxmox.contains("Needs a sudo password"), "{proxmox}");
+        assert!(err(Schedule { hosts: Default::default(), groups: ["dmz".into()].into(), ..good.clone() }).contains("dmz"));
+
+        // A group containing proxmox is fine: proxmox is skipped when it fires.
+        let id = save_schedule(&store, Schedule { hosts: Default::default(), groups: ["lan".into()].into(), ..good.clone() }).unwrap();
+        let saved = store.schedule(id).unwrap().unwrap();
+        assert_eq!((saved.name.as_str(), saved.cron.as_str()), ("Sunday updates", "0 4 * * 0"), "tidied up");
+
+        // Editing keeps its history.
+        let mut fired = saved.clone();
+        fired.last_runs = vec![7];
+        store.put_schedule(&fired).unwrap();
+        save_schedule(&store, Schedule { name: "Renamed".into(), last_runs: vec![], ..saved }).unwrap();
+        assert_eq!(store.schedule(id).unwrap().unwrap().last_runs, [7]);
+    }
+}

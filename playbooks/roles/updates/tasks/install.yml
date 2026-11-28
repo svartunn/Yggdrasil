@@ -1,0 +1,56 @@
+---
+# Checks, installs everything pending, and reports whether a reboot is needed.
+# Never reboots by itself.
+
+- name: Check for updates
+  ansible.builtin.include_tasks: list.yml
+
+- name: Report what will be installed
+  ansible.builtin.debug:
+    msg: >-
+      {{ updates_list | length }} update(s) to install{{ ': ' ~ (updates_list | join(', ')) if updates_list else '' }}
+
+# dist-upgrade within the installed release: what Proxmox requires, and it lets
+# Ubuntu/Debian take new dependencies instead of holding packages back.
+- name: Install updates (apt)
+  ansible.builtin.apt:
+    upgrade: dist
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: ansible_facts.os_family == "Debian" and updates_list | length > 0
+
+- name: Install updates (dnf)
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+  when: ansible_facts.os_family == "RedHat" and updates_list | length > 0
+
+- name: Check whether a reboot is needed (apt)
+  ansible.builtin.stat:
+    path: /var/run/reboot-required
+  register: _reboot_flag
+  when: ansible_facts.os_family == "Debian"
+
+# Exit 1 means a reboot is needed, 0 means it isn't; anything else, we can't tell.
+- name: Check whether a reboot is needed (dnf)
+  ansible.builtin.command: dnf needs-restarting -r
+  register: _needs_restarting
+  changed_when: false
+  failed_when: false
+  check_mode: false  # read-only
+  when: ansible_facts.os_family == "RedHat"
+
+# "yes", "no" or "unknown", for this report and for playbooks that act on it.
+- name: Work out whether a reboot is needed
+  ansible.builtin.set_fact:
+    updates_reboot_needed: >-
+      {{
+        ('yes' if _reboot_flag.stat.exists | default(false) else 'no') if ansible_facts.os_family == 'Debian' else
+        ('yes' if _needs_restarting.rc | default(-1) == 1 else 'no' if _needs_restarting.rc | default(-1) == 0 else 'unknown')
+      }}
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Installed ' ~ (updates_list | length) ~ ' update(s).' if updates_list else 'Already up to date.' }}
+      Reboot needed: {{ updates_reboot_needed }}

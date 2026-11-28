@@ -1,0 +1,28 @@
+---
+# Reboots the host(s) and waits until they're reachable again.
+#
+#   yggdrasil run reboot-and-wait-for-hosts -l 192.0.2.10
+#   yggdrasil run reboot-and-wait-for-hosts -l 192.0.2.22 -K   # sudo user: asks for the sudo password
+
+- name: Reboot
+  hosts: all
+  gather_facts: false
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the host(s) to reboot with -l <names, groups or IPs>"
+        quiet: true
+      run_once: true
+
+  tasks:
+    - name: Reboot and wait for the host to come back
+      ansible.builtin.reboot:
+        msg: "Reboot requested from Yggdrasil"
+        reboot_timeout: 900
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "Back up after the reboot."

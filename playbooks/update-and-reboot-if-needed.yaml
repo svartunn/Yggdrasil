@@ -1,0 +1,77 @@
+---
+# The whole update routine for a host:
+#   1. check for updates
+#   2. install them, if there are any
+#   3. reboot if the updates need it, or if it's been up longer than
+#      `reboot_after_days` (14 by default)
+#
+#   yggdrasil run update-and-reboot-if-needed -l 192.0.2.10
+#   yggdrasil run update-and-reboot-if-needed -l lan --check            # dry run: what would happen
+#   yggdrasil run update-and-reboot-if-needed -l lan -e reboot_after_days=30
+#
+# Good on a schedule: hosts rebooted here all go down and come back together.
+
+- name: Full update
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    reboot_after_days: 14
+    # The Playbooks page lists these under Extra variables (Ansible ignores it).
+    yggdrasil_form:
+      vars_help:
+        - { name: reboot_after_days, help: "Also reboot hosts up longer than this many days (14)." }
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the host(s) to update with -l <names, groups or IPs>"
+        quiet: true
+      run_once: true
+
+  tasks:
+    # Checks first and installs only if something is pending; records
+    # `updates_list` and `updates_reboot_needed` (yes / no / unknown).
+    - name: Check for and install updates
+      ansible.builtin.include_role:
+        name: updates
+        tasks_from: install
+
+    - name: Read how long it's been up
+      ansible.builtin.command: cat /proc/uptime
+      register: _uptime
+      changed_when: false
+      check_mode: false  # read-only
+
+    - name: Decide whether to reboot
+      ansible.builtin.set_fact:
+        _up_days: "{{ (_uptime.stdout.split()[0] | float / 86400) | round(1) }}"
+        _reboot_reason: >-
+          {{
+            'the updates need it' if updates_reboot_needed == 'yes' else
+            ('it has been up ' ~ ((_uptime.stdout.split()[0] | float / 86400) | round(1)) ~ ' days')
+              if (_uptime.stdout.split()[0] | float) > (reboot_after_days | float) * 86400 else
+            ''
+          }}
+
+    - name: Reboot and wait for the host to come back
+      ansible.builtin.reboot:
+        msg: "Reboot after updates, from Yggdrasil"
+        reboot_timeout: 900
+      when: _reboot_reason | length > 0
+
+    # Built as a list and joined, so the report is one line.
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ _report | select | join(' ') }}"
+      vars:
+        _report:
+          - "{{ 'Dry run, nothing was changed.' if ansible_check_mode else '' }}"
+          - >-
+            {{ (('Would install ' if ansible_check_mode else 'Installed ') ~ (updates_list | length) ~ ' update(s).')
+               if updates_list else 'No updates were waiting.' }}
+          - >-
+            {{ (('Would reboot: ' if ansible_check_mode else 'Rebooted: ') ~ _reboot_reason ~ '.')
+               if _reboot_reason | length > 0 else ('No reboot needed (up ' ~ _up_days ~ ' days).') }}

@@ -1,0 +1,44 @@
+# From the yggdrasil-server package. To change it, use `systemctl edit yggdrasild`.
+[Unit]
+Description=Yggdrasil homelab manager
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=yggdrasil
+Group=yggdrasil
+ExecStart=/usr/bin/yggdrasild
+Restart=on-failure
+RestartSec=5
+# Where it keeps everything; yggdrasil-admin reads the same file.
+EnvironmentFile=/usr/lib/yggdrasil/server.env
+Environment=RUST_LOG=info
+RuntimeDirectory=yggdrasil
+RuntimeDirectoryMode=0700
+StateDirectory=yggdrasil
+StateDirectoryMode=0700
+UMask=0077
+# Locked down: it needs its own folder, the network and ssh, nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

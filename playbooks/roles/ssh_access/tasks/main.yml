@@ -1,0 +1,77 @@
+---
+- name: Which key to install
+  ansible.builtin.assert:
+    that: ssh_access_pubkey_file is defined or (ssh_key | default('') | length > 0)
+    fail_msg: >-
+      Say which key to install: -e ssh_key=<name>, one of yours:
+      {{ lookup('ansible.builtin.fileglob', lookup('ansible.builtin.env', 'HOME') ~ '/.ssh/*.pub', wantlist=True)
+         | map('basename') | map('regex_replace', '\.pub$', '') | join(', ') | default('(none in ~/.ssh)', true) }}
+    quiet: true
+  run_once: true
+
+- name: Use the key you named
+  ansible.builtin.set_fact:
+    ssh_access_pubkey_file: >-
+      {{ ssh_key if '/' in ssh_key
+         else lookup('ansible.builtin.env', 'HOME') ~ '/.ssh/' ~ (ssh_key | regex_replace('\.pub$', '')) ~ '.pub' }}
+  when: ssh_access_pubkey_file is not defined
+
+- name: Read the public key
+  ansible.builtin.set_fact:
+    ssh_access_pubkey: "{{ lookup('ansible.builtin.file', ssh_access_pubkey_file) | trim }}"
+
+- name: Look up remote accounts
+  ansible.builtin.getent:
+    database: passwd
+
+- name: Check the target accounts exist
+  ansible.builtin.assert:
+    that: item in ansible_facts.getent_passwd
+    fail_msg: "User {{ item }} doesn't exist on {{ inventory_hostname }}"
+    quiet: true
+  loop: "{{ ssh_access_users }}"
+
+- name: Create ~/.ssh
+  ansible.builtin.file:
+    path: "{{ ansible_facts.getent_passwd[item][4] }}/.ssh"
+    state: directory
+    owner: "{{ item }}"
+    group: "{{ ansible_facts.getent_passwd[item][2] }}"
+    mode: "0700"
+  loop: "{{ ssh_access_users }}"
+  become: "{{ item != (ansible_user | default('root')) }}"
+
+- name: Authorize the key
+  ansible.builtin.lineinfile:
+    path: "{{ ansible_facts.getent_passwd[item][4] }}/.ssh/authorized_keys"
+    line: "{{ ssh_access_pubkey }}"
+    create: true
+    owner: "{{ item }}"
+    group: "{{ ansible_facts.getent_passwd[item][2] }}"
+    mode: "0600"
+  loop: "{{ ssh_access_users }}"
+  become: "{{ item != (ansible_user | default('root')) }}"
+
+- name: Confirm key login works (no password allowed)
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - PasswordAuthentication=no
+      - -o
+      - StrictHostKeyChecking=yes
+      - -o
+      - ConnectTimeout=10
+      - -i
+      - "{{ ssh_access_private_key_file }}"
+      - -l
+      - "{{ item }}"
+      - "{{ inventory_hostname }}"
+      - "true"
+  loop: "{{ ssh_access_users }}"
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false  # read-only, so it's useful in --check runs too

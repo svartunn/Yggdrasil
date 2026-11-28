@@ -1,0 +1,57 @@
+---
+- name: List Compose projects
+  ansible.builtin.command:
+    argv: [docker, compose, ls, --all, --format, json]
+  register: _docker_update_ls
+  changed_when: false
+  check_mode: false
+
+# A project with nothing running (stopped, or taken down) is left alone.
+- name: Pick the projects with something running
+  ansible.builtin.set_fact:
+    _docker_update_projects: >-
+      {{ _docker_update_ls.stdout | from_json
+         | selectattr('Status', 'search', 'running')
+         | rejectattr('Name', 'in', docker_update_skip)
+         | list }}
+    _docker_update_idle: >-
+      {{ _docker_update_ls.stdout | from_json
+         | rejectattr('Status', 'search', 'running')
+         | map(attribute='Name') | list }}
+    _docker_update_updated: []
+    _docker_update_current: []
+    _docker_update_failed: []
+
+- name: Update each project
+  ansible.builtin.include_tasks: project.yml
+  loop: "{{ _docker_update_projects }}"
+  loop_control:
+    loop_var: _project
+    label: "{{ _project.Name }}"
+
+- name: Remove the old images
+  ansible.builtin.command:
+    argv: [docker, image, prune, --force]
+  register: _docker_update_prune
+  changed_when: "'Total reclaimed space: 0B' not in _docker_update_prune.stdout"
+  when: docker_update_prune and _docker_update_updated | length > 0
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ [
+        ('Check mode, nothing pulled or recreated. Would pull and recreate whatever changed in: '
+          ~ (_docker_update_would | default([]) | join('; ')) ~ '.') if ansible_check_mode else '',
+        ('Updated: ' ~ (_docker_update_updated | join('; ')) ~ '.') if _docker_update_updated else '',
+        ('Already up to date: ' ~ (_docker_update_current | join(', ')) ~ '.') if _docker_update_current else '',
+        ('Left alone (nothing running): ' ~ (_docker_update_idle | join(', ')) ~ '.') if _docker_update_idle else '',
+        ('Skipped by docker_update_skip: ' ~ (docker_update_skip | join(', ')) ~ '.') if docker_update_skip else '',
+        ('Failed: ' ~ (_docker_update_failed | join(', ')) ~ '.') if _docker_update_failed else '',
+        ((_docker_update_prune.stdout_lines | default([]) | select('search', 'reclaimed') | first | default(''))
+          if _docker_update_prune is changed else ''),
+      ] | select | join(' ') | default('No Compose projects running.', true) }}
+
+- name: Fail if a project couldn't be updated
+  ansible.builtin.fail:
+    msg: "Couldn't update {{ _docker_update_failed | join(', ') }}; the log above says why. The others were updated."
+  when: _docker_update_failed | length > 0

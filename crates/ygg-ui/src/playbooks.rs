@@ -1,0 +1,717 @@
+//! Playbooks: the ones found in the playbook directories, and a form to run one.
+
+use std::borrow::Cow;
+
+use rune::{El, ScrollSpec, col, row, text};
+use rune::TextEdit;
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Select, SelectAppearance, Switch, Table, TableColumn, TextArea, TextInput};
+use ygg_core::run::{RunKind, RunOptions};
+use ygg_ipc::{Password, PlaybookInfo, StartRun};
+
+use crate::data::Cmd;
+use crate::{PageView, State, rows, theme};
+
+fn name(p: &PlaybookInfo) -> String {
+    p.path.file_stem().map_or_else(|| p.path.display().to_string(), |s| s.to_string_lossy().into_owned())
+}
+
+/// The playbook editor: the file's text, and how saving went. Also writes a
+/// new playbook, which has a name instead of a file until it's created.
+pub struct Editor {
+    pub path: std::path::PathBuf,
+    /// A new playbook: what to call it (its file name comes from it).
+    pub name: Option<TextEdit>,
+    pub text: TextEdit,
+    /// As opened, to know whether anything changed.
+    pub original: String,
+    /// Waiting for the check (and save).
+    pub saving: bool,
+    /// The check found these and nothing was saved: keep editing or save anyway.
+    pub problems: Option<Vec<String>>,
+    /// Cancel was pressed with changes: press again to throw them away.
+    pub confirm_discard: bool,
+}
+
+impl Editor {
+    pub fn new(path: std::path::PathBuf, text: String) -> Self {
+        let mut edit = TextEdit::new(text.clone());
+        edit.focused = true;
+        Editor { path, name: None, text: edit, original: text, saving: false, problems: None, confirm_discard: false }
+    }
+
+    /// A new playbook: a name and its text, both empty.
+    pub fn create() -> Self {
+        let mut name = TextEdit::new("");
+        name.focused = true;
+        Editor {
+            path: std::path::PathBuf::new(),
+            name: Some(name),
+            text: TextEdit::new(""),
+            original: String::new(),
+            saving: false,
+            problems: None,
+            confirm_discard: false,
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.text.text != self.original || self.name.as_ref().is_some_and(|n| !n.text.trim().is_empty())
+    }
+
+    /// A new one has a name that makes a file name, and some text.
+    fn ready(&self) -> bool {
+        self.name.as_ref().is_none_or(|n| ygg_core::playbook_file_name(&n.text).is_ok() && !self.text.text.trim().is_empty())
+    }
+}
+
+fn editor(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(ed) = &s.playbook_editor else { return };
+    let mut body = col().w_full().px(16.0).pb(16.0).gap(10.0);
+    body = match &ed.name {
+        // A new one: its name, and the file that makes.
+        Some(name) => {
+            let folder = s
+                .app_status
+                .as_ref()
+                .and_then(|st| st.ansible.playbook_dirs.iter().find(|d| !d.builtin))
+                .map_or_else(|| "your playbook folder".to_owned(), |d| d.path.display().to_string());
+            let (line, ink) = match ygg_core::playbook_file_name(&name.text) {
+                Ok(file) => (format!("Saved as {file} in {folder}."), theme::muted()),
+                Err(_) if name.text.trim().is_empty() => {
+                    ("Its words become the file name: \"Restart Plex server\" is saved as restart-plex-server.yaml.".to_owned(), theme::muted())
+                }
+                Err(e) => (e, theme::color(theme::EMBER)),
+            };
+            body.child(labeled(
+                k,
+                "Name",
+                TextInput::new(name)
+                    .label("Name")
+                    .placeholder("What it does, e.g. Restart Plex server")
+                    .on_edit(|s: &mut State| match s.playbook_editor.as_mut().and_then(|e| e.name.as_mut()) {
+                        Some(n) => n,
+                        None => &mut s.spare_edit,
+                    })
+                    .on_change(|s: &mut State, _| {
+                        if let Some(e) = s.playbook_editor.as_mut() {
+                            e.confirm_discard = false;
+                        }
+                    })
+                    .build(k)
+                    .w_full()
+                    .key("playbook-name"),
+            ))
+            .child(text(line).font(k.ty.text_small).color(ink).wrap_anywhere().key("playbook-file"))
+        }
+        None => body.child(text(ed.path.display().to_string()).font(k.ty.mono).color(theme::muted()).wrap_anywhere()),
+    };
+    body = body
+        .child(
+            TextArea::new(&ed.text)
+                .label("Playbook")
+                .placeholder(if ed.name.is_some() { "Paste the playbook's YAML here" } else { "" })
+                .rows(26)
+                .max_height(560.0)
+                .on_edit(|s: &mut State| match s.playbook_editor.as_mut() {
+                    Some(e) => &mut e.text,
+                    None => &mut s.spare_edit,
+                })
+                .on_change(|s: &mut State, _| {
+                    if let Some(e) = s.playbook_editor.as_mut() {
+                        e.problems = None;
+                        e.confirm_discard = false;
+                    }
+                })
+                .build(k)
+                .w_full()
+                .key("playbook-text"),
+        )
+        .child(
+            text(if ed.name.is_some() {
+                "YAML: indent with spaces. Save checks it first (the YAML, then ansible-playbook --syntax-check) and saves it only if it passes."
+            } else {
+                "YAML: indent with spaces. Save checks it first (the YAML, then ansible-playbook --syntax-check) and keeps the previous version."
+            })
+            .font(k.ty.text_xsmall)
+            .color(theme::muted())
+            .wrap(),
+        );
+    if let Some(problems) = &ed.problems {
+        let ember = theme::color(theme::EMBER);
+        let mut box_ = col()
+            .key("playbook-problems")
+            .w_full()
+            .gap(6.0)
+            .padding(12.0)
+            .radius(k.radius.md)
+            .fill(theme::panel())
+            .child(text("It doesn't pass the check, so it wasn't saved:").font(k.ty.ui_medium).color(ember));
+        for p in problems {
+            box_ = box_.child(text(p.clone()).font(k.ty.mono).color(k.c.text_base).wrap_anywhere());
+        }
+        let mut choices = row().w_full().gap(8.0).justify_end().child(
+            Button::new("Keep editing")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| {
+                    if let Some(e) = s.playbook_editor.as_mut() {
+                        e.problems = None;
+                    }
+                })
+                .build(k)
+                .key("playbook-keep-editing"),
+        );
+        // A new playbook is saved only once it passes.
+        if ed.name.is_none() {
+            choices = choices.child(
+                Button::new("Save anyway").variant(ButtonVariant::Danger).on_press(|s: &mut State| save(s, true)).build(k).key("playbook-force"),
+            );
+        }
+        box_ = box_.child(choices);
+        body = body.child(box_);
+    }
+    let changed = ed.changed();
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .pt(4.0)
+            .justify_end()
+            .center_y()
+            .child(if ed.confirm_discard {
+                text("Throw away your changes?").font(k.ty.ui).color(theme::color(theme::GOLD))
+            } else {
+                text(String::new())
+            })
+            .child(
+                Button::new(if ed.confirm_discard { "Discard changes" } else { "Cancel" })
+                    .variant(if ed.confirm_discard { ButtonVariant::Danger } else { ButtonVariant::Ghost })
+                    .on_press(|s: &mut State| {
+                        let close = match s.playbook_editor.as_mut() {
+                            Some(e) if e.changed() && !e.confirm_discard => {
+                                e.confirm_discard = true;
+                                false
+                            }
+                            _ => true,
+                        };
+                        if close {
+                            s.playbook_editor = None;
+                        }
+                    })
+                    .build(k)
+                    .key("playbook-cancel"),
+            )
+            .child(
+                Button::new(if ed.saving { "Checking…" } else { "Save" })
+                    .variant(if ed.saving { ButtonVariant::Loading } else { ButtonVariant::Contrast })
+                    .disabled(ed.saving || !changed || ed.problems.is_some() || !ed.ready())
+                    .on_press(|s: &mut State| save(s, false))
+                    .build(k)
+                    .key("playbook-save"),
+            ),
+    );
+    let title = match &ed.name {
+        Some(_) => "New playbook".to_owned(),
+        None => format!("Edit {}", ed.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+    };
+    Dialog::new("playbook-editor", title)
+        .open(true)
+        .fit()
+        .width(960.0)
+        // Closing it with the ✕ or Escape works like Cancel: changes ask first.
+        .on_close(|s: &mut State| match s.playbook_editor.as_mut() {
+            Some(e) if e.changed() && !e.confirm_discard => e.confirm_discard = true,
+            _ => s.playbook_editor = None,
+        })
+        .child(body)
+        .build(k, layer);
+}
+
+fn save(s: &mut State, force: bool) {
+    let Some(e) = s.playbook_editor.as_mut() else { return };
+    if !e.ready() {
+        return;
+    }
+    e.saving = true;
+    if force {
+        e.problems = None;
+    }
+    let text = e.text.text.clone();
+    let cmd = match &e.name {
+        Some(name) => Cmd::CreatePlaybook { name: name.text.trim().to_owned(), text },
+        None => Cmd::SavePlaybook { path: e.path.clone(), text, force },
+    };
+    s.send(cmd);
+}
+
+/// "Delete <playbook>?": what goes, and where its copy is kept.
+fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(path) = &s.playbook_delete else { return };
+    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let title = s.playbooks.iter().find(|p| &p.path == path).and_then(|p| p.title.clone()).unwrap_or_else(|| file.clone());
+    let dir = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+    let body = col()
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(
+            text(format!("Deletes {file} from {dir}. A copy is kept there as .{file}.deleted, so it can be restored."))
+                .font(k.ty.ui)
+                .color(theme::muted())
+                .wrap_anywhere(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .pt(4.0)
+                .justify_end()
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.playbook_delete = None)
+                        .build(k)
+                        .key("playbook-delete-cancel"),
+                )
+                .child(crate::hosts::red_button(k, "Delete playbook", "playbook-delete-confirm", false, true, |s: &mut State| {
+                    if let Some(p) = s.playbook_delete.clone() {
+                        s.send(Cmd::DeletePlaybook(p));
+                    }
+                })),
+        );
+    Dialog::new("playbook-delete", format!("Delete {title}?"))
+        .open(true)
+        .fit()
+        .width(460.0)
+        .on_close(|s: &mut State| s.playbook_delete = None)
+        .child(body)
+        .build(k, layer);
+}
+
+/// The `i`th playbook the table shows (after the search).
+fn shown(s: &State, i: usize) -> Option<&PlaybookInfo> {
+    s.playbooks_shown.get(i).and_then(|&j| s.playbooks.get(j))
+}
+
+pub fn view(s: &State, k: &Kit) -> PageView {
+    let kit = k.clone();
+    let table = Table::new(
+        |s: &State| &s.playbooks_table,
+        |s: &mut State| &mut s.playbooks_table,
+        |s: &State| s.playbooks_shown.len(),
+        |s: &State, i| Cow::Owned(shown(s, i).map(|p| p.path.display().to_string()).unwrap_or_default()),
+    )
+    .name("Playbooks")
+    .style(theme::table_style(k))
+    // What it does, then its file (the folder is on the Status page).
+    .column(TableColumn::new("title", "Playbook").flex(1.0).min(140.0))
+    .column(TableColumn::new("file", "File").flex(1.0).min(140.0))
+    .cell(move |s: &State, i, col| {
+        let Some(p) = shown(s, i) else { return rows::text(&kit, "") };
+        match col {
+            "title" => rows::text(&kit, p.title.clone().unwrap_or_else(|| name(p))),
+            _ => rows::muted(&kit, p.path.file_name().map_or_else(|| p.path.display().to_string(), |f| f.to_string_lossy().into_owned())),
+        }
+    })
+    .on_select(|s: &mut State, id, _| {
+        // A playbook that logs in with a typed password turns the password field on.
+        s.form.error = None;
+        // Extra variables were meant for the playbook that was selected.
+        s.form.extra.clear();
+        s.form.open_choice = None;
+        if s.playbooks.iter().any(|p| p.path.display().to_string() == id && p.asks_password) {
+            s.form.ask_pass = true;
+        }
+    })
+    .build(s, k)
+    .grow(1.0)
+    .min_h(0.0);
+
+    let table_frame = col()
+        .key("playbooks-frame")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .radius(k.radius.md)
+        .clip_rounded(k.radius.md)
+        .child(table);
+
+    let mut overlays = Vec::new();
+    editor(s, k, &mut overlays);
+    delete_dialog(s, k, &mut overlays);
+    let actions = s.can_admin().then(|| {
+        Button::new("New playbook…")
+            .on_press(|s: &mut State| {
+                s.playbook_notice = None;
+                s.playbook_editor = Some(Editor::create());
+            })
+            .build(k)
+            .key("playbook-new")
+    });
+    if s.playbooks.is_empty() && s.loaded {
+        let main = col().w_full().gap(8.0).child(
+            text(if s.can_admin() {
+                "No playbooks yet. Create one with New playbook…, or add a folder of them with: yggdrasil playbook dirs add <path>"
+            } else {
+                "No playbooks yet. Add a folder of them with: yggdrasil playbook dirs add <path>"
+            })
+            .font(k.ty.ui)
+            .color(theme::muted()),
+        );
+        return PageView { main, actions, inspector: None, overlays };
+    }
+    let main = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(crate::search_box(k, &s.playbooks_search, "Search playbooks by name", "playbooks-search", |s| &mut s.playbooks_search, State::refilter))
+        .child(match &s.playbook_notice {
+            Some(n) => text(n.clone()).font(k.ty.ui).color(theme::color(theme::MINT)).wrap().key("playbook-notice"),
+            None => text(String::new()),
+        })
+        .child(table_frame);
+    // The run form on the right: its fields scroll (a playbook with many is taller
+    // than the window) and Run stays at the bottom, always in view.
+    let mut inspector = col().key("run-panel").w_full().h_full().min_h(0.0).child(
+        col()
+            .key("run-form-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(form(s, k, &mut overlays)),
+    );
+    if let Some(path) = selected(s).map(|p| p.path.clone()).filter(|_| s.can_operate()) {
+        inspector = inspector.child(
+            col().key("run-zone").w_full().px(18.0).py(14.0).child(
+                Button::new("Run")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(move |s: &mut State| run(s, path.clone()))
+                    .build(k)
+                    .w_full()
+                    .key("run"),
+            ),
+        );
+    }
+    PageView { main, actions, inspector: Some(inspector), overlays }
+}
+
+/// The playbook picked in the table.
+fn selected(s: &State) -> Option<&PlaybookInfo> {
+    s.playbooks_table.selected().next().and_then(|id| s.playbooks.iter().find(|p| p.path.display().to_string() == id))
+}
+
+/// A visible label above a field (`TextInput::label` only names it for screen readers).
+fn labeled(k: &Kit, label: &str, input: El) -> El {
+    col().w_full().gap(4.0).child(text(label.to_owned()).font(k.ty.ui_medium).color(theme::muted())).child(input)
+}
+
+/// A setting's name on the left and its switch on the right, like the host details.
+fn switch(k: &Kit, label: &str, on: bool, key: &str, toggle: fn(&mut State)) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).grow(1.0).a11y_hidden())
+        .child(Switch::new(on).label(label).hide_label().on_toggle(toggle).build(k).key(key.to_owned()))
+}
+
+/// A field's current value, trimmed; `None` when empty.
+fn value_of(s: &State, name: &str) -> Option<String> {
+    s.form.fields.get(name).map(|e| e.text.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let card = col().key("run-form").w_full().gap(14.0).padding(18.0);
+    let Some(p) = selected(s) else {
+        return card.child(text("Pick a playbook to run it.").font(k.ty.ui).color(theme::muted()));
+    };
+    let f = &s.form;
+    // A viewer sees which playbook it is, and nothing to run it with.
+    if !s.can_operate() {
+        return card
+            .child(text(name(p)).font(k.ty.body_medium).color(k.c.text_base).wrap())
+            .child(text("Running playbooks needs an operator or an admin.").font(k.ty.ui).color(theme::muted()).wrap().key("cannot-run"));
+    }
+
+    let mut head = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(text(format!("Run {}", name(p))).font(k.ty.body_medium).color(k.c.text_base).grow(1.0));
+    if s.can_admin() {
+        let path = p.path.clone();
+        head = head.child(
+            Button::new("Edit")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.send(Cmd::OpenPlaybook(path.clone())))
+                .build(k)
+                .key("playbook-edit"),
+        );
+        // Yggdrasil's own playbooks can't be deleted.
+        if !p.builtin {
+            let path = p.path.clone();
+            head = head.child(
+                Button::new("Delete…")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.playbook_delete = Some(path.clone()))
+                    .build(k)
+                    .key("playbook-delete"),
+            );
+        }
+    }
+    let mut card = card
+        .child(head)
+        .child(labeled(
+            k,
+            "Limit to",
+            TextInput::new(&f.limit)
+                .label("Limit to")
+                .placeholder("all hosts, or names, groups, IPs (e.g. web1, lan, !db2, *.example.lan)")
+                .on_edit(|s: &mut State| &mut s.form.limit)
+                .build(k)
+                .w_full()
+                .key("limit"),
+        ));
+
+    // The playbook's own fields (its `yggdrasil_form`), each passed as `-e name=value`.
+    for field in p.fields.iter().filter(|field| field.shown(|n| value_of(s, n))) {
+        let label = if field.required { field.label.clone() } else { format!("{} (optional)", field.label) };
+        let input = if field.kind == "choice" {
+            let labels: Vec<&str> = field.choices.iter().map(|c| c.label.as_str()).collect();
+            let helps: Vec<Option<&str>> = field.choices.iter().map(|c| (!c.help.is_empty()).then_some(c.help.as_str())).collect();
+            let current = value_of(s, &field.name).and_then(|v| field.choices.iter().find(|c| c.value == v)).map(|c| c.label.as_str());
+            let (open, toggle, choose) = (field.name.clone(), field.name.clone(), field.name.clone());
+            let choices = field.choices.clone();
+            Select::new(format!("field-{}", field.name), &labels)
+                .details(&helps)
+                .current(current)
+                .placeholder("Pick one")
+                .appearance(SelectAppearance::Field)
+                .width(250.0)
+                .open(f.open_choice.as_deref() == Some(open.as_str()))
+                .on_toggle(move |s: &mut State| {
+                    s.form.open_choice = if s.form.open_choice.as_deref() == Some(toggle.as_str()) { None } else { Some(toggle.clone()) };
+                })
+                .on_close(|s: &mut State| s.form.open_choice = None)
+                .on_choose(move |s: &mut State, label: &str, _| {
+                    if let Some(c) = choices.iter().find(|c| c.label == label) {
+                        s.form.fields.insert(choose.clone(), TextEdit::new(c.value.clone()));
+                    }
+                    s.form.open_choice = None;
+                    s.form.error = None;
+                })
+                .build(k, layer)
+        } else if field.kind == "ssh_key" {
+            let chosen = f.fields.get(&field.name).map(|e| e.text.clone()).unwrap_or_default();
+            let keys = s.ssh_keys.clone();
+            let mut choices = row().w_full().gap(8.0).wrap();
+            for key in &keys {
+                let (name, key_name) = (field.name.clone(), key.clone());
+                choices = choices.child(
+                    Button::new(key.clone())
+                        .variant(if *key == chosen { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| {
+                            s.form.fields.insert(name.clone(), TextEdit::new(key_name.clone()));
+                        })
+                        .build(k)
+                        .key(format!("field-{}-{key}", field.name)),
+                );
+            }
+            if keys.is_empty() {
+                choices = choices.child(text("No public keys (.pub files) in ~/.ssh.").font(k.ty.ui).color(theme::color(theme::GOLD)));
+            }
+            choices
+        } else {
+            let name = field.name.clone();
+            let empty = TextEdit::new("");
+            TextInput::new(f.fields.get(&field.name).unwrap_or(&empty))
+                .label(field.label.clone())
+                .placeholder(field.name.clone())
+                .on_edit(move |s: &mut State| s.form.fields.entry(name.clone()).or_insert_with(|| TextEdit::new("")))
+                .build(k)
+                .w_full()
+                .key(format!("field-{}", field.name))
+        };
+        let mut block = col().w_full().gap(4.0).child(labeled(k, &label, input));
+        // A dropdown says what the chosen option does ("Runs: docker compose up -d").
+        if let Some(c) = value_of(s, &field.name).and_then(|v| field.choices.iter().find(|c| c.value == v)).filter(|c| !c.help.is_empty()) {
+            block = block.child(text(format!("Runs: {}", c.help)).font(k.ty.text_xsmall).color(theme::muted()).wrap());
+        }
+        if !field.help.is_empty() {
+            block = block.child(text(field.help.clone()).font(k.ty.text_xsmall).color(theme::muted()).wrap());
+        }
+        card = card.child(block);
+    }
+
+    // Anything else, as `-e` takes it; the playbook says which variables it reads.
+    let mut extra = col().w_full().gap(4.0).child(labeled(
+        k,
+        "Extra variables (optional)",
+        TextInput::new(&f.extra)
+            .label("Extra variables")
+            .placeholder("key=value key2=value2, or JSON")
+            .on_edit(|s: &mut State| &mut s.form.extra)
+            .build(k)
+            .w_full()
+            .key("extra-vars"),
+    ));
+    let small = |t: String| text(t).font(k.ty.text_xsmall).color(theme::muted()).wrap();
+    extra = extra.child(
+        text("Same as -e; these win over the fields above.")
+            .font(k.ty.text_xsmall)
+            .color(k.c.text_faint)
+            .wrap()
+            .help("Same as -e: key=value pairs separated by spaces, or JSON for values with spaces or lists. These win over the fields above."),
+    );
+    if !p.vars_help.is_empty() {
+        extra = extra.child(small("This playbook also reads:".into()));
+        for v in &p.vars_help {
+            extra = extra.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(text(v.name.clone()).font(k.ty.mono).color(k.c.text_base))
+                    .child(small(v.help.clone()).grow(1.0)),
+            );
+        }
+    }
+    card = card.child(extra);
+
+    card = card
+        .child(
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(switch(k, "Dry run (check)", f.check, "check", |s| s.form.check ^= true))
+                .child(switch(k, "Show diffs", f.diff, "diff", |s| s.form.diff ^= true))
+                .child(switch(k, "Use sudo", f.become_, "become", |s| s.form.become_ ^= true))
+                .child(switch(k, "Ask SSH password", f.ask_pass, "ask-pass", |s| s.form.ask_pass ^= true))
+                .child(switch(k, "Ask sudo password", f.ask_become_pass, "ask-become", |s| s.form.ask_become_pass ^= true)),
+        );
+
+    if f.ask_pass {
+        card = card.child(labeled(
+            k,
+            "SSH password",
+            TextInput::new(&f.ssh_password)
+                .secure()
+                .label("SSH password")
+                .placeholder(if p.asks_password {
+                    "The password for the account it signs in as; never stored"
+                } else {
+                    "Used only if a host refuses the key; never stored"
+                })
+                .on_edit(|s: &mut State| &mut s.form.ssh_password)
+                .build(k)
+                .w_full()
+                .key("ssh-password"),
+        ));
+    }
+    if f.ask_become_pass {
+        card = card.child(labeled(
+            k,
+            "Sudo password",
+            TextInput::new(&f.become_password)
+                .secure()
+                .label("Sudo password")
+                .placeholder(if f.ask_pass { "Leave empty to use the SSH password" } else { "Never stored" })
+                .on_edit(|s: &mut State| &mut s.form.become_password)
+                .build(k)
+                .w_full()
+                .key("become-password"),
+        ));
+    }
+
+    if let Some(e) = &f.error {
+        card = card.child(text(e.clone()).font(k.ty.ui).color(theme::color(theme::EMBER)).wrap().key("run-error"));
+    }
+    card
+}
+
+fn run(s: &mut State, path: std::path::PathBuf) {
+    // The playbook's own fields, as one JSON `-e` (so values need no quoting).
+    // Hidden ones (their `show_if` isn't met) are neither checked nor sent.
+    let fields = s.playbooks.iter().find(|p| p.path == path).map(|p| p.fields.clone()).unwrap_or_default();
+    let mut vars = serde_json::Map::new();
+    for field in fields.iter().filter(|field| field.shown(|n| value_of(s, n))) {
+        let Some(value) = value_of(s, &field.name) else {
+            if field.required {
+                s.form.error = Some(format!("{} is needed to run this.", field.label));
+                return;
+            }
+            continue;
+        };
+        vars.insert(field.name.clone(), value.into());
+    }
+    let mut extra_vars = if vars.is_empty() { Vec::new() } else { vec![serde_json::Value::Object(vars).to_string()] };
+    // Typed extra variables go last, so they win (later -e beats earlier).
+    match parse_extra(&s.form.extra.text) {
+        Ok(Some(json)) => extra_vars.push(json),
+        Ok(None) => {}
+        Err(e) => {
+            s.form.error = Some(e);
+            return;
+        }
+    }
+
+    let f = &mut s.form;
+    f.error = None;
+    let limit = f.limit.text.trim().to_owned();
+    let ssh = (f.ask_pass && !f.ssh_password.text.is_empty()).then(|| Password::new(f.ssh_password.text.clone()));
+    let become_ = if f.ask_become_pass {
+        if f.become_password.text.is_empty() { ssh.clone() } else { Some(Password::new(f.become_password.text.clone())) }
+    } else {
+        None
+    };
+    // Passwords leave the form as soon as they're handed to the run.
+    f.ssh_password.clear();
+    f.become_password.clear();
+    let start = StartRun {
+        kind: RunKind::Playbook { path },
+        options: RunOptions {
+            limit: (!limit.is_empty()).then_some(limit),
+            check: f.check,
+            diff: f.diff,
+            become_: f.become_,
+            extra_vars,
+            ..Default::default()
+        },
+        ssh_password: ssh,
+        become_password: become_,
+        retry_of: None,
+    };
+    s.start(start);
+}
+
+/// The Extra variables line as one `-e` JSON object: `{…}` as given, or
+/// `key=value` pairs separated by spaces (values are text, as with `-e`).
+pub fn parse_extra(line: &str) -> Result<Option<String>, String> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if line.starts_with('{') {
+        return match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v @ serde_json::Value::Object(_)) => Ok(Some(v.to_string())),
+            Ok(_) => Err("Extra variables: JSON has to be an object, like {\"key\": \"value\"}.".into()),
+            Err(e) => Err(format!("Extra variables aren't valid JSON: {e}.")),
+        };
+    }
+    let mut vars = serde_json::Map::new();
+    for pair in line.split_whitespace() {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(format!("Extra variables: `{pair}` isn't key=value. For values with spaces, use JSON."));
+        };
+        let plain = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !plain {
+            return Err(format!("Extra variables: `{key}` isn't a variable name (letters, digits and _)."));
+        }
+        vars.insert(key.to_owned(), value.into());
+    }
+    Ok(Some(serde_json::Value::Object(vars).to_string()))
+}

@@ -1,0 +1,6 @@
+# Graphify: map the live code only (not old copies, build output or design scratch).
+backups/
+target/
+.hallmark/
+.impeccable/
+graphify-out/

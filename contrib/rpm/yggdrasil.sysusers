@@ -1,0 +1,4 @@
+# From the yggdrasil-server package: the service's own account. Its shell is a
+# normal one because sshd runs the bridge (its forced command) through it; it
+# has no password, so sshd takes its keys only.
+u yggdrasil - "Yggdrasil service" /var/lib/yggdrasil /bin/bash

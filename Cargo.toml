@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+
+[workspace.dependencies]
+ygg-core = { path = "crates/ygg-core" }
+ygg-secrets = { path = "crates/ygg-secrets" }
+ygg-store = { path = "crates/ygg-store" }
+ygg-inventory = { path = "crates/ygg-inventory" }
+ygg-ipc = { path = "crates/ygg-ipc" }
+
+age = "0.12"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6", features = ["derive"] }
+croner = "4"
+redb = "5"
+rpassword = "7.5"
+rustix = { version = "1.1", features = ["process"] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+serde_yaml_ng = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
+
+# GUI. Rune is pre-release and not on crates.io: pin one `dev` revision (never
+# rewritten) and use that same revision for Rune, rune-kit and every patch below.
+# To update: pick a new rev, check Rune's root Cargo.toml [patch.crates-io] at
+# that rev, and change all eight lines together.
+rune = { git = "https://github.com/anomalyco/rune", rev = "43908407a75e910ecf70513987278b0db0dbe76f" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "43908407a75e910ecf70513987278b0db0dbe76f" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Rune vendors patched copies of these; Cargo doesn't inherit a dependency's
+# patches, so they're repeated here at the same revision (Rune's README,
+# "Depending on Rune").
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "43908407a75e910ecf70513987278b0db0dbe76f" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "43908407a75e910ecf70513987278b0db0dbe76f" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "43908407a75e910ecf70513987278b0db0dbe76f" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "43908407a75e910ecf70513987278b0db0dbe76f" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "43908407a75e910ecf70513987278b0db0dbe76f" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "43908407a75e910ecf70513987278b0db0dbe76f" }

@@ -1,0 +1,67 @@
+---
+# Updates Docker containers: for every Compose project with something running,
+# pulls newer images and recreates the containers whose image changed. Made for
+# schedules (add it as a step, alone or after update-and-reboot-if-needed.yaml).
+#
+#   yggdrasil run update-running-docker-containers -l 192.0.2.50
+#   yggdrasil run update-running-docker-containers -l 192.0.2.50,192.0.2.26 --check   # what it would look at
+#
+# What it leaves alone:
+#   * stopped containers: only running services are pulled and recreated
+#   * projects with nothing running, or taken down
+#   * images built from a Dockerfile on the host (set docker_update_build: true to rebuild them)
+#   * projects listed in docker_update_skip (a host var), e.g. [docker]
+#
+# Containers whose image didn't change keep running untouched. A recreated
+# container restarts, so anyone connected to it (a game server) is dropped.
+# Old images are pruned afterwards (docker_update_prune: false keeps them), and
+# the host is re-scanned so the Docker page shows the new state.
+
+- name: Update Docker containers
+  hosts: all
+  gather_facts: false
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    # The Playbooks page lists these under Extra variables (Ansible ignores it).
+    yggdrasil_form:
+      vars_help:
+        - name: docker_update_skip
+          help: 'Compose projects to leave alone, as JSON: {"docker_update_skip": ["docker"]}'
+        - { name: docker_update_build, help: "true: also rebuild images built from a Dockerfile on the host (false)." }
+        - { name: docker_update_prune, help: "false: keep the old images afterwards (true)." }
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the host(s) with -l <names, groups or IPs>"
+        quiet: true
+      run_once: true
+
+    - name: Check for Docker
+      ansible.builtin.command:
+        argv: [docker, compose, version, --short]
+      register: _docker_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Nothing to do without Docker Compose
+      when: _docker_check.rc != 0
+      block:
+        - name: Say so
+          ansible.builtin.debug:
+            msg: "No Docker Compose on this host; nothing to update."
+        - name: Stop here for this host
+          ansible.builtin.meta: end_host
+
+  tasks:
+    - name: Docker
+      block:
+        - name: Update
+          ansible.builtin.include_role:
+            name: docker_update
+      always:
+        - name: Show the new state in Yggdrasil
+          ansible.builtin.include_role:
+            name: abom_scan

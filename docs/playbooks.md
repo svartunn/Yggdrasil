@@ -1,0 +1,44 @@
+# Playbooks
+
+Part of [How Yggdrasil works](how-it-works.md).
+
+**Writing a new one:** follow `.claude/skills/yggdrasil-playbooks/SKILL.md` (naming,
+layout, the run form, reporting, sending data back, safety, testing). Claude Code
+loads it automatically when working on playbooks; it reads fine as a plain guide too.
+
+**Adding and deleting your own:** an admin adds one with **New playbook…** on the
+Playbooks page or `yggdrasil playbook add "<name>" [file]`: its name becomes the
+file name ("Restart Plex server" → `restart-plex-server.yaml`), it goes in the
+first of your playbook folders, and it's saved only if it passes the check (the
+YAML, then `ansible-playbook --syntax-check`). A name already used by a playbook
+in any folder, Yggdrasil's own included, is refused. **Delete…** (or
+`yggdrasil playbook remove <name>`) keeps the file as a hidden `.<name>.deleted`
+beside it, and is refused while a schedule runs it. Yggdrasil's own playbooks
+can't be changed or deleted ([The window](window.md#playbooks)).
+
+| Playbook | Title | Does | Needs |
+|---|---|---|---|
+| `first-time-server-setup.yaml` | First-time setup | Installs your key using a typed password, confirms key login, runs the init scan | `-l`, `-k` |
+| `install-ssh-key-with-password.yaml` | Install an SSH key | Adds one of your keys to an account (or a chosen directory), checks key login | `-l`, `ssh_key`; optional `ansible_user`, `ssh_key_dir`; `-k` |
+| `check-for-updates.yaml` | Check for updates | Lists pending updates (apt or dnf) | |
+| `install-available-updates.yaml` | Install updates | Checks, installs, says whether a reboot is needed | `-l` |
+| `reboot-and-wait-for-hosts.yaml` | Reboot | Reboots and waits for the host to come back | `-l` |
+| `update-and-reboot-if-needed.yaml` | Full update | Check → install if any → reboot if needed or up longer than `reboot_after_days` (14) | `-l` |
+| `docker-container-functions.yaml` | Docker Functions | One Docker/Compose action ([Docker actions](workflows/docker.md#docker-actions-docker-page)), on one container or several. From the Playbooks page: an Action dropdown, then Compose project (and Services, for Update services) or Containers | `-l` (one host), `docker_action`, and `compose_project` (its folder and files are looked up with `docker compose ls --all` unless `compose_dir` is given), `container` (commas for several) or `containers`; for `update`, `services` or the Docker page's `compose_updates` |
+| `update-running-docker-containers.yaml` | Update Docker containers | Updates every running Compose project ([Docker updates](workflows/docker.md#docker-updates-scheduled)) | `-l` |
+| `health-hosts-fallback.yaml` | Host health check (fallback) | The service's health check through Ansible, stored like the service's own ([Health checks](workflows/health-checks.md)) | optional `-l` |
+| `health-docker-containers.yaml` | Docker container health | Read-only: problem containers (unhealthy, crash-looping, errored, out of memory), self-restarts, newer images on the registry ([Docker health](workflows/docker.md#docker-health-read-only)). Hosts without Docker, or with it turned off, just say so | optional `-l`, `docker_health_check_images` |
+
+Roles: `ssh_access` (install a key and check it), `updates` (apt/dnf list and
+install; sudo only for non-root logins), `abom_scan` (ask Yggdrasil to scan this
+host), `docker_update` ([Docker updates](workflows/docker.md#docker-updates-scheduled)).
+
+**Waits that have limits** (nothing else does; a run can take as long as it takes):
+
+| Wait | Limit | If it's hit |
+|---|---|---|
+| Opening an SSH connection | 10 s | that host is unreachable |
+| apt/dpkg's lock (another apt running) | 60 s | that host fails |
+| A host coming back after a reboot | 15 min | that host fails, the rest carry on |
+| ABOM scan of one host | 2 min | that host's scan has a problem |
+| Health check of one host | 5 s connect + 25 s probe | that host is unreachable / check failed |

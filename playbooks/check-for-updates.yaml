@@ -1,0 +1,23 @@
+---
+# Lists pending updates (apt or dnf). Changes nothing but the package lists.
+#
+#   yggdrasil run check-for-updates -l 192.0.2.10
+#   yggdrasil run check-for-updates -l lan -K     # -K: hosts you log into as a sudo user
+
+- name: Check for updates
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  # Root logins don't need sudo (and a bare container may not have it).
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+
+  tasks:
+    - name: Check for updates
+      ansible.builtin.include_role:
+        name: updates
+        tasks_from: list
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          {{ updates_list | length }} update(s) available{{ ': ' ~ (updates_list | join(', ')) if updates_list else '' }}

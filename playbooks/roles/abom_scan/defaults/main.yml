@@ -1,0 +1,4 @@
+---
+# The yggdrasil CLI. Runs started by Yggdrasil set YGG_CLI to the one installed
+# next to the service; by hand, whatever `yggdrasil` is on your PATH.
+abom_scan_cli: "{{ lookup('ansible.builtin.env', 'YGG_CLI') | default('yggdrasil', true) }}"

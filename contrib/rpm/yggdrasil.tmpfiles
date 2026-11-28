@@ -1,0 +1,7 @@
+# From the yggdrasil-server package: the service account's home and SSH folder,
+# made at install and put right again at every boot. The service writes its
+# devices' lines into authorized_keys itself.
+d /var/lib/yggdrasil 0700 yggdrasil yggdrasil -
+d /var/lib/yggdrasil/.ssh 0700 yggdrasil yggdrasil -
+f /var/lib/yggdrasil/.ssh/authorized_keys 0600 yggdrasil yggdrasil -
+d /var/lib/yggdrasil/playbooks 0700 yggdrasil yggdrasil -

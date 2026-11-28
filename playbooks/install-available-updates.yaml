@@ -1,0 +1,26 @@
+---
+# Checks for updates, installs them (apt or dnf), and reports whether a reboot is
+# needed. It doesn't reboot; use reboot-and-wait-for-hosts.yaml for that.
+#
+#   yggdrasil run install-available-updates -l 192.0.2.10
+#   yggdrasil run install-available-updates -l 192.0.2.22 -K   # sudo user: asks for the sudo password
+
+- name: Install updates
+  hosts: all
+  gather_facts: true
+  gather_subset: [min]
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the host(s) to update with -l <names, groups or IPs>"
+        quiet: true
+      run_once: true
+
+  tasks:
+    - name: Install updates
+      ansible.builtin.include_role:
+        name: updates
+        tasks_from: install

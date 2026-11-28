@@ -1,0 +1,11 @@
+---
+# Compose projects to leave alone, by name. Set it in a host's vars to keep one
+# off the schedule, e.g. docker_update_skip: [docker]
+docker_update_skip: []
+
+# Also rebuild images built from a Dockerfile on the host (compose `build:`
+# services, like longbot). Off: those keep the image they have.
+docker_update_build: false
+
+# Remove the old images the update left unused (docker image prune -f).
+docker_update_prune: true

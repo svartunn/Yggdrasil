@@ -1,0 +1,49 @@
+---
+# One Compose project (`_project`, a line of `docker compose ls --format json`).
+# Only its running services are pulled and recreated; stopped ones stay stopped.
+- name: "Update {{ _project.Name }}"
+  vars:
+    _files: "{{ _project.ConfigFiles.split(',') }}"
+    _compose: "{{ ['docker', 'compose', '--project-name', _project.Name] + (_files | map('regex_replace', '^', '--file=') | list) }}"
+    _dir: "{{ _files | first | dirname }}"
+  block:
+    - name: "{{ _project.Name }}: find its running services"
+      ansible.builtin.command:
+        argv: "{{ _compose + ['ps', '--services', '--status', 'running'] }}"
+        chdir: "{{ _dir }}"
+      register: _docker_update_running
+      changed_when: false
+      check_mode: false
+
+    - name: "{{ _project.Name }}: pull newer images"
+      ansible.builtin.command:
+        argv: "{{ _compose + ['pull', '--quiet', '--ignore-buildable'] + _docker_update_running.stdout_lines }}"
+        chdir: "{{ _dir }}"
+      changed_when: false
+      when: _docker_update_running.stdout_lines | length > 0
+
+    - name: "{{ _project.Name }}: recreate the containers whose image changed"
+      ansible.builtin.command:
+        argv: "{{ _compose + ['up', '-d'] + (['--build'] if docker_update_build | bool else []) + _docker_update_running.stdout_lines }}"
+        chdir: "{{ _dir }}"
+      register: _docker_update_up
+      changed_when: "'Recreate' in (_docker_update_up.stdout ~ _docker_update_up.stderr)"
+      when: _docker_update_running.stdout_lines | length > 0
+
+    - name: "{{ _project.Name }}: note what changed"
+      vars:
+        _recreated: "{{ (_docker_update_up.stdout | default('') ~ '\n' ~ _docker_update_up.stderr | default('')) | regex_findall('Container (\\S+)\\s+Recreated') | unique }}"
+      ansible.builtin.set_fact:
+        _docker_update_updated: "{{ _docker_update_updated + ([_project.Name ~ ' (' ~ (_recreated | join(', ')) ~ ')'] if _recreated else []) }}"
+        _docker_update_current: "{{ _docker_update_current + ([] if _recreated else [_project.Name]) }}"
+      when: not ansible_check_mode
+
+    - name: "{{ _project.Name }}: note what it would look at"
+      ansible.builtin.set_fact:
+        _docker_update_would: "{{ _docker_update_would | default([]) + [_project.Name ~ ' (' ~ (_docker_update_running.stdout_lines | join(', ')) ~ ')'] }}"
+      when: ansible_check_mode
+
+  rescue:
+    - name: "{{ _project.Name }}: carry on with the other projects"
+      ansible.builtin.set_fact:
+        _docker_update_failed: "{{ _docker_update_failed + [_project.Name] }}"

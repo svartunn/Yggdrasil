@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Yggdrasil
+GenericName=Homelab Manager
+Comment=Hosts, health checks and Ansible runs for the homelab
+# Installed by the yggdrasil-gui package (contrib/rpm), with the icon from
+# crates/ygg-ui/assets/yggdrasil.svg.
+Exec=yggdrasil-gui
+Icon=yggdrasil
+Terminal=false
+Categories=System;Monitor;
+Keywords=ansible;homelab;servers;health;
+# Matches rune::set_app_id in crates/ygg-ui/src/main.rs.
+StartupWMClass=yggdrasil

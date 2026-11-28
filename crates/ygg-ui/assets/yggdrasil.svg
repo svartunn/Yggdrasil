@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Yggdrasil: the world tree, its branches ending in nodes (hosts), its roots below, the gold crown on top. Flat, in the window's palette (theme.rs): no gradient or glow. -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#18221F" stroke="#2A3632" stroke-width="3"/>
+  <g fill="none" stroke="#6E7C77" stroke-width="8" stroke-linecap="round">
+    <path d="M128 172 C118 186 100 192 82 202"/><path d="M128 172 C138 186 156 192 174 202"/><path d="M128 172 V208"/>
+  </g>
+  <g fill="none" stroke="#EAF0EE" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128 176 V62" stroke-width="12"/>
+    <g stroke-width="8">
+      <path d="M128 140 C112 128 94 122 76 108"/><path d="M128 140 C144 128 162 122 180 108"/>
+      <path d="M128 112 C122 96 112 84 100 70"/><path d="M128 112 C134 96 144 84 156 70"/>
+    </g>
+  </g>
+  <g fill="#18221F" stroke="#EAF0EE" stroke-width="7">
+    <circle cx="76" cy="108" r="11"/><circle cx="180" cy="108" r="11"/><circle cx="100" cy="70" r="11"/><circle cx="156" cy="70" r="11"/>
+  </g>
+  <circle cx="128" cy="52" r="15" fill="#F3C453"/>
+</svg>

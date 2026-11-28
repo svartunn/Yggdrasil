@@ -1,0 +1,236 @@
+---
+# Controls Docker on a host: Compose projects and single containers. The Docker
+# page runs this for you; the Playbooks page shows an Action dropdown and the
+# field that action needs; by hand it looks like:
+#
+#   yggdrasil run docker-container-functions -l 192.0.2.26 -e docker_action=prune
+#   yggdrasil run docker-container-functions -l 192.0.2.26 -e docker_action=restart -e container=project_zomboid
+#   yggdrasil run docker-container-functions -l 192.0.2.26 -e docker_action=stop -e container=sonarr,radarr
+#   yggdrasil run docker-container-functions -l 192.0.2.26 -e docker_action=pull-up -e compose_project=docker
+#   yggdrasil run docker-container-functions -l 192.0.2.26 -e docker_action=update -e compose_project=arr -e services=sonarr,radarr
+#
+# docker_action   runs
+#   up            docker compose up -d
+#   down          docker compose down
+#   pull-up       docker compose up -d --pull always
+#   rebuild       docker compose up -d --pull always --build
+#   update        docker compose pull <services>, then up -d the running ones among them
+#   start         docker start <containers>      (also stop, restart; one or several)
+#   prune         docker image prune -f
+#
+# up, pull-up and rebuild only touch the project's running services: a stopped
+# container stays stopped. When nothing in the project is running (it's stopped
+# or down), they bring the whole project up. update pulls the newer images of
+# the services it's given and recreates the running ones with them; stopped
+# ones stay stopped, their newer image ready for when Compose next starts them.
+#
+# Several containers: container= with commas, or containers= as a list. The
+# Docker page's Update for ticked containers sends compose_updates instead: a
+# list of {project, dir, files, services}, so one run updates services in
+# several projects on the host.
+#
+# Compose actions need compose_project. Its folder and files are looked up on
+# the host (`docker compose ls --all`) unless compose_dir is given; the Docker
+# page passes compose_dir and compose_files itself, which also works for a
+# project that's been taken down (Docker no longer lists those). Afterwards the
+# host is re-scanned, so the Docker page shows the new state, even if the action
+# failed (not after prune: nothing it shows changes).
+#
+# To update every project on a schedule, use update-running-docker-containers.yaml instead.
+
+- name: Docker Functions
+  hosts: all
+  gather_facts: false
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+
+  vars:
+    # The Playbooks page's form (Ansible ignores it).
+    yggdrasil_form:
+      fields:
+        - name: docker_action
+          label: Action
+          type: choice
+          required: true
+          choices:
+            - { value: up, label: Up, help: docker compose up -d }
+            - { value: down, label: Down, help: docker compose down }
+            - { value: pull-up, label: Pull and up, help: docker compose up -d --pull always }
+            - { value: rebuild, label: Rebuild, help: docker compose up -d --pull always --build }
+            - { value: update, label: Update services, help: "docker compose pull <services>, then up -d the running ones" }
+            - { value: start, label: Start, help: docker start <containers> }
+            - { value: stop, label: Stop, help: docker stop <containers> }
+            - { value: restart, label: Restart, help: docker restart <containers> }
+            - { value: prune, label: Prune images, help: docker image prune -f }
+        - name: compose_project
+          label: Compose project
+          required: true
+          help: The project's name, as the Docker page lists it. Its folder and files are found on the host.
+          show_if: { field: docker_action, values: [up, down, pull-up, rebuild, update] }
+        - name: services
+          label: Services
+          required: true
+          help: "The Compose services to pull and recreate, separated by commas, e.g. sonarr, radarr."
+          show_if: { field: docker_action, values: [update] }
+        - name: container
+          label: Containers
+          required: true
+          help: "The container's name, as the Docker page lists it, e.g. project_zomboid. Several: separate them with commas."
+          show_if: { field: docker_action, values: [start, stop, restart] }
+      vars_help:
+        - name: compose_dir
+          help: The project's folder, for one the host can't find (taken down). Give compose_files with it.
+        - name: compose_files
+          help: 'Its compose files, as JSON: {"compose_files": ["/srv/app/compose.yml"]}'
+        - name: compose_updates
+          help: 'For update, services in several projects at once, as JSON: {"compose_updates": [{"project": "arr", "dir": "/srv/arr", "files": ["/srv/arr/compose.yml"], "services": ["sonarr"]}]}'
+
+    compose_actions: [up, down, pull-up, rebuild, update]
+    container_actions: [start, stop, restart]
+    # One container or several: container= (commas allowed) and containers= (a list).
+    _containers: >-
+      {{ ((container.split(',') if container is defined else [])
+          + ((containers.split(',') if containers is string else containers) if containers is defined else []))
+         | map('trim') | select | list }}
+    # update's services, for one project (services=, a list or commas).
+    _services: >-
+      {{ ((services.split(',') if services is string else services) | map('trim') | select | list)
+         if services is defined else [] }}
+    # update: each project and its services (compose_updates from the Docker page,
+    # or the one project named), and its docker compose command line.
+    _updates: >-
+      {{ compose_updates if compose_updates is defined else
+         [{'project': compose_project, 'dir': compose_dir, 'files': compose_files, 'services': _services}] }}
+    _compose_of: >-
+      {{ ['docker', 'compose', '--project-name', item.project]
+         + (([item.files] if item.files is string else item.files) | map('regex_replace', '^', '--file=') | list) }}
+    compose: >-
+      {{ ['docker', 'compose', '--project-name', compose_project]
+         + (([compose_files] if compose_files is string else compose_files) if compose_files is defined else [])
+           | map('regex_replace', '^', '--file=') | list }}
+
+  pre_tasks:
+    - name: Check what was asked for
+      ansible.builtin.assert:
+        that:
+          - ansible_limit is defined
+          - docker_action is defined
+          - docker_action in compose_actions + container_actions + ['prune']
+          - docker_action not in compose_actions or compose_project is defined or compose_updates is defined
+          - docker_action != 'update' or compose_updates is defined or _services | length > 0
+          - docker_action not in container_actions or _containers | length > 0
+        fail_msg: >-
+          Needs -l <host> and docker_action, plus compose_project (up, down, pull-up, rebuild),
+          compose_project and services (update), or container (start, stop, restart); see the top of
+          docker-container-functions.yaml
+        quiet: true
+
+    - name: Find the Compose project's folder and files
+      when: docker_action in compose_actions and compose_dir is not defined and compose_updates is not defined
+      block:
+        - name: List the host's Compose projects
+          ansible.builtin.command:
+            argv: [docker, compose, ls, --all, --format, json]
+          register: _projects
+          changed_when: false
+          check_mode: false
+
+        - name: Pick this one
+          ansible.builtin.set_fact:
+            _project: "{{ _projects.stdout | from_json | selectattr('Name', 'equalto', compose_project) | first | default({}) }}"
+
+        - name: Stop if Docker doesn't know it
+          ansible.builtin.fail:
+            msg: >-
+              Docker on this host has no Compose project called {{ compose_project }}. Projects with no
+              containers left (taken down) aren't listed: bring it up from the Docker page, which
+              remembers its folder, or give compose_dir and compose_files.
+          when: not _project
+
+        - name: Use its folder and files
+          ansible.builtin.set_fact:
+            compose_files: "{{ _project.ConfigFiles.split(',') }}"
+            compose_dir: "{{ _project.ConfigFiles.split(',') | first | dirname }}"
+
+  tasks:
+    - name: Docker
+      block:
+        - name: Find the project's running services
+          ansible.builtin.command:
+            argv: "{{ compose + ['ps', '--services', '--status', 'running'] }}"
+            chdir: "{{ compose_dir }}"
+          register: _running
+          changed_when: false
+          when: docker_action in ['up', 'pull-up', 'rebuild']
+
+        - name: docker compose up -d
+          ansible.builtin.command:
+            argv: "{{ compose + ['up', '-d'] + _running.stdout_lines }}"
+            chdir: "{{ compose_dir }}"
+          when: docker_action == 'up'
+
+        - name: docker compose down
+          ansible.builtin.command:
+            argv: "{{ compose + ['down'] }}"
+            chdir: "{{ compose_dir }}"
+          when: docker_action == 'down'
+
+        - name: docker compose up -d --pull always
+          ansible.builtin.command:
+            argv: "{{ compose + ['up', '-d', '--pull', 'always'] + _running.stdout_lines }}"
+            chdir: "{{ compose_dir }}"
+          when: docker_action == 'pull-up'
+
+        - name: docker compose up -d --pull always --build
+          ansible.builtin.command:
+            argv: "{{ compose + ['up', '-d', '--pull', 'always', '--build'] + _running.stdout_lines }}"
+            chdir: "{{ compose_dir }}"
+          when: docker_action == 'rebuild'
+
+        - name: docker compose pull, just the services asked for
+          ansible.builtin.command:
+            argv: "{{ _compose_of + ['pull', '--ignore-buildable'] + item.services }}"
+            chdir: "{{ item.dir }}"
+          loop: "{{ _updates }}"
+          loop_control:
+            label: "{{ item.project }}: {{ item.services | join(', ') }}"
+          when: docker_action == 'update'
+
+        - name: Find which of them are running
+          ansible.builtin.command:
+            argv: "{{ _compose_of + ['ps', '--services', '--status', 'running'] }}"
+            chdir: "{{ item.dir }}"
+          loop: "{{ _updates }}"
+          loop_control:
+            label: "{{ item.project }}"
+          register: _update_running
+          changed_when: false
+          when: docker_action == 'update'
+
+        # Only the running ones: a stopped container stays stopped.
+        - name: docker compose up -d, the running ones, with their newer images
+          ansible.builtin.command:
+            argv: "{{ _compose_of + ['up', '-d'] + (item.services | intersect(_running_of.stdout_lines)) }}"
+            chdir: "{{ item.dir }}"
+          vars:
+            _running_of: "{{ _update_running.results | selectattr('item.project', 'equalto', item.project) | first }}"
+          loop: "{{ _updates }}"
+          loop_control:
+            label: "{{ item.project }}: {{ item.services | intersect(_running_of.stdout_lines) | join(', ') }}"
+          when: docker_action == 'update' and item.services | intersect(_running_of.stdout_lines) | length > 0
+
+        - name: docker start, stop or restart the containers
+          ansible.builtin.command:
+            argv: "{{ ['docker', docker_action] + _containers }}"
+          when: docker_action in container_actions
+
+        - name: docker image prune -f
+          ansible.builtin.command:
+            argv: [docker, image, prune, --force]
+          when: docker_action == 'prune'
+
+      always:
+        # Not after a prune: it only deletes unused images, which nothing in the scan shows.
+        - name: Show the new state in Yggdrasil
+          ansible.builtin.include_role:
+            name: abom_scan
+          when: docker_action != 'prune'

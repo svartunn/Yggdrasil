@@ -1,0 +1,26 @@
+#!/bin/bash
+# From the yggdrasil-server package: the command line as the service's own
+# account, for what only the server itself may do, like adding devices:
+#   yggdrasil-admin devices add laptop --role operator --key-file laptop.pub
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "yggdrasil-admin: run it as root (sudo yggdrasil-admin …)" >&2; exit 1; }
+set -a
+. /usr/lib/yggdrasil/server.env
+set +a
+
+# A key file is read here, as root, so it can be anywhere root can read; the
+# command line itself runs as the service account.
+args=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --key-file | --key-file=*)
+            if [ "$1" = --key-file ]; then file=${2-}; shift 2 || shift; else file=${1#*=}; shift; fi
+            [ -r "$file" ] || { echo "yggdrasil-admin: can't read the key file '$file'" >&2; exit 2; }
+            args+=(--key "$(<"$file")")
+            ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+systemctl -q is-active yggdrasild ||
+    echo "yggdrasil-admin: the service isn't running; start it with: systemctl enable --now yggdrasild" >&2
+exec runuser -u yggdrasil -- /usr/bin/yggdrasil "${args[@]}"

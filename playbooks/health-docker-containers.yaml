@@ -1,0 +1,246 @@
+---
+# Docker health check. Read-only: it starts, stops, pulls and deletes nothing, so
+# it's safe to run as often as you like, by hand or on a schedule.
+#
+#   yggdrasil run health-docker-containers                        # every host; hosts without Docker say so
+#   yggdrasil run health-docker-containers -l 192.0.2.50
+#   yggdrasil run health-docker-containers -e docker_health_check_images=false   # skip the registry check
+#
+# For each host it reports:
+#   * problems (the host is marked failed): containers that are unhealthy
+#     (Docker's own healthcheck), stuck restarting, stopped with an error,
+#     killed for running out of memory, or dead
+#   * running containers that restarted themselves since they were started
+#   * running containers with a newer image on the registry, or a newer image
+#     already pulled that they aren't using yet
+#   * stopped containers (stopped cleanly is fine: they're left as they are)
+#
+# The image findings are also sent to Yggdrasil (`yggdrasil docker report-images`),
+# so newer images show as alerts and on the Docker page until the container is
+# recreated with one (an update) or the next check says otherwise.
+#
+# The image check asks each running container's registry for the newest digest
+# of its tag (docker buildx imagetools inspect), about 2 s per container. It
+# downloads no image, but Docker Hub counts each question against its anonymous
+# pull limit, so on a very frequent schedule set docker_health_check_images: false.
+# Images built on the host itself can't be checked and are listed as such.
+#
+# To actually update, use update-running-docker-containers.yaml.
+
+- name: Docker container health
+  hosts: all
+  gather_facts: false
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    docker_health_check_images: true
+    # The Playbooks page lists these under Extra variables (Ansible ignores it).
+    yggdrasil_form:
+      vars_help:
+        - name: docker_health_check_images
+          help: "false: skip asking the registries for newer images (true). Docker Hub counts each question."
+    _dh_cli: "{{ lookup('ansible.builtin.env', 'YGG_CLI') | default('yggdrasil', true) }}"
+    # Each argument is "container id|name|image reference|image id the container runs".
+    # Prints "container id|name|reference|image id|registry digest|local digests|image id the tag points at".
+    _dh_registry_script: !unsafe |
+      for arg in "$@"; do
+        id=${arg%%|*}; arg=${arg#*|}
+        name=${arg%%|*}; rest=${arg#*|}; ref=${rest%%|*}; img=${rest#*|}
+        case "$ref" in
+          *@sha256:*) remote=pinned ;;
+          *) remote=$(timeout 20 docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>/dev/null) || remote=error ;;
+        esac
+        digests=$(docker image inspect --format '{{join .RepoDigests " "}}' "$img" 2>/dev/null)
+        tagged=$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null)
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$id" "$name" "$ref" "$img" "${remote:-error}" "$digests" "$tagged"
+      done
+
+  tasks:
+    # Without sudo, so hosts that need a sudo password but have no Docker
+    # (proxmox) just say so instead of failing.
+    - name: Look for Docker
+      ansible.builtin.command:
+        argv: [sh, -c, command -v docker]
+      become: false
+      register: _dh_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Nothing to check without Docker
+      when: _dh_installed.rc != 0
+      block:
+        - name: Say so
+          ansible.builtin.debug:
+            msg: "No Docker on this host."
+        - name: Stop here for this host
+          ansible.builtin.meta: end_host
+
+    - name: Check that Docker answers
+      ansible.builtin.command:
+        argv: [docker, version]
+      register: _dh_docker
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # A daemon that's turned off on purpose (TrueNAS without Apps) is fine; one
+    # that's meant to start at boot but doesn't answer is a problem.
+    - name: Docker isn't answering
+      when: _dh_docker.rc != 0
+      block:
+        - name: Is Docker meant to be running?
+          ansible.builtin.command:
+            argv: [systemctl, is-enabled, docker.service, docker.socket]
+          register: _dh_enabled
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Docker is turned off
+          when: "'enabled' not in _dh_enabled.stdout_lines"
+          block:
+            - name: Say so
+              ansible.builtin.debug:
+                msg: "Docker is installed but turned off (its service isn't enabled)."
+            - name: Stop here for this host
+              ansible.builtin.meta: end_host
+
+        - name: Fail
+          ansible.builtin.fail:
+            msg: "Docker is set to run but isn't answering: {{ _dh_docker.stderr_lines | last | default('no reason given') }}"
+
+    - name: List the containers
+      ansible.builtin.command:
+        argv: [docker, ps, --all, --quiet, --no-trunc]
+      register: _dh_ids
+      changed_when: false
+      check_mode: false
+
+    - name: No containers
+      when: _dh_ids.stdout_lines | length == 0
+      block:
+        - name: Say so
+          ansible.builtin.debug:
+            msg: "Docker is running, with no containers."
+        - name: Stop here for this host
+          ansible.builtin.meta: end_host
+
+    - name: Read the containers' state
+      ansible.builtin.command:
+        argv: "{{ ['docker', 'inspect'] + _dh_ids.stdout_lines }}"
+      register: _dh_inspect
+      changed_when: false
+      check_mode: false
+
+    - name: Sort the containers
+      ansible.builtin.set_fact:
+        _dh: >-
+          {%- set ns = namespace(problems=[], notes=[], stopped=[], running=0, checked=0, check=[]) -%}
+          {%- for c in _dh_inspect.stdout | from_json | sort(attribute='Name') -%}
+            {%- set name = c.Name | regex_replace('^/', '') -%}
+            {%- set st = c.State -%}
+            {%- set health = st.Health.Status if (st.Health | default(none)) else '' -%}
+            {%- if st.Status == 'running' -%}
+              {%- set ns.running = ns.running + 1 -%}
+              {%- if health -%}{%- set ns.checked = ns.checked + 1 -%}{%- endif -%}
+              {%- if health == 'unhealthy' -%}
+                {%- set last = ((st.Health.Log | default([]) | last | default({})).Output | default('')) | regex_replace('[\r\n\t ]+', ' ') | trim | truncate(120) -%}
+                {%- set ns.problems = ns.problems + [name ~ ' is unhealthy' ~ ((' (its healthcheck said: ' ~ last ~ ')') if last else '')] -%}
+              {%- elif health == 'starting' -%}
+                {%- set ns.notes = ns.notes + [name ~ ' is still starting up'] -%}
+              {%- endif -%}
+              {%- if c.RestartCount | int > 0 -%}
+                {%- set ns.notes = ns.notes + [name ~ ' has restarted itself ' ~ c.RestartCount ~ (' time' if c.RestartCount | int == 1 else ' times')] -%}
+              {%- endif -%}
+              {%- set ns.check = ns.check + [c.Id ~ '|' ~ name ~ '|' ~ c.Config.Image ~ '|' ~ c.Image] -%}
+            {%- elif st.Status == 'restarting' -%}
+              {%- set ns.problems = ns.problems + [name ~ ' keeps crashing (restarted ' ~ c.RestartCount ~ ' times, last exit code ' ~ st.ExitCode ~ ')'] -%}
+            {%- elif st.Status == 'exited' and st.OOMKilled -%}
+              {%- set ns.problems = ns.problems + [name ~ ' was killed for running out of memory'] -%}
+            {%- elif st.Status == 'exited' and st.ExitCode not in [0, 137, 143] -%}
+              {%- set ns.problems = ns.problems + [name ~ ' stopped with an error (exit code ' ~ st.ExitCode ~ ')'] -%}
+            {%- elif st.Status == 'dead' -%}
+              {%- set ns.problems = ns.problems + [name ~ ' is dead (Docker failed to stop or remove it)'] -%}
+            {%- elif st.Status == 'paused' -%}
+              {%- set ns.notes = ns.notes + [name ~ ' is paused'] -%}
+            {%- else -%}
+              {%- set ns.stopped = ns.stopped + [name] -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'problems': ns.problems, 'notes': ns.notes, 'stopped': ns.stopped,
+              'running': ns.running, 'checked': ns.checked, 'check': ns.check} | to_json }}
+
+    - name: Read the sorted list back
+      ansible.builtin.set_fact:
+        _dh: "{{ _dh if _dh is mapping else _dh | from_json }}"
+
+    - name: Ask the registries for the newest images (downloads nothing)
+      ansible.builtin.command:
+        argv: "{{ ['sh', '-c', _dh_registry_script, 'sh'] + _dh.check }}"
+      register: _dh_registry
+      changed_when: false
+      check_mode: false
+      when: docker_health_check_images | bool and _dh.check | length > 0
+
+    - name: Compare them with what's running
+      ansible.builtin.set_fact:
+        _dh_images: >-
+          {%- set ns = namespace(newer=[], pulled=[], local=[], unreachable=[], current=0, checks=[]) -%}
+          {%- for line in _dh_registry.stdout_lines | default([]) -%}
+            {%- set f = line.split('|') -%}
+            {%- set id, name, ref, img, remote, digests, tagged = f[0], f[1], f[2], f[3], f[4], f[5], f[6] -%}
+            {%- if remote == 'pinned' -%}
+              {%- set ns.current = ns.current + 1 -%}{%- set verdict = 'current' -%}
+            {%- elif not digests -%}
+              {%- set ns.local = ns.local + [name] -%}{%- set verdict = 'unknown' -%}
+            {%- elif remote == 'error' -%}
+              {%- set ns.unreachable = ns.unreachable + [name] -%}{%- set verdict = 'unknown' -%}
+            {%- elif ('@' ~ remote) in digests -%}
+              {%- set ns.current = ns.current + 1 -%}{%- set verdict = 'current' -%}
+            {%- elif tagged and tagged != img -%}
+              {%- set ns.pulled = ns.pulled + [name] -%}{%- set verdict = 'pulled' -%}
+            {%- else -%}
+              {%- set ns.newer = ns.newer + [name] -%}{%- set verdict = 'newer' -%}
+            {%- endif -%}
+            {%- set ns.checks = ns.checks + [{'container_id': id, 'container': name, 'image': ref, 'verdict': verdict}] -%}
+          {%- endfor -%}
+          {{ {'newer': ns.newer, 'pulled': ns.pulled, 'local': ns.local,
+              'unreachable': ns.unreachable, 'current': ns.current, 'checks': ns.checks} | to_json }}
+
+    - name: Read the comparison back
+      ansible.builtin.set_fact:
+        _dh_images: "{{ _dh_images if _dh_images is mapping else _dh_images | from_json }}"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          {{ [
+            (_dh.running ~ ' running' ~ ((', the ' ~ _dh.checked ~ ' with a healthcheck all healthy')
+              if _dh.checked and not (_dh.problems | select('search', 'unhealthy')) else '') ~ '.'),
+            ('Problems: ' ~ (_dh.problems | join('; ')) ~ '.') if _dh.problems else '',
+            ('Newer image on the registry: ' ~ (_dh_images.newer | join(', ')) ~ '.') if _dh_images.newer else '',
+            ('Newer image already pulled, used once recreated: ' ~ (_dh_images.pulled | join(', ')) ~ '.') if _dh_images.pulled else '',
+            ('Images up to date: ' ~ _dh_images.current ~ '.') if _dh_images.current and not (_dh_images.newer or _dh_images.pulled) else '',
+            ('Built on this host, not checked: ' ~ (_dh_images.local | join(', ')) ~ '.') if _dh_images.local else '',
+            ("Couldn't look up on a registry (a local or private image, or no answer): " ~ (_dh_images.unreachable | join(', ')) ~ '.') if _dh_images.unreachable else '',
+            ('Image check skipped (docker_health_check_images is off).') if not (docker_health_check_images | bool) and _dh.running else '',
+            ((_dh.notes | join('; ')) ~ '.') if _dh.notes else '',
+            ('Stopped: ' ~ (_dh.stopped | join(', ')) ~ '.') if _dh.stopped else '',
+          ] | select | join(' ') }}
+
+    # Runs on this machine and changes nothing on the host, so check mode too.
+    # With no running containers it sends an empty list, clearing old findings.
+    - name: Tell Yggdrasil about the images
+      ansible.builtin.command:
+        argv: ["{{ _dh_cli }}", docker, report-images, "{{ inventory_hostname }}"]
+        stdin: "{{ _dh_images.checks | to_json }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      check_mode: false
+      when: docker_health_check_images | bool
+
+    - name: Fail if a container has a problem
+      ansible.builtin.fail:
+        msg: "{{ _dh.problems | join('; ') }}"
+      when: _dh.problems | length > 0

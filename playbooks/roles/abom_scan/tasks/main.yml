@@ -1,0 +1,10 @@
+---
+# Asks Yggdrasil to ABOM-scan this host (kernel, packages, ports, security
+# settings, Docker). The scan runs from this machine over SSH with your key,
+# like every other scan; nothing is installed on the host.
+- name: Scan with ABOM
+  ansible.builtin.command:
+    argv: ["{{ abom_scan_cli }}", abom, scan, "{{ inventory_hostname }}"]
+  delegate_to: localhost
+  become: false
+  changed_when: false

@@ -1,0 +1,34 @@
+[package]
+name = "ygg-service"
+description = "The Yggdrasil service (yggdrasild)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yggdrasild"
+path = "src/main.rs"
+
+[dependencies]
+ygg-core.workspace = true
+ygg-store.workspace = true
+ygg-inventory.workspace = true
+ygg-ipc.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+rustix = { workspace = true, features = ["system"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

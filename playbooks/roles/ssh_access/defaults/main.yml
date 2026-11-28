@@ -1,0 +1,11 @@
+---
+# Which key to install: give ssh_key (one of yours in ~/.ssh, by name) or
+# ssh_access_pubkey_file (a full path). There's no default: it's always asked.
+# Read on this machine; only the .pub file is used.
+
+# Matching private key, used only by `ssh` to confirm key login works afterwards.
+ssh_access_private_key_file: "{{ ssh_access_pubkey_file | regex_replace('\\.pub$', '') }}"
+
+# Remote accounts that get the key. They must already exist.
+ssh_access_users:
+  - "{{ ansible_user | default('root') }}"

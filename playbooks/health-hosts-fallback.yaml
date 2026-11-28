@@ -1,0 +1,91 @@
+---
+# Fallback host health check: the same check the service runs every 5 minutes,
+# done through Ansible instead. The service's own check stays the default; use
+# this when that one can't reach a host but Ansible can (a different SSH port,
+# a jump host, ssh options set in the inventory), or to have a health check as
+# a schedule step.
+#
+#   yggdrasil run health-hosts-fallback                    # every host
+#   yggdrasil run health-hosts-fallback -l 192.0.2.50
+#
+# It matches the service's check exactly:
+#   1. a TCP connect from this machine to the host's SSH port (5 s limit):
+#      the latency, or "unreachable"
+#   2. one login that runs the very same command (`yggdrasil health probe`
+#      prints it), with Ansible's raw module: no Python needed on the host,
+#      nothing installed, no sudo (the command itself tests sudo with -n)
+#   3. the output goes to `yggdrasil health report <ip>`, and the service judges
+#      it with the same code as its own checks and stores it: the Hosts page,
+#      alerts and `yggdrasil health` show it like any other check.
+# A host that can't be reached is reported as such, like the service does; the
+# run only fails for a host if its result couldn't be stored.
+#
+# Read-only on the hosts; safe in check mode.
+
+- name: Host health check (fallback)
+  hosts: all
+  gather_facts: false
+  become: false
+  vars:
+    _hf_cli: "{{ lookup('ansible.builtin.env', 'YGG_CLI') | default('yggdrasil', true) }}"
+    _hf_probe: "{{ lookup('ansible.builtin.pipe', _hf_cli ~ ' health probe') }}"
+    # Prints the connect time in ms, or the error worded like the service's.
+    _hf_connect: |
+      import socket, sys, time
+      host, port = sys.argv[1], int(sys.argv[2])
+      started = time.monotonic()
+      try:
+          socket.create_connection((host, port), timeout=5).close()
+      except socket.timeout:
+          sys.exit("timed out connecting to port %d" % port)
+      except OSError as e:
+          sys.exit("%s (os error %s)" % (e.strerror, e.errno) if e.errno else str(e))
+      print(int((time.monotonic() - started) * 1000))
+
+  tasks:
+    - name: Connect to the SSH port
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - "{{ _hf_connect }}"
+          # hostvars: under delegate_to, plain ansible_host would be localhost's.
+          - "{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}"
+          - "{{ hostvars[inventory_hostname].ansible_port | default(22) }}"
+      delegate_to: localhost
+      register: _hf_tcp
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Log in and run the health probe
+      ansible.builtin.raw: "{{ _hf_probe }}"
+      register: _hf_out
+      when: _hf_tcp.rc == 0
+      ignore_unreachable: true
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      timeout: 25
+
+    - name: Hand the result to Yggdrasil
+      ansible.builtin.command:
+        argv: ["{{ _hf_cli }}", health, report, "{{ inventory_hostname }}"]
+        stdin: >-
+          {{ ({'connect_error': (_hf_tcp.stderr | default('', true) | trim) or 'could not connect'}
+             if _hf_tcp.rc != 0 else
+             {'latency_ms': _hf_tcp.stdout | trim | int, 'rc': 255, 'stderr': _hf_out.msg | default('')}
+             if _hf_out.unreachable | default(false) else
+             {'latency_ms': _hf_tcp.stdout | trim | int, 'error': 'ssh timed out'}
+             if _hf_out.rc is not defined else
+             {'latency_ms': _hf_tcp.stdout | trim | int, 'rc': _hf_out.rc,
+              'stdout': _hf_out.stdout | default(''), 'stderr': _hf_out.stderr | default('')}) | to_json }}
+      delegate_to: localhost
+      register: _hf_saved
+      changed_when: false
+      check_mode: false
+
+    - name: Report
+      ansible.builtin.debug:
+        # The CLI prints "name (ip)  status  ago  detail"; the host is already named.
+        msg: "{{ _hf_saved.stdout_lines | select | last | default('stored') | regex_replace('^.*?\\)\\s+', '') | regex_replace('\\s{2,}', ', ') }}"

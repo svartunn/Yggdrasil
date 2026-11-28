@@ -1,0 +1,25 @@
+[package]
+name = "ygg-ui"
+description = "Yggdrasil desktop GUI (Rune)"
+version.workspace = true
+edition.workspace = true
+# Rune's own toolchain is 1.99.
+rust-version = "1.99"
+license.workspace = true
+
+[[bin]]
+name = "yggdrasil-gui"
+path = "src/main.rs"
+
+[dependencies]
+ygg-core.workspace = true
+ygg-ipc.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

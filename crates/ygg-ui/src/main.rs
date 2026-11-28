@@ -1,0 +1,3750 @@
+//! Yggdrasil's desktop window: hosts and their health, playbook runs with live
+//! logs, and starting playbooks. All data comes from the yggdrasild service.
+//!
+//! `yggdrasil-gui` opens the window. Headless, for checking layouts without one
+//! (debug builds only): `target/debug/yggdrasil-gui --snap hosts.png --scene hosts`
+//! (scenes: overview, hosts, runs, playbooks, status, schedules, abom, docker).
+
+mod abom;
+mod accepted;
+mod data;
+mod docker;
+mod hosts;
+mod nav;
+mod overview;
+mod prefs;
+mod playbooks;
+mod rows;
+mod runs;
+mod schedules;
+mod servers;
+mod ssh_local;
+mod status;
+mod theme;
+mod vulns;
+
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+
+use rune::{AppSpec, Color, Cx, El, KeyEvent, TextEdit, Tx, Waker, col, el, row, text};
+use rune_kit::shell::{self, PaneState, SplitView, Toolbar};
+use rune_kit::{Kit, SortDir, TableState};
+use ygg_core::Host;
+use ygg_core::health::{HostHealth, Status};
+use ygg_core::paths::Paths;
+use ygg_core::run::{RunEvent, RunId, RunRecord, RunStatus};
+use ygg_ipc::{AppStatus, PlaybookInfo, StartRun};
+
+use data::{Cmd, Inbox, Msg};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SecurityTab {
+    #[default]
+    Abom,
+    Vulns,
+    /// Accepted risks, every kind on every host.
+    Accepted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// The whole stack at a glance; the page the window opens on.
+    Overview,
+    Hosts,
+    Docker,
+    Runs,
+    Playbooks,
+    Schedules,
+    Abom,
+    /// Yggdrasil itself: opened from the tree at the top of the sidebar.
+    Status,
+    /// The servers this window can manage, and adding one: opened from the
+    /// connection line at the bottom of the sidebar.
+    Servers,
+}
+
+pub struct State {
+    pub page: Page,
+    /// The navigation rail shows names too (it starts as icons only).
+    pub nav_expanded: bool,
+    pub inspector: PaneState,
+    /// Why the service can't be reached (or the last request failed).
+    pub error: Option<String>,
+    pub loaded: bool,
+    /// Unix seconds of the last time everything was fetched successfully.
+    pub fresh_at: u64,
+
+    pub hosts: Vec<Host>,
+    pub health: HashMap<IpAddr, HostHealth>,
+    pub hosts_table: TableState,
+    pub host_sort: (String, SortDir),
+    pub checking: bool,
+    /// The host a GUI-started health check is for; `None` with `checking` = all.
+    /// The hosts being checked; every host when empty.
+    pub checking_ips: Vec<IpAddr>,
+    /// Sudo password for host actions on hosts you log into as a normal user.
+    /// Masked; used for one action, then wiped.
+    pub host_sudo: TextEdit,
+    /// Host waiting for "Reboot now" to be confirmed.
+    pub confirm_reboot: Option<IpAddr>,
+    /// The "Add a host" / "Edit host" popup, while open.
+    pub host_form: Option<HostForm>,
+    /// The "Delete host" popup, while open (needs DELETE typed out).
+    pub delete_host: Option<DeleteConfirm>,
+    /// The "Install SSH key" popup, while open.
+    pub key_form: Option<KeyForm>,
+    /// The "Add Yggdrasil's key to host" popup, while open.
+    pub fleet_form: Option<FleetForm>,
+    /// The alerts list (from the info button in the title bar) is open.
+    pub alerts_open: bool,
+    /// The Bulk actions menu is open.
+    /// The hosts selected on the Hosts page, by inventory name: one shows its
+    /// details, several the panel that acts on them all.
+    pub host_picks: std::collections::BTreeSet<String>,
+    /// Where a Shift-click range starts.
+    pub host_anchor: Option<String>,
+    /// The "add a group" box in the several-hosts panel.
+    pub bulk_group: TextEdit,
+    /// The details panel's width as last saved (to save it again only when it changes).
+    pub saved_width: f32,
+    /// The confirmation for a bulk install or reboot, while open.
+    pub bulk: Option<BulkConfirm>,
+    /// The confirmation for adding the selected hosts to a group, while open.
+    pub group_confirm: Option<GroupConfirm>,
+    /// Where a popup's field edits go if they arrive after it closed (a field
+    /// can still hold focus for a frame). Never shown.
+    pub spare_edit: TextEdit,
+
+    pub runs: Vec<RunRecord>,
+    pub runs_table: TableState,
+    pub selected_run: Option<RunId>,
+    pub log: Vec<RunEvent>,
+    pub log_generation: u64,
+    /// Show "skipped" results in run logs (hidden by default: they're noise).
+    pub show_skipped: bool,
+    /// Log events whose long report the user expanded (by index in `log`).
+    pub expanded: HashSet<usize>,
+
+    /// Yggdrasil's own status (service, database, Ansible, file permissions).
+    pub app_status: Option<AppStatus>,
+    /// Password for "retry the hosts that refused the key". Masked; wiped on clear/drop.
+    pub retry_password: TextEdit,
+    /// The run whose Retry dialog is open, and the passwords it asks for again
+    /// (masked; wiped when it closes).
+    pub retry_run: Option<RunId>,
+    pub retry_ssh: TextEdit,
+    pub retry_become: TextEdit,
+
+    pub playbooks: Vec<PlaybookInfo>,
+    pub playbooks_table: TableState,
+
+    pub schedules: Vec<ygg_ipc::ScheduleView>,
+    pub schedules_table: TableState,
+    /// The new/edit schedule popup, while open.
+    pub schedule_form: Option<schedules::ScheduleForm>,
+    /// "Delete this schedule?", while open.
+    pub delete_schedule: Option<ygg_core::schedule::ScheduleId>,
+
+    /// Every host's latest ABOM, without package lists.
+    pub abom: Vec<ygg_core::abom::AbomSummary>,
+    pub abom_table: TableState,
+    /// The selected host's full ABOM (with packages), once fetched.
+    pub abom_detail: Option<ygg_core::abom::Abom>,
+    /// Package search text, and the matching rows (indices into the packages).
+    pub abom_filter: TextEdit,
+    pub abom_rows: Vec<usize>,
+    pub packages_table: TableState,
+    /// A scan in progress: `Some(None)` = all hosts.
+    pub abom_scanning: Option<Option<IpAddr>>,
+
+    /// The Security page's tab (the page is `Page::Abom`).
+    pub security_tab: SecurityTab,
+    /// Every host's latest vulnerability check, and the table's rows (one per vulnerability).
+    pub vulns: Vec<ygg_core::vuln::HostVulns>,
+    /// Saved defaults and what can be suggested (who runs this, its networks).
+    pub setup: ygg_core::setup::SetupInfo,
+
+    /// Each page's search box, and what its table shows (indexes into its list).
+    pub hosts_search: TextEdit,
+    pub hosts_shown: Vec<usize>,
+    pub playbooks_search: TextEdit,
+    pub playbooks_shown: Vec<usize>,
+    pub docker_search: TextEdit,
+    pub runs_search: TextEdit,
+    pub runs_shown: Vec<usize>,
+    /// The service's answer to the runs search: the text it was for, and the runs.
+    pub runs_matches: Option<(String, HashSet<RunId>)>,
+    pub vuln_search: TextEdit,
+    /// Built-in jobs (health checks, vulnerability check) and their timings.
+    pub system_schedules: Vec<ygg_ipc::SystemScheduleView>,
+    /// The environment's uptime and trends, from the health check history.
+    pub trends: ygg_core::history::Trends,
+    /// Accepted risks, the expired ones too.
+    pub accepted: Vec<ygg_core::accept::Acceptance>,
+    /// The public keys (by name) in the service account's ~/.ssh: what the key
+    /// pickers offer. They're the server's, wherever this window runs.
+    pub ssh_keys: Vec<String>,
+    /// Who this window is to the service: a device and its role (none: the
+    /// server itself, which may do anything).
+    pub me: (Option<String>, ygg_core::device::Role),
+    /// Yggdrasil's own key and which hosts log in with it.
+    pub fleet: Option<ygg_ipc::FleetStatus>,
+    /// "Rotate Yggdrasil's key?" is open.
+    pub rotate_confirm: bool,
+    /// The "Accept this risk" dialog, while it's open.
+    pub accept_form: Option<accepted::AcceptForm>,
+    /// The Overview's "needs you" list is open.
+    pub overview_alerts_open: bool,
+    /// The "Change timing" dialog for a built-in job, while open.
+    pub system_form: Option<schedules::SystemForm>,
+    /// The playbook editor, while open.
+    pub playbook_editor: Option<playbooks::Editor>,
+    /// The playbook whose "Delete?" dialog is open.
+    pub playbook_delete: Option<std::path::PathBuf>,
+    /// "Saved" after an edit, shown on the Playbooks page.
+    pub playbook_notice: Option<String>,
+    pub vuln_rows: Vec<vulns::Row>,
+    pub vulns_table: TableState,
+    pub vuln_filter: vulns::Filter,
+    /// Check now is running.
+    pub vuln_checking: bool,
+    /// The security alerts list (the shield in the title bar) is open.
+    pub security_alerts_open: bool,
+
+    /// Hosts the ABOM scan found Docker on, and the table's rows built from them.
+    pub docker: Vec<ygg_core::docker::DockerHost>,
+    pub docker_rows: Vec<docker::Row>,
+    pub docker_table: TableState,
+    /// The Compose project (row id) waiting for "Bring down" to be confirmed.
+    pub docker_confirm_down: Option<String>,
+    /// A Docker action was sent and its run hasn't started yet.
+    pub docker_waiting: bool,
+    /// The last Docker action's runs (one per host), so a failure stays visible on the page.
+    pub docker_last_runs: Vec<RunId>,
+    /// The containers ticked on the Docker page (row ids, `c/<ip>/<name>`):
+    /// one shows its details, several the panel that acts on them all.
+    pub docker_picks: std::collections::BTreeSet<String>,
+    /// Where a Shift-click range starts.
+    pub docker_anchor: Option<String>,
+    /// The confirmation for stopping, restarting or updating ticked containers.
+    pub docker_bulk: Option<docker::DockerConfirm>,
+    pub form: RunForm,
+
+    /// The app icon, drawn next to the name at the top of the sidebar.
+    logo: Option<rune::Image>,
+    _images: Option<rune::ImageCache>,
+
+    /// The Servers page: what's saved, and the form for adding one.
+    pub servers: servers::ServersPage,
+    /// This device's key for the server, when it's locked and ssh-agent doesn't
+    /// hold it: nothing connects until it's unlocked.
+    pub locked: Option<PathBuf>,
+    /// This computer's side of reaching the server: its files, key and known_hosts.
+    pub device: Vec<ygg_ipc::FileCheck>,
+    /// The server turned this computer away on the last refresh (its key, or
+    /// the server's host key): something to do on the Servers page.
+    pub refused: bool,
+
+    /// Where the service is: this computer's socket, or a server through ssh.
+    /// `None` until one is picked (no server saved yet).
+    target: Option<ygg_ipc::Target>,
+    inbox: Inbox,
+    cmd: Option<Sender<Cmd>>,
+    /// Wakes the window when a message arrives (from `setup`).
+    waker: Option<Waker>,
+}
+
+/// Also installed as the desktop icon (`contrib/desktop/`).
+static ICON_SVG: &[u8] = include_bytes!("../assets/yggdrasil.svg");
+/// Matches `yggdrasil.desktop`, so the desktop shows the right icon for the window.
+const APP_ID: &str = "yggdrasil";
+
+/// The fields `yggdrasil inventory add` takes, with the same defaults. Also
+/// edits an existing host, whose IP is fixed.
+pub struct HostForm {
+    /// `Some` when editing that host (its IP can't change); `None` when adding.
+    pub editing: Option<IpAddr>,
+    pub ip: TextEdit,
+    pub name: TextEdit,
+    pub user: TextEdit,
+    pub key: TextEdit,
+    pub groups: TextEdit,
+    /// Reachable from the internet: 0 internal, 1 port forwards, 2 public.
+    pub exposure: usize,
+    /// For port forwards: the ports, comma-separated.
+    pub exposed_ports: TextEdit,
+    /// What it runs on (`runs_on`): a host's name or IP, or empty for its own hardware.
+    pub runs_on: TextEdit,
+    /// Counts in the Overview's health and performance figures (`monitor`).
+    pub monitor: bool,
+    /// How it logs in: 0 Yggdrasil's key, 1 another key; `None` until picked
+    /// (the dialog then goes by the host's key).
+    pub login: Option<usize>,
+    /// Adding: add Yggdrasil's key to it now, signing in once with `password`.
+    pub install: bool,
+    pub password: TextEdit,
+    /// Adding as root: sign in once as another account (`via_user`) and use sudo.
+    pub via: bool,
+    pub via_user: TextEdit,
+    /// Adding: the host key check, for the IP it was for.
+    pub scan: Option<(IpAddr, Result<ygg_ipc::HostKeyScan, String>)>,
+    pub scanning: bool,
+    /// You compared the offered host key with the host's own, and it's the same.
+    pub host_key_ok: bool,
+    /// Why the last attempt failed.
+    pub error: Option<String>,
+    /// Sent to the service, waiting for its answer.
+    pub saving: bool,
+    /// Which opening of the form this is. It keys the form's scroll area, so
+    /// each opening starts at the top, even one that catches the last on its
+    /// way out.
+    pub opened: u64,
+}
+
+impl Default for HostForm {
+    fn default() -> Self {
+        let mut ip = TextEdit::new("");
+        ip.focused = true;
+        Self {
+            editing: None,
+            ip,
+            name: TextEdit::new(""),
+            // Root unless changed: it can run every check and update.
+            user: TextEdit::new("root"),
+            key: TextEdit::new(""),
+            groups: TextEdit::new(""),
+            exposure: 0,
+            exposed_ports: TextEdit::new(""),
+            runs_on: TextEdit::new(""),
+            monitor: true,
+            login: None,
+            install: true,
+            password: TextEdit::new("").secure(),
+            via: false,
+            via_user: TextEdit::new(""),
+            scan: None,
+            scanning: false,
+            host_key_ok: false,
+            error: None,
+            saving: false,
+            opened: 0,
+        }
+    }
+}
+
+impl HostForm {
+    /// Pre-filled with the host's current details. It opens with the dialog
+    /// itself focused, not a field: a field with the caret gets scrolled back
+    /// into view whenever the input method reports on it (IBus does as the
+    /// caret moves on screen), so the form couldn't be scrolled away from it.
+    pub fn edit(host: &Host) -> Self {
+        let name = TextEdit::new(host.name.clone().unwrap_or_default());
+        Self {
+            editing: Some(host.ip),
+            ip: TextEdit::new(host.ip.to_string()),
+            name,
+            user: TextEdit::new(host.ansible_user.clone().unwrap_or_else(|| "root".into())),
+            key: TextEdit::new(host.ssh_key.as_ref().map(|k| k.display().to_string()).unwrap_or_default()),
+            // `internet_facing` is the exposure setting's, so it isn't listed here.
+            groups: TextEdit::new(
+                host.groups.iter().filter(|g| *g != ygg_core::vuln::INTERNET_FACING).cloned().collect::<Vec<_>>().join(", "),
+            ),
+            exposure: match ygg_core::vuln::Exposure::of(host) {
+                ygg_core::vuln::Exposure::Internal => 0,
+                ygg_core::vuln::Exposure::Ports(_) => 1,
+                ygg_core::vuln::Exposure::Public => 2,
+            },
+            exposed_ports: TextEdit::new(match ygg_core::vuln::Exposure::of(host) {
+                ygg_core::vuln::Exposure::Ports(p) => p.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
+                _ => String::new(),
+            }),
+            runs_on: TextEdit::new(host.runs_on().unwrap_or_default()),
+            monitor: host.monitored(),
+            login: None,
+            install: false,
+            password: TextEdit::new("").secure(),
+            via: false,
+            via_user: TextEdit::new(""),
+            scan: None,
+            scanning: false,
+            host_key_ok: false,
+            error: None,
+            saving: false,
+            opened: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BulkAction {
+    Install,
+    Reboot,
+}
+
+/// "Add N hosts to <group>?", while open: the group, and the selected hosts it
+/// adds, as listed (those already in it are only counted).
+pub struct GroupConfirm {
+    pub group: String,
+    pub hosts: Vec<IpAddr>,
+    pub already: usize,
+    /// From the typed box, which empties once they're added.
+    pub typed: bool,
+}
+
+/// Which hosts a bulk install or reboot covers, and the sudo password if needed.
+pub struct BulkConfirm {
+    pub action: BulkAction,
+    /// The hosts it's for (the selection), as listed.
+    pub hosts: Vec<IpAddr>,
+    /// The ones still ticked.
+    pub selected: std::collections::BTreeSet<IpAddr>,
+    pub sudo: TextEdit,
+}
+
+impl BulkConfirm {
+    /// For these hosts: each ticked, except ones that aren't healthy or are busy.
+    pub fn new(s: &State, action: BulkAction, hosts: Vec<IpAddr>) -> Self {
+        let selected = s
+            .hosts
+            .iter()
+            .filter(|h| hosts.contains(&h.ip))
+            .filter(|h| s.busy(h).is_none() && s.health.get(&h.ip).is_none_or(|r| r.status == Status::Ok))
+            .map(|h| h.ip)
+            .collect();
+        Self { action, hosts, selected, sudo: TextEdit::new("").secure() }
+    }
+}
+
+/// "Install SSH key": which of your keys, who to log in as, and their password
+/// (masked; sent with the run, then wiped).
+pub struct KeyForm {
+    pub ip: IpAddr,
+    /// Your public keys, by name (`homelab` for ~/.ssh/homelab.pub).
+    pub keys: Vec<String>,
+    pub key: Option<String>,
+    pub user: TextEdit,
+    pub password: TextEdit,
+    /// Optional: a directory on the server to put the key in (an authorized_keys
+    /// file there) instead of the account's own ~/.ssh.
+    pub dir: TextEdit,
+    /// Write as root (sudo), with the same password. Off: a directory the
+    /// account can't write to fails.
+    pub sudo: bool,
+    pub error: Option<String>,
+}
+
+impl KeyForm {
+    /// `keys`: the public keys the service has (`State::ssh_keys`).
+    pub fn new(host: &Host, keys: &[String]) -> Self {
+        let keys = keys.to_vec();
+        let mut user = TextEdit::new(host.ansible_user.clone().unwrap_or_default());
+        user.focused = true;
+        // The host's own key if it's one of yours; otherwise you pick.
+        let own = host.ssh_key.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_owned);
+        Self {
+            ip: host.ip,
+            key: own.filter(|o| keys.contains(o)),
+            keys,
+            user,
+            password: TextEdit::new("").secure(),
+            dir: TextEdit::new(""),
+            sudo: false,
+            error: None,
+        }
+    }
+}
+
+/// "Add Yggdrasil's key to host" for a host already added: who to sign in as
+/// once, and the password (masked; sent with the request, then wiped).
+pub struct FleetForm {
+    pub ip: IpAddr,
+    /// Sign in as another account and use sudo, instead of as root.
+    pub via: bool,
+    pub account: TextEdit,
+    pub password: TextEdit,
+    pub error: Option<String>,
+}
+
+impl FleetForm {
+    pub fn new(ip: IpAddr) -> Self {
+        let mut password = TextEdit::new("").secure();
+        password.focused = true;
+        FleetForm { ip, via: false, account: TextEdit::new(""), password, error: None }
+    }
+}
+
+/// Deleting a host only goes ahead once DELETE is typed out exactly.
+pub struct DeleteConfirm {
+    pub ip: IpAddr,
+    pub typed: TextEdit,
+}
+
+impl DeleteConfirm {
+    pub const WORD: &str = "DELETE";
+
+    pub fn new(ip: IpAddr) -> Self {
+        let mut typed = TextEdit::new("");
+        typed.focused = true;
+        Self { ip, typed }
+    }
+
+    pub fn confirmed(&self) -> bool {
+        self.typed.text == Self::WORD
+    }
+}
+
+/// The "run a playbook" form. Passwords live only in masked edits until Run.
+pub struct RunForm {
+    pub limit: TextEdit,
+    pub check: bool,
+    pub diff: bool,
+    pub become_: bool,
+    pub ask_pass: bool,
+    pub ask_become_pass: bool,
+    pub ssh_password: TextEdit,
+    pub become_password: TextEdit,
+    /// Values for the selected playbook's own fields (its `yggdrasil_form`), by variable.
+    pub fields: std::collections::BTreeMap<String, TextEdit>,
+    /// The Extra variables line: what `-e` takes (`key=value …` or JSON).
+    pub extra: TextEdit,
+    /// The dropdown field that's open, by variable.
+    pub open_choice: Option<String>,
+    /// Why Run didn't start (a required field left empty).
+    pub error: Option<String>,
+}
+
+impl Default for RunForm {
+    fn default() -> Self {
+        Self {
+            limit: TextEdit::new(""),
+            check: false,
+            diff: false,
+            become_: false,
+            ask_pass: false,
+            ask_become_pass: false,
+            ssh_password: TextEdit::new("").secure(),
+            become_password: TextEdit::new("").secure(),
+            fields: Default::default(),
+            extra: TextEdit::new(""),
+            open_choice: None,
+            error: None,
+        }
+    }
+}
+
+impl State {
+    pub fn send(&self, cmd: Cmd) {
+        if let Some(tx) = &self.cmd {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// Why the Servers page needs you, if it does: no server yet, a locked key,
+    /// or the server turning this computer away. The connection dot pulses and
+    /// the Status page offers the way there.
+    pub fn servers_action(&self) -> Option<&'static str> {
+        if self.target.is_none() {
+            Some("No server is set up yet.")
+        } else if self.locked.is_some() {
+            Some("This computer's key is locked.")
+        } else if self.refused {
+            Some("The server refused this computer's sign-in.")
+        } else {
+            None
+        }
+    }
+
+    /// The page on screen: the one picked, or Servers while there's no server.
+    pub fn shown_page(&self) -> Page {
+        if self.target.is_none() { Page::Servers } else { self.page }
+    }
+
+    /// Whether this window may do what needs `access` (docs/adr/0001): what
+    /// its device's role allows (the server's own socket may do anything).
+    /// Buttons it may not use aren't shown at all.
+    pub fn can(&self, access: ygg_ipc::Access) -> bool {
+        ygg_ipc::role_allows(self.me.1, access)
+    }
+
+    /// Runs what's there: playbooks, checks and scans.
+    pub fn can_operate(&self) -> bool {
+        self.can(ygg_ipc::Access::Operate)
+    }
+
+    /// Changes things: inventory, schedules, playbooks, settings, accepted risks.
+    pub fn can_admin(&self) -> bool {
+        self.can(ygg_ipc::Access::Admin)
+    }
+
+    /// The service refused this window for being from an older version.
+    pub fn out_of_date(&self) -> bool {
+        self.error.as_deref().is_some_and(|e| e.contains("protocol mismatch") && e.contains("older than the service"))
+    }
+
+    pub fn host_label(&self, inventory_name: &str) -> String {
+        if inventory_name == ygg_core::appbom::APP_IP.to_string() {
+            return "Yggdrasil (this app)".into();
+        }
+        self.hosts
+            .iter()
+            .find(|h| h.inventory_name() == inventory_name)
+            .map_or_else(|| inventory_name.to_owned(), |h| h.to_string())
+    }
+
+    /// The one host selected on the Hosts page (none when several are).
+    pub fn selected_host(&self) -> Option<&Host> {
+        let mut picks = self.host_picks.iter();
+        let (Some(id), None) = (picks.next(), picks.next()) else { return None };
+        self.hosts.iter().find(|h| h.inventory_name() == *id)
+    }
+
+    /// Starts a health check from the GUI (one host, or all).
+    pub fn check_health(&mut self, ip: Option<IpAddr>) {
+        self.check_hosts(ip.into_iter().collect());
+    }
+
+    /// Starts a health check of these hosts (every host when empty).
+    pub fn check_hosts(&mut self, ips: Vec<IpAddr>) {
+        if !self.checking {
+            self.checking = true;
+            self.checking_ips = ips.clone();
+            self.send(Cmd::CheckHealth(ips));
+        }
+    }
+
+    /// What's running against this host right now, if anything: a health check
+    /// started here, or a playbook/ad-hoc run whose hosts include it.
+    pub fn busy(&self, host: &Host) -> Option<String> {
+        if self.checking && (self.checking_ips.is_empty() || self.checking_ips.contains(&host.ip)) {
+            return Some("Health check".into());
+        }
+        if self.abom_scanning.is_some_and(|t| t.is_none_or(|ip| ip == host.ip)) {
+            return Some("ABOM scan".into());
+        }
+        self.runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Running)
+            .find(|r| {
+                let limit_ok = r.options.limit.as_deref().is_none_or(|l| host.matches_pattern(l));
+                let pattern_ok = match &r.kind {
+                    ygg_core::run::RunKind::AdHoc { pattern, .. } => host.matches_pattern(pattern),
+                    ygg_core::run::RunKind::Playbook { .. } => true,
+                    ygg_core::run::RunKind::AbomScan { ip, ips, .. } | ygg_core::run::RunKind::VulnCheck { ip, ips } => {
+                        ygg_core::run::scan_hosts(*ip, ips).is_none_or(|l| l.contains(&host.ip))
+                    }
+                    ygg_core::run::RunKind::FleetKey { ips, .. } => ips.contains(&host.ip),
+                };
+                limit_ok && pattern_ok
+            })
+            .map(|r| format!("{} · run #{}", r.kind.label(), r.id))
+    }
+
+    pub fn selected_run_record(&self) -> Option<&RunRecord> {
+        let id = self.selected_run?;
+        self.runs.iter().find(|r| r.id == id)
+    }
+
+    /// Shows a run's log: replays it, and keeps following if it's still going.
+    pub fn select_run(&mut self, id: RunId) {
+        self.selected_run = Some(id);
+        self.runs_table.select(id.to_string());
+        self.log.clear();
+        self.expanded.clear();
+        self.log_generation += 1;
+        self.retry_password.clear();
+        self.send(Cmd::Follow { id, generation: self.log_generation });
+    }
+
+    pub fn start(&mut self, start: StartRun) {
+        self.send(Cmd::Start(Box::new(start)));
+    }
+
+    fn apply(&mut self, msg: Msg) {
+        match msg {
+            Msg::Snapshot(snap) => {
+                self.error = None;
+                self.refused = false;
+                self.loaded = true;
+                self.fresh_at = ygg_core::health::now_unix();
+                self.hosts = snap.hosts;
+                self.health = snap.health.into_iter().map(|h| (h.ip, h)).collect();
+                hosts::sort(self);
+                // Keep a live run's record from the event stream if it's newer.
+                self.runs = snap.runs;
+                self.playbooks = snap.playbooks;
+                self.app_status = snap.status;
+                self.schedules = snap.schedules;
+                self.abom = snap.abom;
+                self.docker = snap.docker;
+                self.vulns = snap.vulns;
+                self.setup = snap.setup;
+                self.system_schedules = snap.system_schedules;
+                self.trends = snap.trends;
+                self.accepted = snap.accepted;
+                self.ssh_keys = snap.ssh_keys;
+                self.me = snap.me;
+                self.fleet = snap.fleet;
+                // Ticked containers that are gone (removed, or their host) aren't ticked any more.
+                let exists: HashSet<String> = self.docker.iter().flat_map(|h| h.docker.containers.iter().map(|c| docker::Row::Container(h.ip, c.name.clone()).id())).collect();
+                self.docker_picks.retain(|id| exists.contains(id));
+                self.refilter();
+                // New runs since the search was asked: ask again.
+                if !self.runs_search.text.trim().is_empty() {
+                    self.send(Cmd::SearchRuns(self.runs_search.text.trim().to_lowercase()));
+                }
+            }
+            Msg::PlaybookOpened(path, text) => {
+                self.playbook_notice = None;
+                self.playbook_editor = Some(playbooks::Editor::new(path, text));
+            }
+            Msg::PlaybookSaved { saved, problems } => {
+                if saved {
+                    if let Some(ed) = self.playbook_editor.take() {
+                        let name = ed.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.playbook_notice = Some(if problems.is_empty() {
+                            format!("Saved {name}: it passes the syntax check. The previous version is kept as .{name}.previous.")
+                        } else {
+                            format!("Saved {name} anyway, although it failed the check. The previous version is kept as .{name}.previous.")
+                        });
+                    }
+                } else if let Some(ed) = self.playbook_editor.as_mut() {
+                    ed.saving = false;
+                    ed.problems = Some(problems);
+                }
+            }
+            Msg::PlaybookCreated(Ok(path)) => {
+                self.playbook_editor = None;
+                let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.playbook_notice = Some(format!("Created {file}: it passes the syntax check."));
+                self.playbooks_table.select(path.display().to_string());
+            }
+            Msg::PlaybookCreated(Err(problems)) => {
+                if let Some(ed) = self.playbook_editor.as_mut() {
+                    ed.saving = false;
+                    ed.problems = Some(problems);
+                }
+            }
+            Msg::PlaybookDeleted(path) => {
+                self.playbook_delete = None;
+                let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.playbook_notice = Some(format!("Deleted {file}. A copy is kept beside it as .{file}.deleted."));
+                if self.playbooks_table.is_selected(&path.display().to_string()) {
+                    self.playbooks_table.clear_selection();
+                }
+                self.playbooks.retain(|p| p.path != path);
+                self.refilter();
+            }
+            Msg::PlaybookDeleteFailed(e) => {
+                self.playbook_delete = None;
+                self.error = Some(e);
+            }
+            Msg::PlaybookEditFailed(e) => {
+                if let Some(ed) = self.playbook_editor.as_mut() {
+                    ed.saving = false;
+                }
+                self.error = Some(e);
+            }
+            Msg::RunMatches(text, ids) => {
+                self.runs_matches = Some((text, ids.into_iter().collect()));
+                self.refilter();
+            }
+            Msg::VulnChecked(list) => {
+                self.vuln_checking = false;
+                for v in list {
+                    match self.vulns.iter_mut().find(|x| x.ip == v.ip) {
+                        Some(x) => *x = v,
+                        None => self.vulns.push(v),
+                    }
+                }
+                self.vuln_rows = vulns::rows(self);
+            }
+            Msg::Accepted => self.accept_form = None,
+            Msg::AcceptFailed(e) => match &mut self.accept_form {
+                Some(f) => {
+                    f.saving = false;
+                    f.error = Some(e);
+                }
+                None => self.error = Some(e),
+            },
+            Msg::VulnCheckFailed(e) => {
+                self.vuln_checking = false;
+                self.error = Some(format!("Vulnerability check failed: {e}"));
+            }
+            Msg::Error(e) => {
+                self.docker_waiting = false;
+                self.error = Some(e);
+            }
+            Msg::Health(results) => {
+                self.checking = false;
+                self.checking_ips.clear();
+                for h in results {
+                    self.health.insert(h.ip, h);
+                }
+                hosts::sort(self);
+            }
+            Msg::HealthFailed(e) => {
+                self.checking = false;
+                self.checking_ips.clear();
+                self.error = Some(format!("health check failed: {e}"));
+            }
+            Msg::HostAdded(ip) => {
+                self.host_form = None;
+                self.page = Page::Hosts;
+                self.pick_host(&ip.to_string());
+                // A new host starts with a health check, so it isn't "not checked".
+                self.check_health(Some(ip));
+            }
+            Msg::HostSaved(ip) => {
+                self.host_form = None;
+                // Login details may have changed: check it with them.
+                self.check_health(Some(ip));
+            }
+            Msg::HostAddedWithKey { ip, run } => {
+                self.host_form = None;
+                self.pick_host(&ip.to_string());
+                // No health check yet: until the key is on it would only fail, and
+                // failed logins make a host's sshd turn the server away for a while.
+                // The service checks it once the key works.
+                self.page = Page::Runs;
+                self.select_run(run);
+            }
+            Msg::HostKeyScanned(ip, result) => {
+                if let Some(f) = &mut self.host_form {
+                    f.scanning = false;
+                    f.host_key_ok = false;
+                    f.scan = Some((ip, result));
+                }
+            }
+            Msg::AddFailed(e) => {
+                if let Some(f) = &mut self.host_form {
+                    f.saving = false;
+                    f.error = Some(e);
+                } else {
+                    // A save from outside the form (the Monitored switch).
+                    self.error = Some(e);
+                }
+            }
+            Msg::AbomScanned(mut list) => {
+                self.abom_scanning = None;
+                // The scan answers with hosts only; keep Yggdrasil's own row.
+                if let Some(app) = self.abom.iter().find(|a| a.ip == ygg_core::appbom::APP_IP).cloned() {
+                    list.insert(0, app);
+                }
+                self.abom = list;
+                // Show the fresh scan of whatever's selected.
+                if let Some(ip) = self.abom_selected() {
+                    self.abom_detail = None;
+                    self.send(Cmd::LoadAbom(ip));
+                } else if let Some(first) = self.abom.first().map(|a| a.ip) {
+                    self.select_abom(first);
+                }
+            }
+            Msg::AbomScanFailed(e) => {
+                self.abom_scanning = None;
+                self.error = Some(format!("ABOM scan failed: {e}"));
+            }
+            Msg::AbomLoaded(a) => {
+                if self.abom_selected().is_some_and(|ip| a.as_ref().is_some_and(|a| a.ip == ip)) {
+                    self.abom_detail = a.map(|b| *b);
+                    self.filter_packages();
+                }
+            }
+            Msg::ScheduleSaved(id) => {
+                // Only the form's own save closes the form (the On/Off switch saves too).
+                if self.schedule_form.as_ref().is_some_and(|f| f.saving) {
+                    self.schedule_form = None;
+                    self.schedules_table.select(id.to_string());
+                }
+            }
+            Msg::ScheduleFailed(e) => match &mut self.schedule_form {
+                Some(f) if f.saving => {
+                    f.saving = false;
+                    f.error = Some(e);
+                }
+                _ => self.error = Some(e),
+            },
+            Msg::HostDeleted(ip) => {
+                self.delete_host = None;
+                self.hosts.retain(|h| h.ip != ip);
+                self.health.remove(&ip);
+            }
+            // Docker actions stay on the Docker page, which shows the runs.
+            Msg::DockerStarted { runs, failed } => {
+                self.docker_waiting = false;
+                self.docker_last_runs = runs;
+                if !failed.is_empty() {
+                    self.error = Some(format!("couldn't start: {}", failed.join("; ")));
+                }
+            }
+            Msg::Device(checks) => self.device = checks,
+            Msg::Refused(e) => {
+                self.docker_waiting = false;
+                self.error = Some(e);
+                self.refused = true;
+            }
+            Msg::ServerHostKeys { host, port, result } => servers::host_keys(self, host, port, result),
+            Msg::KeyMade(result) => servers::key_made(self, result),
+            Msg::Unlocked(result) => servers::unlocked(self, result),
+            Msg::ServerSaved(result) => match result {
+                Ok(server) => {
+                    self.switch_to(Some(ygg_ipc::Target::Ssh(server)));
+                    self.page = Page::Status;
+                }
+                Err(e) => {
+                    self.servers.saving = false;
+                    self.servers.error = Some(e);
+                }
+            },
+            Msg::Started(id) => {
+                self.page = Page::Runs;
+                self.select_run(id);
+            }
+            Msg::Event { generation, event } => {
+                if generation != self.log_generation {
+                    return;
+                }
+                if let RunEvent::Finished { record } = &event {
+                    match self.runs.iter_mut().find(|r| r.id == record.id) {
+                        Some(r) => *r = record.clone(),
+                        None => self.runs.insert(0, record.clone()),
+                    }
+                }
+                self.log.push(event);
+            }
+        }
+    }
+}
+
+/// The details panel's width until it's dragged.
+const DETAILS_WIDTH: f32 = 360.0;
+
+fn init() -> State {
+    let (target, error) = first_target();
+    let mut s = new_state(target, error);
+    // Nothing to connect to yet: the page for adding a server.
+    if s.target.is_none() {
+        s.page = Page::Servers;
+    }
+    s
+}
+
+/// Where the window starts (docs/adr/0001, 0008): $YGG_SERVER, else the saved
+/// default server, else this computer's own service when it has one (on the
+/// server itself), else none yet.
+fn first_target() -> (Option<ygg_ipc::Target>, Option<String>) {
+    let saved = match ygg_ipc::Servers::load() {
+        Ok(saved) => saved,
+        Err(e) => return (None, Some(e)),
+    };
+    let named = std::env::var("YGG_SERVER").ok().filter(|s| !s.trim().is_empty());
+    let local = Paths::from_env().ok().map(|p| p.socket);
+    if named.is_none() && saved.default.is_none() {
+        return (local.filter(|p| p.exists()).map(ygg_ipc::Target::Local), None);
+    }
+    match saved.target(named.as_deref(), local) {
+        Ok(t) => (Some(t), None),
+        Err(e) => (None, Some(e)),
+    }
+}
+
+impl State {
+    /// Connects to the server it's set to: starts the worker that fetches
+    /// everything, unless there's none yet or its key is locked.
+    fn connect(&mut self) {
+        self.cmd = None;
+        self.locked = None;
+        let Some(target) = self.target.clone() else { return };
+        if let ygg_ipc::Target::Ssh(server) = &target
+            && let Some(key) = &server.identity
+            && !ssh_local::usable(key)
+        {
+            // A locked key would only fail, and failed logins get this computer shut out.
+            self.locked = Some(key.clone());
+            self.device = ssh_local::device_checks(&target);
+            return;
+        }
+        if let Some(waker) = self.waker.clone() {
+            self.cmd = Some(data::start(target, self.inbox.clone(), waker));
+        }
+    }
+
+    /// Changes the server this window shows: everything from the last one goes,
+    /// the window's own settings stay.
+    pub fn switch_to(&mut self, target: Option<ygg_ipc::Target>) {
+        let mut fresh = new_state(target, None);
+        fresh.nav_expanded = self.nav_expanded;
+        std::mem::swap(&mut fresh.inspector, &mut self.inspector);
+        fresh.saved_width = self.saved_width;
+        fresh.logo = self.logo.take();
+        fresh._images = self._images.take();
+        fresh.waker = self.waker.clone();
+        // What the old worker still says goes to its own inbox, never read again.
+        *self = fresh;
+        self.servers.reload();
+        self.connect();
+    }
+}
+
+fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
+    let mut hosts_table = TableState::new();
+    hosts_table.set_sort("host", SortDir::Ascending);
+    // Until the server says, a device is taken to be a viewer: nothing it may
+    // not do is offered. The server's own socket may do anything.
+    let me = match &target {
+        Some(ygg_ipc::Target::Local(_)) => (None, ygg_core::device::Role::Admin),
+        _ => (None, ygg_core::device::Role::Viewer),
+    };
+    State {
+        page: Page::Overview,
+        nav_expanded: false,
+        inspector: PaneState::new(DETAILS_WIDTH).range(260.0, 720.0),
+        error,
+        loaded: false,
+        fresh_at: 0,
+        hosts: Vec::new(),
+        health: HashMap::new(),
+        hosts_table,
+        host_sort: ("host".into(), SortDir::Ascending),
+        checking: false,
+        checking_ips: Vec::new(),
+        host_sudo: TextEdit::new("").secure(),
+        confirm_reboot: None,
+        host_form: None,
+        delete_host: None,
+        key_form: None,
+        fleet_form: None,
+        alerts_open: false,
+        host_picks: Default::default(),
+        host_anchor: None,
+        bulk_group: TextEdit::new(""),
+        saved_width: 0.0,
+        bulk: None,
+        group_confirm: None,
+        spare_edit: TextEdit::new(""),
+        runs: Vec::new(),
+        runs_table: TableState::new(),
+        selected_run: None,
+        log: Vec::new(),
+        log_generation: 0,
+        show_skipped: false,
+        expanded: HashSet::new(),
+        app_status: None,
+        retry_password: TextEdit::new("").secure(),
+        retry_run: None,
+        retry_ssh: TextEdit::new("").secure(),
+        retry_become: TextEdit::new("").secure(),
+        playbooks: Vec::new(),
+        playbooks_table: TableState::new(),
+        schedules: Vec::new(),
+        schedules_table: TableState::new(),
+        schedule_form: None,
+        delete_schedule: None,
+        abom: Vec::new(),
+        abom_table: TableState::new(),
+        abom_detail: None,
+        abom_filter: TextEdit::new(""),
+        abom_rows: Vec::new(),
+        packages_table: TableState::new(),
+        abom_scanning: None,
+        security_tab: SecurityTab::default(),
+        vulns: Vec::new(),
+        trends: Default::default(),
+        accepted: Vec::new(),
+        ssh_keys: Vec::new(),
+        me,
+        fleet: None,
+        rotate_confirm: false,
+        accept_form: None,
+        overview_alerts_open: false,
+        setup: Default::default(),
+        hosts_search: TextEdit::new(""),
+        hosts_shown: Vec::new(),
+        playbooks_search: TextEdit::new(""),
+        playbooks_shown: Vec::new(),
+        docker_search: TextEdit::new(""),
+        runs_search: TextEdit::new(""),
+        runs_shown: Vec::new(),
+        runs_matches: None,
+        vuln_search: TextEdit::new(""),
+        system_schedules: Vec::new(),
+        system_form: None,
+        playbook_editor: None,
+        playbook_delete: None,
+        playbook_notice: None,
+        vuln_rows: Vec::new(),
+        vulns_table: TableState::new(),
+        vuln_filter: vulns::Filter::default(),
+        vuln_checking: false,
+        security_alerts_open: false,
+        docker: Vec::new(),
+        docker_rows: Vec::new(),
+        docker_table: TableState::new(),
+        docker_confirm_down: None,
+        docker_waiting: false,
+        docker_last_runs: Vec::new(),
+        docker_picks: Default::default(),
+        docker_anchor: None,
+        docker_bulk: None,
+        form: RunForm::default(),
+        logo: None,
+        _images: None,
+        servers: servers::ServersPage::load(),
+        locked: None,
+        device: Vec::new(),
+        refused: false,
+        target,
+        inbox: Default::default(),
+        cmd: None,
+        waker: None,
+    }
+}
+
+fn setup(s: &mut State, waker: Waker) {
+    let images = rune::ImageCache::new(waker.clone());
+    // Rasterised at 2×; smaller scales use its mips.
+    let logo = images.svg(ICON_SVG, nav::LOGO, 2.0);
+    // A 256-unit SVG takes a millisecond; waiting means it's there on the first frame.
+    let _ = logo.wait();
+    s.logo = Some(logo);
+    s._images = Some(images);
+
+    s.waker = Some(waker);
+    // Screenshots of made-up data mustn't have the server's arrive on top.
+    let fixture = std::env::var("YGG_SNAP_FIXTURE").as_deref() == Ok("1");
+    if s.error.is_none() && !fixture {
+        s.connect();
+        // A locked key: its passphrase first.
+        if s.locked.is_some() {
+            s.page = Page::Servers;
+        }
+    }
+    // The details panel as wide as it was left.
+    if let Some(w) = prefs::details_width() {
+        s.inspector.set_width(w);
+    }
+    s.saved_width = s.inspector.width();
+}
+
+fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
+    // A drag on the details panel's edge that's finished: remember the width.
+    if !s.inspector.is_resizing() && (s.inspector.width() - s.saved_width).abs() >= 1.0 {
+        s.saved_width = s.inspector.width();
+        prefs::save_details_width(s.saved_width);
+    }
+    let msgs: Vec<Msg> = std::mem::take(&mut *s.inbox.lock().unwrap());
+    let changed = !msgs.is_empty();
+    for m in msgs {
+        s.apply(m);
+    }
+    changed
+}
+
+fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if shell::is_sidebar_toggle(ev) {
+        // The usual sidebar shortcut grows or shrinks the navigation rail.
+        s.nav_expanded = !s.nav_expanded;
+        return true;
+    }
+    false
+}
+
+// ---- shared look ----
+
+/// A coloured dot and the status word beside it, for the Status columns on
+/// Hosts and Docker (the user wanted the dots there).
+pub fn status_dot(k: &Kit, color: Color, label: &str) -> El {
+    row()
+        .gap(7.0)
+        .center_y()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden())
+        .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).truncate().shrink().min_w(0.0).help_when_truncated(label.to_owned()))
+}
+
+/// A status word ("Healthy", "Low on disk"), in its colour only when it isn't
+/// the everyday state (mint), so problems stand out. No dot.
+pub fn status_text(k: &Kit, color: Color, label: &str) -> El {
+    let ink = if color == theme::color(theme::MINT) { k.c.text_base } else { color };
+    text(label.to_owned()).font(k.ty.ui).color(ink).truncate().shrink().min_w(0.0).help_when_truncated(label.to_owned())
+}
+
+impl State {
+    /// Recomputes what every searchable table shows, after its data or its
+    /// search changed.
+    pub fn refilter(&mut self) {
+        let q = |e: &TextEdit| e.text.trim().to_lowercase();
+        let has = |text: &str, n: &str| text.to_lowercase().contains(n);
+
+        let n = q(&self.hosts_search);
+        self.hosts_shown = (0..self.hosts.len())
+            .filter(|&i| {
+                let h = &self.hosts[i];
+                n.is_empty() || h.ip.to_string().contains(&n) || h.name.as_deref().is_some_and(|x| has(x, &n))
+            })
+            .collect();
+
+        let n = q(&self.playbooks_search);
+        self.playbooks_shown = (0..self.playbooks.len())
+            .filter(|&i| {
+                let p = &self.playbooks[i];
+                n.is_empty()
+                    || p.path.file_name().is_some_and(|f| has(&f.to_string_lossy(), &n))
+                    || p.title.as_deref().is_some_and(|t| has(t, &n))
+            })
+            .collect();
+
+        // Runs: the service's matches for this text; until they arrive, the runs' names.
+        let n = q(&self.runs_search);
+        let matches = self.runs_matches.as_ref().filter(|(t, _)| *t == n).map(|(_, ids)| ids);
+        self.runs_shown = (0..self.runs.len())
+            .filter(|&i| {
+                let r = &self.runs[i];
+                n.is_empty() || matches.map_or_else(|| has(&r.kind.label(), &n), |ids| ids.contains(&r.id))
+            })
+            .collect();
+
+        let n = q(&self.docker_search);
+        let labels: HashMap<IpAddr, String> = self.hosts.iter().map(|h| (h.ip, h.to_string())).collect();
+        self.docker_rows = docker::rows_matching(&self.docker, &n, &labels);
+        self.vuln_rows = vulns::rows(self);
+    }
+}
+
+/// A search box above a table; `changed` re-filters as you type.
+pub fn search_box(k: &Kit, edit: &TextEdit, placeholder: &str, key: &str, get: fn(&mut State) -> &mut TextEdit, changed: fn(&mut State)) -> El {
+    rune_kit::TextInput::new(edit)
+        .label(placeholder)
+        .placeholder(placeholder)
+        .on_edit(get)
+        .on_change(move |s: &mut State, _| changed(s))
+        .build(k)
+        .w(360.0)
+        .key(key.to_owned())
+}
+
+/// "Last full scan 4m ago", muted, beside a page's scan or refresh button.
+pub fn last_ran(k: &Kit, what: &str, at: Option<u64>) -> El {
+    let words = match at {
+        Some(t) => format!("{what} {} ago", ygg_core::health::short_duration(ygg_core::health::now_unix().saturating_sub(t))),
+        None => format!("{what}: never"),
+    };
+    text(words).font(k.ty.text_xsmall).color(theme::muted()).key("last-ran")
+}
+
+/// A page's toolbar actions with the "last ran" note in front.
+pub fn with_last_ran(k: &Kit, what: &str, at: Option<u64>, actions: El) -> El {
+    row().gap(12.0).center_y().child(last_ran(k, what, at)).child(actions)
+}
+
+/// A message across the top of a page: what happened and what to do.
+pub fn banner(k: &Kit, color: Color, msg: &str) -> El {
+    row()
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(theme::panel())
+        .child(el().size(8.0, 8.0).radius(4.0).fill(color))
+        .child(text(msg.to_owned()).font(k.ty.ui).color(k.c.text_base).wrap().shrink())
+}
+
+/// A titled block of label/value rows (status page, host details).
+pub fn section(k: &Kit, key: &str, title: &str) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .gap(6.0)
+        .child(text(title.to_owned()).font(theme::heading()).color(k.c.text_base).pb(2.0))
+}
+
+pub fn field(k: &Kit, label: &str, value: impl Into<String>) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .justify_between()
+        .child(text(label.to_owned()).font(k.ty.ui).color(theme::muted()))
+        .child(text(value.into()).font(k.ty.ui).color(k.c.text_base).wrap().shrink())
+}
+
+/// What a page puts in the window.
+pub struct PageView {
+    pub main: El,
+    pub actions: Option<El>,
+    pub inspector: Option<El>,
+    /// Menus and popovers the page opens, mounted above everything.
+    pub overlays: Vec<El>,
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let k = theme::kit();
+    let page = match s.shown_page() {
+        Page::Overview => overview::view(s, &k),
+        Page::Hosts => hosts::view(s, &k),
+        Page::Docker => docker::view(s, &k),
+        Page::Runs => runs::view(s, &k),
+        Page::Playbooks => playbooks::view(s, &k),
+        Page::Schedules => schedules::view(s, &k),
+        Page::Abom => vulns::security_view(s, &k),
+        Page::Status => status::view(s, &k),
+        Page::Servers => servers::view(s, &k),
+    };
+
+    let mut main = col()
+        .key("main")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .px(20.0)
+        .pb(20.0)
+        .gap(14.0)
+        // A faint rule between the title bar and the page.
+        .child(el().key("title-rule").w_full().h(1.0).fill(theme::color(theme::LINE)));
+    if let Some(e) = &s.error {
+        main = main.child(banner(&k, theme::color(theme::EMBER), e).key("error"));
+    }
+    main = main.child(page.main);
+
+    // Popups (menus, add/edit/delete host, bulk actions) sit above everything.
+    let mut layer = page.overlays;
+    // The page's name at the top of the panel, its actions on the right, and
+    // the alerts button at the far right on every page.
+    let mut toolbar = Toolbar::new().leading(nav::page_title(s, &k));
+    if let Some(actions) = page.actions {
+        toolbar = toolbar.trailing(actions);
+    }
+    toolbar = toolbar.trailing(nav::security_alerts(s, &k, &mut layer));
+    toolbar = toolbar.trailing(nav::alerts(s, &k, &mut layer));
+    let mut split = SplitView::new(main)
+        .toolbar(toolbar)
+        // No sidebar in the split (the rail is beside it), so no room for its toggle:
+        // the title lines up with the page (28 = the 8-point frame + the page's 20).
+        .sidebar_toggle(shell::SidebarToggle::new().edge(28.0))
+        // The rail owns the window's leading corner and clears any window buttons there.
+        .titlebar_inset(0.0)
+        .frame_inset(8.0)
+        .toolbar_in_panel()
+        .reduced_motion(cx.is_reduced_motion());
+    if let Some(details) = page.inspector {
+        // A card like the main panel: the lighter inside colour, on the darker outside.
+        let card = row()
+            .key("details-card")
+            .w_full()
+            .h_full()
+            // No top padding: the window's 8-point strip above both panels is already
+            // there, so the card's top lines up with the main panel's.
+            .pr(8.0)
+            .pb(8.0)
+            // The edge it's dragged by (the split view's grip sits over it): a short
+            // bar in the gap, so it's plain the panel can be made wider.
+            .child(
+                col()
+                    .key("details-handle")
+                    .w(8.0)
+                    .h_full()
+                    .center()
+                    .a11y_hidden()
+                    .child(el().w(3.0).h(36.0).radius(1.5).fill(theme::color(theme::LINE))),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .fill(theme::color(theme::OUTSIDE))
+                    .radius(k.radius.lg)
+                    .border(1.0, k.c.border_muted)
+                    .clip_rounded(k.radius.lg)
+                    .child(details),
+            );
+        split = split.inspector(&s.inspector, |s: &mut State| &mut s.inspector, card);
+    }
+    hosts::dialogs(s, &k, &mut layer);
+    docker::dialogs(s, &k, &mut layer);
+    accepted::dialog(s, &k, &mut layer);
+    status::dialogs(s, &k, &mut layer);
+    schedules::dialogs(s, &k, &mut layer);
+    // The navigation rail sits beside the split, not in it: the split's own
+    // sidebar can only be open or hidden, not shrunk to icons.
+    let window = row().key("window").w_full().h_full().child(nav::rail(s, &k, cx.titlebar_inset())).child(split.build(&k).grow(1.0).min_w(0.0));
+    rune_kit::root(window, layer)
+}
+
+// ---- headless scenes: real data, fetched synchronously ----
+
+fn load_now(s: &mut State) {
+    // `YGG_SNAP_NAV=expanded` shows the navigation with its names.
+    s.nav_expanded = std::env::var("YGG_SNAP_NAV").as_deref() == Ok("expanded");
+    // `YGG_SNAP_ALERTS=open` opens the alerts list.
+    s.alerts_open = std::env::var("YGG_SNAP_ALERTS").as_deref() == Ok("open");
+    // `YGG_SNAP_ALERTS=security` opens the shield's list instead.
+    s.security_alerts_open = std::env::var("YGG_SNAP_ALERTS").as_deref() == Ok("security");
+    // `YGG_SNAP_FIXTURE=1`: made-up hosts and containers (documentation
+    // addresses) instead of the server's, for pages a fresh server leaves empty.
+    // This computer's side (saved servers, ~/.ssh) is still read from $HOME: give
+    // it a made-up home for screenshots others will see.
+    if std::env::var("YGG_SNAP_FIXTURE").as_deref() == Ok("1") {
+        if let Some(target) = s.target.clone() {
+            s.device = ssh_local::device_checks(&target);
+        }
+        return fixture(s);
+    }
+    let Some(target) = s.target.clone() else { return };
+    s.device = ssh_local::device_checks(&target);
+    match data::fetch(&target) {
+        Ok(snap) => s.apply(Msg::Snapshot(Box::new(snap))),
+        Err(e) => s.error = Some(e.to_string()),
+    }
+    // `YGG_SNAP_SEARCH=text` types it into every page's search box (runs ask the service).
+    if let Ok(q) = std::env::var("YGG_SNAP_SEARCH") {
+        for e in [&mut s.hosts_search, &mut s.playbooks_search, &mut s.docker_search, &mut s.runs_search, &mut s.vuln_search] {
+            *e = TextEdit::new(q.clone());
+        }
+        if let Some(Ok(ids)) = s.target.as_ref().map(|t| ygg_ipc::Client::open(t).and_then(|mut c| c.search_runs(&q))) {
+            s.runs_matches = Some((q.trim().to_lowercase(), ids.into_iter().collect()));
+        }
+        s.refilter();
+    }
+}
+
+/// Made-up data for screenshots (`YGG_SNAP_FIXTURE=1`).
+fn fixture(s: &mut State) {
+    use ygg_core::docker::{ComposeProject, Container, Docker, DockerHost, ImageCheck, ImageVerdict};
+    s.loaded = true;
+    s.error = None;
+    s.me = (Some("desktop".into()), ygg_core::device::Role::Admin);
+    let host = |ip: &str, name: &str, groups: &[&str]| {
+        let mut h = Host::new(ip.parse().unwrap());
+        h.name = Some(name.into());
+        h.ansible_user = Some("root".into());
+        h.groups = groups.iter().map(|g| (*g).to_owned()).collect();
+        h
+    };
+    s.hosts = vec![
+        host("192.0.2.10", "media.example.lan", &["lan"]),
+        host("192.0.2.11", "vps.example.lan", &["lan", ygg_core::vuln::INTERNET_FACING]),
+        host("192.0.2.26", "docker1.example.lan", &["lan", "docker"]),
+        host("192.0.2.50", "docker2.example.lan", &["docker"]),
+    ];
+    for h in &s.hosts {
+        let mut r = HostHealth { status: Status::Ok, checked_at: ygg_core::health::now_unix(), ..HostHealth::unchecked(h.ip) };
+        if h.ip.to_string() == "192.0.2.10" {
+            r.status = Status::Degraded;
+            r.detail = Some("/ 96% full".into());
+            r.filesystems = vec![ygg_core::health::Filesystem { mount: "/".into(), size_kb: 100, used_kb: 96, avail_kb: 4, use_percent: 96 }];
+        }
+        s.health.insert(h.ip, r);
+    }
+    let c = |name: &str, project: Option<&str>, state: &str| Container {
+        id: format!("{name}0000000000"),
+        name: name.into(),
+        image: format!("example/{name}:latest"),
+        state: state.into(),
+        status: if state == "running" { "Up 3 days".into() } else { "Exited (0) 2 days ago".into() },
+        ports: String::new(),
+        project: project.map(Into::into),
+        service: project.map(|_| name.into()),
+    };
+    let project = |name: &str| ComposeProject { name: name.into(), working_dir: format!("/srv/{name}"), config_files: vec![format!("/srv/{name}/compose.yml")], last_seen: 0 };
+    let now = ygg_core::health::now_unix();
+    s.docker = vec![
+        DockerHost {
+            ip: "192.0.2.26".parse().unwrap(),
+            scanned_at: now,
+            scan_error: None,
+            docker: Docker {
+                version: Some("28.5.1".into()),
+                compose_version: Some("2.40.0".into()),
+                containers: vec![c("sonarr", Some("media"), "running"), c("radarr", Some("media"), "running"), c("zomboid", Some("games"), "exited"), c("watchtower", None, "running")],
+                projects: vec![project("games"), project("media")],
+                images: vec![ImageCheck { container_id: "sonarr0000000000".into(), container: "sonarr".into(), image: "example/sonarr:latest".into(), verdict: ImageVerdict::Newer, accepted: false }],
+                images_checked_at: Some(now),
+                ..Default::default()
+            },
+        },
+        DockerHost {
+            ip: "192.0.2.50".parse().unwrap(),
+            scanned_at: now,
+            scan_error: None,
+            docker: Docker { containers: vec![c("prowlarr", Some("arr"), "running")], projects: vec![project("arr")], ..Default::default() },
+        },
+    ];
+    let now = ygg_core::health::now_unix();
+    // The service's own status, Yggdrasil's key and this device, for the Status
+    // page: a server installed from the packages, everything in order, secrets not
+    // set up (a grey row).
+    let file = |label: &str, path: &str, mode: Option<u32>, expected: u32, note: Option<&str>| ygg_ipc::FileCheck {
+        label: label.into(),
+        path: path.into(),
+        mode,
+        expected,
+        problem: None,
+        fix: None,
+        note: note.map(Into::into),
+    };
+    s.app_status = Some(ygg_ipc::AppStatus {
+        version: env!("CARGO_PKG_VERSION").into(),
+        protocol: ygg_ipc::PROTOCOL_VERSION,
+        build: ygg_core::BUILD_ID.into(),
+        pid: 1234,
+        user: "yggdrasil".into(),
+        hostname: "ygg".into(),
+        os: "Fedora Linux 44 (Server Edition)".into(),
+        started_at: now - 3 * 86_400,
+        health_interval_secs: 0,
+        health_schedule: "Every 5 minutes".into(),
+        last_health_round: Some(now - 60),
+        running_runs: 0,
+        database: ygg_ipc::DbStatus {
+            path: "/var/lib/yggdrasil/yggdrasil.redb".into(),
+            size_bytes: 2 * 1024 * 1024,
+            schema_version: 1,
+            hosts: 4,
+            groups: 3,
+            health_records: 4,
+            runs: 1,
+            run_events: 40,
+        },
+        ansible: ygg_ipc::AnsibleStatus {
+            core_version: Some("2.20.0".into()),
+            posix_version: Some("2.1.0".into()),
+            inventory_script: "/usr/bin/yggdrasil-inventory".into(),
+            playbook_dirs: vec![
+                ygg_ipc::PlaybookDirStatus { path: "/usr/share/yggdrasil/playbooks".into(), exists: true, playbooks: 12, builtin: true },
+                ygg_ipc::PlaybookDirStatus { path: "/var/lib/yggdrasil/playbooks".into(), exists: true, playbooks: 1, builtin: false },
+            ],
+        },
+        secrets: 0,
+        files: vec![
+            file("Service socket", "/run/yggdrasil/yggdrasil.sock", Some(0o600), 0o600, None),
+            file("Database folder", "/var/lib/yggdrasil", Some(0o700), 0o700, None),
+            file("Database", "/var/lib/yggdrasil/yggdrasil.redb", Some(0o600), 0o600, None),
+            file("Master key", "/var/lib/yggdrasil/.treeroot/heartwood.key", None, 0o600, Some("Not configured (required only for secrets). To configure it, run on the server: sudo yggdrasil-admin init")),
+            file("SSH folder", "/var/lib/yggdrasil/.ssh", Some(0o700), 0o700, None),
+            file("Devices' keys", "/var/lib/yggdrasil/.ssh/authorized_keys", Some(0o600), 0o600, None),
+            file("SSH key, used by 4 hosts", "/var/lib/yggdrasil/.ssh/yggdrasil-20261127", Some(0o600), 0o600, None),
+            file("Known hosts", "/var/lib/yggdrasil/.ssh/known_hosts", Some(0o644), 0o644, None),
+            file("Inventory script", "/usr/bin/yggdrasil-inventory", Some(0o755), 0o755, None),
+            file("Service unit", "/usr/lib/systemd/system/yggdrasild.service", Some(0o644), 0o644, None),
+        ],
+    });
+    s.fleet = Some(ygg_ipc::FleetStatus {
+        key: Some(ygg_ipc::KeyInfo {
+            name: "yggdrasil-20261127".into(),
+            fingerprint: "SHA256:q2Vd8fXo1mP4yN7kR0aT5bLc9wHs3jEu6iGz2nKtQxY".into(),
+            created_at: now - 2 * 86_400,
+        }),
+        previous: None,
+        path: Some("/var/lib/yggdrasil/.ssh/yggdrasil-20261127".into()),
+        on_key: s.hosts.iter().map(|h| h.ip).collect(),
+        waiting: Vec::new(),
+        other: Vec::new(),
+    });
+    s.me = (Some("laptop".into()), ygg_core::device::Role::Admin);
+    // A built-in playbook and one of your own (the Playbooks page and its dialogs).
+    let pb = |path: &str, title: &str, builtin: bool| PlaybookInfo {
+        path: path.into(),
+        title: Some(title.into()),
+        fields: vec![],
+        asks_password: false,
+        vars_help: vec![],
+        builtin,
+    };
+    s.playbooks = vec![
+        pb("/usr/share/yggdrasil/playbooks/check-for-updates.yaml", "Check for updates", true),
+        pb("/var/lib/yggdrasil/playbooks/restart-plex-server.yaml", "Restart Plex server", false),
+    ];
+    // One partial run, for the Runs page and its Retry dialog.
+    let recap = |failed, unreachable| ygg_core::run::HostRecap { ok: 4, failed, unreachable, ..Default::default() };
+    s.runs = vec![RunRecord {
+        id: 12,
+        kind: ygg_core::run::RunKind::Playbook { path: "/usr/share/yggdrasil/playbooks/update-and-reboot-if-needed.yaml".into() },
+        options: ygg_core::run::RunOptions { limit: Some("lan".into()), ..Default::default() },
+        started_at: now - 1800,
+        finished_at: Some(now - 1500),
+        status: RunStatus::Partial,
+        exit_code: Some(2),
+        hosts: [("192.0.2.10", recap(0, 0)), ("192.0.2.11", recap(1, 0)), ("192.0.2.26", recap(0, 1))].into_iter().map(|(h, r)| (h.to_owned(), r)).collect(),
+        used_password: false,
+        used_become_password: true,
+        retry_of: None,
+        schedule: None,
+        error: None,
+        not_monitored: Vec::new(),
+        started_by: Some("laptop".into()),
+    }];
+    s.refilter();
+}
+
+fn scene_hosts(s: &mut State) {
+    load_now(s);
+    s.page = Page::Hosts;
+    // `YGG_SNAP_HOST=<ip>` picks the host whose details show; `<ip>,<ip>,…` several.
+    let want = std::env::var("YGG_SNAP_HOST").unwrap_or_default();
+    if let Some(h) = s.hosts.iter().find(|h| want.split(',').next() == Some(h.ip.to_string().as_str())).or(s.hosts.first()) {
+        let id = h.inventory_name();
+        s.pick_host(&id);
+    }
+    for more in want.split(',').skip(1) {
+        if let Some(id) = s.hosts.iter().find(|h| h.ip.to_string() == more).map(Host::inventory_name) {
+            s.toggle_host(&id);
+        }
+    }
+    // `YGG_SNAP_DIALOG=add|edit|delete|install-key|bulk-menu|bulk-install|bulk-reboot|group` opens that popup.
+    match std::env::var("YGG_SNAP_DIALOG").as_deref() {
+        // Adding the selected hosts (`YGG_SNAP_HOST=<ip>,<ip>,…`) to the first group.
+        Ok("group") => {
+            let picked: Vec<&Host> = s.hosts.iter().filter(|h| s.host_picks.contains(&h.inventory_name())).collect();
+            let group = picked.iter().flat_map(|h| h.groups.iter()).find(|g| *g != ygg_core::vuln::INTERNET_FACING).cloned().unwrap_or_else(|| "lan".into());
+            let hosts: Vec<IpAddr> = picked.iter().filter(|h| !h.groups.contains(&group)).map(|h| h.ip).collect();
+            let already = picked.len() - hosts.len();
+            s.group_confirm = Some(GroupConfirm { group, hosts, already, typed: false });
+        }
+        Ok("bulk-install") => s.bulk = Some(BulkConfirm::new(s, BulkAction::Install, s.hosts.iter().map(|h| h.ip).collect())),
+        Ok("bulk-reboot") => s.bulk = Some(BulkConfirm::new(s, BulkAction::Reboot, s.hosts.iter().map(|h| h.ip).collect())),
+        Ok("add") => s.host_form = Some(HostForm::default()),
+        Ok("edit") => s.host_form = s.selected_host().map(HostForm::edit),
+        Ok("install-key") => s.key_form = s.selected_host().map(|h| KeyForm::new(h, &s.ssh_keys)),
+        Ok("delete") => {
+            if let Some(h) = s.selected_host() {
+                let mut d = DeleteConfirm::new(h.ip);
+                d.typed = TextEdit::new("DELE");
+                s.delete_host = Some(d);
+            }
+        }
+        // The Accept dialog for the host's first full disk.
+        Ok("accept") => {
+            if let Some(r) = s.selected_host().and_then(|h| s.health.get(&h.ip))
+                && let Some(f) = r.filesystems.iter().find(|f| f.use_percent >= ygg_core::health::DISK_WARN_PERCENT)
+            {
+                s.accept_form = Some(accepted::AcceptForm::for_snapshot(r.ip, ygg_core::accept::disk(&f.mount), format!("{} {}% full", f.mount, f.use_percent)));
+                // `YGG_SNAP_COVERS=lan` picks that group in it.
+                if let (Ok(g), Some(f)) = (std::env::var("YGG_SNAP_COVERS"), s.accept_form.as_mut()) {
+                    f.covers = accepted::Covers::Wide(ygg_core::accept::Scope::Group(g));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scene_runs(s: &mut State) {
+    load_now(s);
+    s.page = Page::Runs;
+    // `YGG_SNAP_RUN=<id>` picks the run; else the newest. Its log loads now.
+    let want = std::env::var("YGG_SNAP_RUN").ok().and_then(|v| v.parse::<RunId>().ok());
+    let pick = s.runs.iter().find(|r| Some(r.id) == want).or(s.runs.first()).map(|r| r.id);
+    // `YGG_SNAP_DIALOG=retry` opens its Retry dialog.
+    if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("retry") {
+        s.retry_run = pick;
+    }
+    let fixture = std::env::var("YGG_SNAP_FIXTURE").as_deref() == Ok("1");
+    if let Some(id) = pick {
+        s.selected_run = Some(id);
+        s.runs_table.select(id.to_string());
+        if let Some(Ok(mut c)) = s.target.as_ref().filter(|_| !fixture).map(ygg_ipc::Client::open) {
+            let mut log = Vec::new();
+            let _ = c.follow_run(id, |ev| log.push(ev.clone()));
+            s.log = log;
+        }
+    }
+}
+
+fn scene_playbooks(s: &mut State) {
+    load_now(s);
+    s.page = Page::Playbooks;
+    // `YGG_SNAP_PLAYBOOK=install-ssh-key-with-password` picks that one.
+    let want = std::env::var("YGG_SNAP_PLAYBOOK").unwrap_or_default();
+    if let Some(p) = s.playbooks.iter().find(|p| p.path.file_stem().is_some_and(|n| n == want.as_str())).or(s.playbooks.first()) {
+        s.playbooks_table.select(p.path.display().to_string());
+    }
+    s.form.limit = TextEdit::new(s.hosts.first().map(|h| h.inventory_name()).unwrap_or_default());
+    s.form.check = true;
+    s.form.ask_pass = std::env::var("YGG_SNAP_FIELDS").is_err();
+    // `YGG_SNAP_DIALOG=playbook-new` opens a new one, filled in; `playbook-delete`
+    // asks about deleting the selected one.
+    match std::env::var("YGG_SNAP_DIALOG").as_deref() {
+        Ok("playbook-new") => {
+            let mut e = playbooks::Editor::create();
+            e.name = Some(TextEdit::new("Restart Plex server"));
+            e.text = TextEdit::new("- name: Restart Plex server\n  hosts: all\n  become: true\n  tasks:\n    - name: Restart it\n      ansible.builtin.systemd:\n        name: plexmediaserver\n        state: restarted\n");
+            s.playbook_editor = Some(e);
+        }
+        Ok("playbook-delete") => s.playbook_delete = s.playbooks_table.selected().next().map(std::path::PathBuf::from),
+        _ => {}
+    }
+    // `YGG_SNAP_DIALOG=playbook-editor` opens the selected playbook in the editor.
+    if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("playbook-editor")
+        && let Some(path) = s.playbooks_table.selected().next().map(std::path::PathBuf::from)
+        && let Some(Ok(text)) = s.target.as_ref().map(|t| ygg_ipc::Client::open(t).and_then(|mut c| c.read_playbook(path.clone())))
+    {
+        s.playbook_editor = Some(playbooks::Editor::new(path, text));
+    }
+    // `YGG_SNAP_FIELDS="docker_action=pull-up compose_project=docker"` fills fields;
+    // `YGG_SNAP_CHOICE=docker_action` opens that dropdown; `YGG_SNAP_EXTRA` fills Extra variables.
+    for pair in std::env::var("YGG_SNAP_FIELDS").unwrap_or_default().split_whitespace() {
+        if let Some((k, v)) = pair.split_once('=') {
+            s.form.fields.insert(k.to_owned(), TextEdit::new(v));
+        }
+    }
+    s.form.open_choice = std::env::var("YGG_SNAP_CHOICE").ok();
+    if let Ok(extra) = std::env::var("YGG_SNAP_EXTRA") {
+        s.form.extra = TextEdit::new(extra);
+    }
+}
+
+fn scene_schedules(s: &mut State) {
+    load_now(s);
+    s.page = Page::Schedules;
+    if let Some(v) = s.schedules.first() {
+        s.schedules_table.select(v.schedule.id.to_string());
+    }
+    // `YGG_SNAP_DIALOG=schedule-form` opens a filled-in form.
+    if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("schedule-form") {
+        let mut f = schedules::ScheduleForm::new();
+        f.name = TextEdit::new("Sunday updates");
+        f.description = TextEdit::new("Update and reboot the media servers together");
+        for want in ["install-available-updates.yaml", "reboot-and-wait-for-hosts.yaml"] {
+            if let Some(p) = s.playbooks.iter().find(|p| p.path.ends_with(want)) {
+                f.steps.push(p.path.clone());
+            }
+        }
+        for h in s.hosts.iter().take(4) {
+            f.hosts.insert(h.ip);
+        }
+        s.schedule_form = Some(f);
+    }
+}
+
+fn scene_abom(s: &mut State) {
+    load_now(s);
+    s.page = Page::Abom;
+    // `YGG_SNAP_HOST=<ip>` picks the host; its package list loads now.
+    let want = std::env::var("YGG_SNAP_HOST").unwrap_or_default();
+    if let Some(ip) = s.abom.iter().map(|a| a.ip).find(|ip| ip.to_string() == want).or(s.abom.first().map(|a| a.ip)) {
+        s.abom_table.select(ip.to_string());
+        if let Some(Ok(mut c)) = s.target.as_ref().map(ygg_ipc::Client::open) {
+            s.abom_detail = if ip == ygg_core::appbom::APP_IP {
+                c.app_bom().ok().map(|b| b.as_abom(ygg_core::health::now_unix()))
+            } else {
+                c.abom_host(ip).ok().flatten()
+            };
+        }
+        if let Ok(f) = std::env::var("YGG_SNAP_FILTER") {
+            s.abom_filter = TextEdit::new(f);
+        }
+        s.filter_packages();
+    }
+    // `YGG_SNAP_TAB=vulns` shows the Vulnerabilities tab; `YGG_SNAP_VULN=<id>` picks one
+    // (the first when not given); `YGG_SNAP_FILTER=all` adds the ones that don't count.
+    if std::env::var("YGG_SNAP_TAB").as_deref() == Ok("vulns") {
+        s.security_tab = SecurityTab::Vulns;
+        if std::env::var("YGG_SNAP_FILTER").as_deref() == Ok("all") {
+            s.vuln_filter.uncounted = true;
+        }
+        s.vuln_rows = vulns::rows(s);
+        let want = std::env::var("YGG_SNAP_VULN").ok().or_else(|| s.vuln_rows.first().map(|r| r.id.clone()));
+        if let Some(id) = want {
+            s.vulns_table.select(id);
+        }
+    }
+    // `YGG_SNAP_TAB=accepted` shows the Accepted tab.
+    if std::env::var("YGG_SNAP_TAB").as_deref() == Ok("accepted") {
+        s.security_tab = SecurityTab::Accepted;
+    }
+}
+
+fn scene_docker(s: &mut State) {
+    load_now(s);
+    s.page = Page::Docker;
+    // `YGG_SNAP_ROW=c/<ip>/<container>` picks the row.
+    match std::env::var("YGG_SNAP_ROW") {
+        Ok(id) => s.docker_table.select(id),
+        Err(_) => {
+            if let Some(r) = s.docker_rows.first() {
+                s.docker_table.select(r.id());
+            }
+        }
+    }
+    if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("docker-down") {
+        s.docker_confirm_down = s.docker_table.selected().next().map(str::to_owned);
+    }
+    // `YGG_SNAP_PICK=all` ticks every container; `YGG_SNAP_DIALOG=docker-update`
+    // then asks about updating them.
+    if std::env::var("YGG_SNAP_PICK").as_deref() == Ok("all") {
+        s.pick_all_docker();
+        if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("docker-update") {
+            let items: Vec<(IpAddr, String)> = s.picked_containers().iter().map(|(ip, c)| (*ip, c.name.clone())).collect();
+            s.docker_bulk = Some(docker::DockerConfirm::new(s, ygg_core::docker::Action::Update, items));
+        }
+    }
+}
+
+fn scene_overview(s: &mut State) {
+    load_now(s);
+    s.page = Page::Overview;
+    // `YGG_SNAP_ALERTS=list` opens the "needs you" list.
+    s.overview_alerts_open = std::env::var("YGG_SNAP_ALERTS").as_deref() == Ok("list");
+}
+
+fn scene_servers(s: &mut State) {
+    load_now(s);
+    s.page = Page::Servers;
+    // `YGG_SNAP_DIALOG=add` fills in the form, with a host key to compare
+    // (documentation addresses, not anyone's network); `locked` shows the unlock card.
+    match std::env::var("YGG_SNAP_DIALOG").as_deref() {
+        Ok("add") => {
+            let p = &mut s.servers;
+            p.adding = true;
+            p.name = TextEdit::new("lab");
+            p.host = TextEdit::new("192.0.2.40");
+            p.account = TextEdit::new("yggdrasil");
+            p.scan = Some((
+                "192.0.2.40".into(),
+                None,
+                Ok(ssh_local::HostKeys { offered: vec![("ssh-ed25519".into(), "SHA256:Ez1t/4nJMvaLAERRS1XYnCl7vzA/gp/AA5i8A2AhpPM".into())], trusted: vec![] }),
+            ));
+            p.host_key_ok = true;
+            p.new_key = true;
+            p.device = TextEdit::new("laptop");
+        }
+        Ok("locked") => s.locked = Some(PathBuf::from("/home/me/.ssh/yggdrasil_lab")),
+        _ => {}
+    }
+}
+
+fn scene_status(s: &mut State) {
+    load_now(s);
+    s.page = Page::Status;
+    // `YGG_SNAP_DIALOG=rotate` opens "Rotate Yggdrasil's key?".
+    s.rotate_confirm = std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("rotate");
+}
+
+fn main() {
+    rune::set_app_id(APP_ID);
+    rune::run(AppSpec {
+        min_size: Some((820.0, 520.0)),
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
+        scenes: &[
+            ("overview", scene_overview),
+            ("hosts", scene_hosts),
+            ("runs", scene_runs),
+            ("playbooks", scene_playbooks),
+            ("status", scene_status),
+            ("schedules", scene_schedules),
+            ("abom", scene_abom),
+            ("docker", scene_docker),
+            ("servers", scene_servers),
+        ],
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("Yggdrasil", (1320.0, 780.0), init, view)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use ygg_core::run::{RunKind, RunOptions, RunRecord, RunStatus};
+
+    /// A window on a server's own socket (so an admin), whatever this
+    /// computer has saved.
+    fn init() -> State {
+        let mut s = new_state(Some(ygg_ipc::Target::Local("/run/yggdrasil-test.sock".into())), None);
+        s.servers = servers::ServersPage::load();
+        s
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element `{key}` on screen"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn run_button_sends_the_form_and_wipes_passwords() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Playbooks;
+        s.playbooks = vec![PlaybookInfo { path: "/pb/first-time-server-setup.yaml".into(), title: Some("First-time setup".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false }];
+        s.playbooks_table.select("/pb/first-time-server-setup.yaml");
+        s.form.limit = TextEdit::new("198.51.100.60");
+        s.form.check = true;
+        s.form.ask_pass = true;
+        s.form.ssh_password = TextEdit::new("hunter2").secure();
+
+        let mut rt = Runtime::new(s, view, (1320.0, 780.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "run");
+
+        let Ok(Cmd::Start(start)) = rx.try_recv() else { panic!("Run didn't send a start command") };
+        assert_eq!(start.kind, RunKind::Playbook { path: "/pb/first-time-server-setup.yaml".into() });
+        assert_eq!(start.options.limit.as_deref(), Some("198.51.100.60"));
+        assert!(start.options.check);
+        assert_eq!(start.ssh_password.as_ref().map(|p| p.expose()), Some("hunter2"));
+        assert!(start.become_password.is_none());
+        assert!(rt.state.form.ssh_password.text.is_empty(), "the password field is wiped after Run");
+    }
+
+    fn hosts_page_with_222() -> (State, mpsc::Receiver<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Hosts;
+        let mut h = Host::new("198.51.100.222".parse().unwrap());
+        h.ansible_user = Some("ops".into());
+        s.hosts = vec![h];
+        s.pick_host("198.51.100.222");
+        s.playbooks = ["check-for-updates.yaml", "install-available-updates.yaml", "reboot-and-wait-for-hosts.yaml"]
+            .iter()
+            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false })
+            .collect();
+        (s, rx)
+    }
+
+    #[test]
+    fn searches_narrow_the_tables() {
+        let mut s = init();
+        let host = |ip: &str, name: &str| {
+            let mut h = Host::new(ip.parse().unwrap());
+            h.name = Some(name.into());
+            h
+        };
+        s.hosts = vec![host("192.0.2.10", "media.example.lan"), host("192.0.2.50", "web1.example.lan"), host("198.51.100.7", "vps.example.net")];
+        s.playbooks = ["check-for-updates.yaml", "reboot-and-wait-for-hosts.yaml"]
+            .iter()
+            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: f.starts_with("reboot").then(|| "Reboot".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false })
+            .collect();
+        s.refilter();
+        assert_eq!(s.hosts_shown.len(), 3, "no search: everything");
+        s.hosts_search = TextEdit::new("WEB");
+        s.playbooks_search = TextEdit::new("reboot");
+        s.refilter();
+        assert_eq!(s.hosts_shown, [1], "names, any case");
+        assert_eq!(s.playbooks_shown, [1]);
+        s.hosts_search = TextEdit::new("198.51");
+        s.refilter();
+        assert_eq!(s.hosts_shown, [2], "IPs");
+
+        // Vulnerabilities: by host, and by exposure.
+        let finding = |id: &str, pkg: &str, tier| ygg_core::vuln::Finding {
+            id: id.into(),
+            aliases: vec![],
+            severity: ygg_core::vuln::Severity::Critical,
+            score: None,
+            rated_by: "Ubuntu".into(),
+            summary: String::new(),
+            package: pkg.into(),
+            installed: "1".into(),
+            fixed: Some("2".into()),
+            fix: ygg_core::vuln::Fix::UpdateReady,
+            tier,
+            ports: vec![],
+            first_seen: 0,
+            url: String::new(),
+            accepted: false,
+        };
+        let at = |ip: &str, findings| ygg_core::vuln::HostVulns {
+            ip: ip.parse().unwrap(),
+            checked_at: 0,
+            source: None,
+            error: None,
+            notes: vec![],
+            findings,
+            checked_digest: String::new(),
+        };
+        s.vulns = vec![
+            at("192.0.2.10", vec![finding("CVE-1", "openssl", ygg_core::vuln::Tier::ExposedService)]),
+            at("192.0.2.50", vec![finding("CVE-1", "openssl", ygg_core::vuln::Tier::Internal), finding("CVE-2", "curl", ygg_core::vuln::Tier::Internal)]),
+        ];
+        s.vuln_search = TextEdit::new("web1");
+        let r = vulns::rows(&s);
+        assert_eq!(r.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["CVE-1", "CVE-2"]);
+        assert!(r.iter().all(|r| r.on.len() == 1), "only that host's findings");
+        s.vuln_search.clear();
+        s.vuln_filter.tier = Some(ygg_core::vuln::Tier::ExposedService);
+        assert_eq!(vulns::rows(&s).len(), 1);
+        s.vuln_filter.tier = None;
+        s.vuln_search = TextEdit::new("CURL");
+        assert_eq!(vulns::rows(&s)[0].id, "CVE-2", "by package, any case");
+    }
+
+    #[test]
+    fn exposure_and_fix_have_hover_legends() {
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.page = Page::Abom;
+        s.security_tab = SecurityTab::Vulns;
+        s.vulns = vec![ygg_core::vuln::HostVulns {
+            ip: "192.0.2.10".parse().unwrap(),
+            checked_at: 0,
+            source: None,
+            error: None,
+            notes: vec![],
+            findings: vec![],
+            checked_digest: String::new(),
+        }];
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let helps: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
+        assert!(helps.iter().any(|h| h.contains("Service:") && h.contains("Internal:")), "{helps:?}");
+        assert!(helps.iter().any(|h| h.contains("Reboot:") && h.contains("TrueNAS:")));
+    }
+
+    #[test]
+    fn built_in_schedules_change_their_timing() {
+        use ygg_core::schedule::{SystemJob, SystemTiming};
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Schedules;
+        s.system_schedules = SystemJob::ALL
+            .iter()
+            .map(|&job| ygg_ipc::SystemScheduleView {
+                job,
+                timing: SystemTiming { enabled: true, cron: job.default_cron().into() },
+                next_fire: Some(0),
+                last_ran: None,
+                running: false,
+            })
+            .collect();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Health checks") && t.iter().any(|t| t == "Vulnerability check"), "{t:?}");
+
+        click(&mut rt, "built-in-vulns-change");
+        settle(&mut rt);
+        assert_eq!(rt.state.system_form.as_ref().map(|f| f.cron.text.clone()).as_deref(), Some("0 5 * * *"));
+        click(&mut rt, "system-preset-1");
+        click(&mut rt, "system-save");
+        let saved = rx.try_iter().find_map(|c| if let Cmd::SaveSystemSchedule(j, t) = c { Some((j, t)) } else { None });
+        assert_eq!(saved, Some((SystemJob::Vulns, SystemTiming { enabled: true, cron: "0 */12 * * *".into() })));
+        assert!(rt.state.system_form.is_none());
+
+        // The switch turns it off without opening anything.
+        settle(&mut rt);
+        click(&mut rt, "built-in-health-on");
+        let saved = rx.try_iter().find_map(|c| if let Cmd::SaveSystemSchedule(j, t) = c { Some((j, t)) } else { None });
+        assert_eq!(saved, Some((SystemJob::Health, SystemTiming { enabled: false, cron: "*/5 * * * *".into() })));
+    }
+
+    #[test]
+    fn playbook_editor_checks_before_saving_and_can_force() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Playbooks;
+        s.playbooks = vec![PlaybookInfo { path: "/pb/check-for-updates.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false }];
+        s.refilter();
+        s.playbooks_table.select("/pb/check-for-updates.yaml");
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+
+        click(&mut rt, "playbook-edit");
+        let opened = rx.try_iter().any(|c| matches!(c, Cmd::OpenPlaybook(ref p) if p.ends_with("check-for-updates.yaml")));
+        assert!(opened, "Edit asks the service for the file");
+        rt.update(|s, _| s.apply(Msg::PlaybookOpened("/pb/check-for-updates.yaml".into(), "- hosts: all\n".into())));
+        settle(&mut rt);
+        click(&mut rt, "playbook-save");
+        assert!(rx.try_iter().all(|c| !matches!(c, Cmd::SavePlaybook { .. })), "nothing changed: nothing to save");
+
+        rt.update(|s, _| s.playbook_editor.as_mut().unwrap().text = TextEdit::new("- hosts: all\n  tasks: [\n"));
+        settle(&mut rt);
+        click(&mut rt, "playbook-save");
+        let sent = rx.try_iter().find_map(|c| if let Cmd::SavePlaybook { force, .. } = c { Some(force) } else { None });
+        assert_eq!(sent, Some(false), "Save checks first");
+
+        // The check fails: nothing saved; the problem shows with Save anyway.
+        rt.update(|s, _| s.apply(Msg::PlaybookSaved { saved: false, problems: vec!["ERROR! bad YAML".into()] }));
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "ERROR! bad YAML"));
+        click(&mut rt, "playbook-force");
+        let sent = rx.try_iter().find_map(|c| if let Cmd::SavePlaybook { force, .. } = c { Some(force) } else { None });
+        assert_eq!(sent, Some(true));
+        rt.update(|s, _| s.apply(Msg::PlaybookSaved { saved: true, problems: vec!["ERROR! bad YAML".into()] }));
+        assert!(rt.state.playbook_editor.is_none());
+        assert!(rt.state.playbook_notice.as_deref().is_some_and(|n| n.contains("anyway")));
+
+        // Cancel with changes asks first.
+        rt.update(|s, _| {
+            s.apply(Msg::PlaybookOpened("/pb/check-for-updates.yaml".into(), "- hosts: all\n".into()));
+            s.playbook_editor.as_mut().unwrap().text = TextEdit::new("- hosts: lan\n");
+        });
+        settle(&mut rt);
+        click(&mut rt, "playbook-cancel");
+        assert!(rt.state.playbook_editor.as_ref().is_some_and(|e| e.confirm_discard), "asks before throwing changes away");
+        click(&mut rt, "playbook-cancel");
+        assert!(rt.state.playbook_editor.is_none());
+    }
+
+    fn playbooks_page(playbooks: Vec<PlaybookInfo>) -> (Runtime<State>, mpsc::Receiver<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Playbooks;
+        s.playbooks = playbooks;
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        (rt, rx)
+    }
+
+    fn playbook(path: &str, builtin: bool) -> PlaybookInfo {
+        PlaybookInfo { path: path.into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin }
+    }
+
+    #[test]
+    fn a_new_playbook_is_named_pasted_and_checked_before_it_is_saved() {
+        let (mut rt, rx) = playbooks_page(vec![playbook("/pb/check-for-updates.yaml", true)]);
+        click(&mut rt, "playbook-new");
+        assert!(rt.state.playbook_editor.as_ref().is_some_and(|e| e.name.is_some()), "opens empty, asking for a name");
+        click(&mut rt, "playbook-save");
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::CreatePlaybook { .. })), "nothing to save yet");
+
+        rt.update(|s, _| {
+            let e = s.playbook_editor.as_mut().unwrap();
+            e.name = Some(TextEdit::new("Restart Plex server"));
+            e.text = TextEdit::new("- name: Restart Plex\n  hosts: all\n  tasks: []\n");
+        });
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Saved as restart-plex-server.yaml in your playbook folder."), "{:?}", texts(&rt));
+        click(&mut rt, "playbook-save");
+        let sent = rx.try_iter().find_map(|c| if let Cmd::CreatePlaybook { name, .. } = c { Some(name) } else { None });
+        assert_eq!(sent.as_deref(), Some("Restart Plex server"));
+
+        // It fails the check: nothing is saved, and a new one has no Save anyway.
+        rt.update(|s, _| s.apply(Msg::PlaybookCreated(Err(vec!["ERROR! no hosts".into()]))));
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "ERROR! no hosts"));
+        assert!(rt.find("playbook-force").is_none(), "saved only once it passes");
+
+        rt.update(|s, _| s.apply(Msg::PlaybookCreated(Ok("/pb/restart-plex-server.yaml".into()))));
+        settle(&mut rt);
+        assert!(rt.state.playbook_editor.is_none(), "closed once created");
+        assert_eq!(rt.state.playbook_notice.as_deref(), Some("Created restart-plex-server.yaml: it passes the syntax check."));
+    }
+
+    #[test]
+    fn deleting_a_playbook_asks_first_and_never_offers_a_built_in_one() {
+        let mine = "/srv/playbooks/restart-plex.yaml";
+        let (mut rt, rx) = playbooks_page(vec![playbook("/pb/check-for-updates.yaml", true), playbook(mine, false)]);
+        rt.update(|s, _| s.playbooks_table.select("/pb/check-for-updates.yaml"));
+        settle(&mut rt);
+        assert!(rt.find("playbook-edit").is_some() && rt.find("playbook-delete").is_none(), "Yggdrasil's own can't be deleted");
+
+        rt.update(|s, _| s.playbooks_table.select(mine));
+        settle(&mut rt);
+        click(&mut rt, "playbook-delete");
+        assert!(texts(&rt).iter().any(|t| t == "Delete restart-plex.yaml?"), "{:?}", texts(&rt));
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::DeletePlaybook(_))), "asks first");
+        click(&mut rt, "playbook-delete-confirm");
+        let sent = rx.try_iter().find_map(|c| if let Cmd::DeletePlaybook(p) = c { Some(p) } else { None });
+        assert_eq!(sent, Some(mine.into()));
+
+        rt.update(|s, _| s.apply(Msg::PlaybookDeleted(mine.into())));
+        settle(&mut rt);
+        assert!(rt.state.playbook_delete.is_none());
+        assert!(rt.state.playbooks.iter().all(|p| p.path != std::path::Path::new(mine)), "gone from the list at once");
+    }
+
+    fn started(rx: &mpsc::Receiver<Cmd>) -> Option<Box<StartRun>> {
+        rx.try_iter().find_map(|c| if let Cmd::Start(s) = c { Some(s) } else { None })
+    }
+
+    /// The runs a Docker action started (one per host), if it started any.
+    fn docker_started(rx: &mpsc::Receiver<Cmd>) -> Option<Vec<StartRun>> {
+        rx.try_iter().find_map(|c| if let Cmd::StartDocker(s) = c { Some(s) } else { None })
+    }
+
+    #[test]
+    fn host_actions_run_their_playbook_on_that_host_with_sudo() {
+        let (mut s, rx) = hosts_page_with_222();
+        s.host_sudo = TextEdit::new("sudo-pw").secure();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "check-updates");
+
+        let start = started(&rx).expect("Check for updates didn't start a run");
+        assert_eq!(start.kind, RunKind::Playbook { path: "/pb/check-for-updates.yaml".into() });
+        assert_eq!(start.options.limit.as_deref(), Some("198.51.100.222"));
+        assert_eq!(start.become_password.as_ref().map(|p| p.expose()), Some("sudo-pw"));
+        assert!(start.ssh_password.is_none());
+        assert!(rt.state.host_sudo.text.is_empty(), "the sudo password is wiped after use");
+    }
+
+    #[test]
+    fn install_ssh_key_sends_the_key_user_and_password_then_wipes_it() {
+        let (mut s, rx) = hosts_page_with_222();
+        s.playbooks.push(PlaybookInfo { path: "/pb/install-ssh-key-with-password.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false });
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "install-key");
+        assert!(rt.state.key_form.is_some(), "the button opens the form");
+        rt.update(|s, _| {
+            let f = s.key_form.as_mut().unwrap();
+            f.keys = vec!["lab_key".into(), "truenas".into()];
+            f.key = Some("truenas".into());
+            f.user = TextEdit::new("admin");
+            f.password = TextEdit::new("hunter2").secure();
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "key-submit");
+
+        let start = started(&rx).expect("Install key didn't start a run");
+        assert_eq!(start.kind, RunKind::Playbook { path: "/pb/install-ssh-key-with-password.yaml".into() });
+        assert_eq!(start.options.limit.as_deref(), Some("198.51.100.222"));
+        assert_eq!(start.options.extra_vars, [r#"{"ansible_user":"admin","ssh_key":"truenas"}"#]);
+        assert_eq!(start.ssh_password.as_ref().map(|p| p.expose()), Some("hunter2"));
+        assert!(!start.options.become_ && start.become_password.is_none(), "no sudo unless asked for");
+        assert!(rt.state.key_form.is_none(), "the form (and its password) is gone");
+    }
+
+    #[test]
+    fn alerts_button_lists_what_needs_you_and_jumps_to_the_host() {
+        let (mut s, _rx) = hosts_page_with_222();
+        s.page = Page::Docker;
+        let ip: IpAddr = "198.51.100.222".parse().unwrap();
+        s.health.insert(ip, healthy(ip, Status::Unreachable));
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(!texts(&rt).iter().any(|t| t.contains("isn't answering")), "the list starts closed");
+        click(&mut rt, "alerts");
+        assert!(rt.state.alerts_open);
+        assert!(texts(&rt).iter().any(|t| t == "198.51.100.222 isn't answering."), "the alert is listed: {:?}", texts(&rt));
+        click(&mut rt, "alerts-menu-item0");
+        assert!(rt.state.page == Page::Hosts, "picking an alert shows the host");
+        assert_eq!(rt.state.hosts_table.selected().next(), Some("198.51.100.222"));
+        assert!(!rt.state.alerts_open);
+    }
+
+    #[test]
+    fn hosts_not_monitored_never_alert() {
+        let (mut s, _rx) = hosts_page_with_222();
+        let ip: IpAddr = "198.51.100.222".parse().unwrap();
+        s.health.insert(ip, healthy(ip, Status::Unreachable));
+        assert_eq!(hosts::alerts(&s).len(), 1);
+        assert_eq!(nav::hosts_needing_you(&s), 1);
+        s.hosts.iter_mut().find(|h| h.ip == ip).unwrap().set_monitored(false);
+        assert!(hosts::alerts(&s).is_empty(), "still checked, but it doesn't alert");
+        assert_eq!(nav::hosts_needing_you(&s), 0, "and doesn't mark Hosts in the rail");
+    }
+
+    #[test]
+    fn a_playbooks_own_fields_show_and_are_sent_with_run() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Playbooks;
+        let field = |name: &str, label: &str, kind: &str, required: bool| ygg_ipc::PlaybookField {
+            name: name.into(),
+            label: label.into(),
+            help: String::new(),
+            kind: kind.into(),
+            required,
+            choices: vec![],
+            show_if: None,
+        };
+        s.playbooks = vec![PlaybookInfo {
+            path: "/pb/install-ssh-key-with-password.yaml".into(),
+            title: Some("Install an SSH key".into()),
+            fields: vec![field("ssh_key", "Key", "ssh_key", true), field("ansible_user", "Username", "", false)],
+            asks_password: true,
+            vars_help: vec![],
+            builtin: false,
+        }];
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        // Selected, it shows its own fields.
+        rt.update(|s, _| s.playbooks_table.select("/pb/install-ssh-key-with-password.yaml"));
+        rt.frame(1.0 / 60.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Key"), "{t:?}");
+        assert!(t.iter().any(|t| t == "Username (optional)"));
+
+        // Required and empty: Run says so instead of starting.
+        click(&mut rt, "run");
+        assert!(started(&rx).is_none());
+        assert_eq!(rt.state.form.error.as_deref(), Some("Key is needed to run this."));
+
+        rt.update(|s, _| {
+            s.form.fields.insert("ssh_key".into(), TextEdit::new("truenas"));
+            s.form.fields.insert("ansible_user".into(), TextEdit::new("admin"));
+            s.form.limit = TextEdit::new("198.51.100.221");
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "run");
+        let start = started(&rx).expect("Run didn't start");
+        assert_eq!(start.options.extra_vars, [r#"{"ansible_user":"admin","ssh_key":"truenas"}"#]);
+        assert_eq!(start.options.limit.as_deref(), Some("198.51.100.221"));
+    }
+
+    #[test]
+    fn choices_show_their_own_fields_and_extra_variables_go_last() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Playbooks;
+        let choice = |value: &str, label: &str| ygg_ipc::FieldChoice { value: value.into(), label: label.into(), help: String::new() };
+        let when = |values: &[&str]| Some(ygg_ipc::ShowIf { field: "docker_action".into(), values: values.iter().map(|v| (*v).to_owned()).collect() });
+        let field = |name: &str, label: &str| ygg_ipc::PlaybookField {
+            name: name.into(),
+            label: label.into(),
+            help: String::new(),
+            kind: String::new(),
+            required: true,
+            choices: vec![],
+            show_if: None,
+        };
+        s.playbooks = vec![PlaybookInfo {
+            path: "/pb/docker-container-functions.yaml".into(),
+            title: Some("Docker Functions".into()),
+            fields: vec![
+                ygg_ipc::PlaybookField { kind: "choice".into(), choices: vec![choice("up", "Up"), choice("restart", "Restart")], ..field("docker_action", "Action") },
+                ygg_ipc::PlaybookField { show_if: when(&["up"]), ..field("compose_project", "Compose project") },
+                ygg_ipc::PlaybookField { show_if: when(&["restart"]), ..field("container", "Container") },
+            ],
+            asks_password: false,
+            vars_help: vec![ygg_ipc::VarHelp { name: "compose_dir".into(), help: "Where to run it".into() }],
+            builtin: false,
+        }];
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        rt.update(|s, _| s.playbooks_table.select("/pb/docker-container-functions.yaml"));
+        rt.frame(1.0 / 60.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Action"), "{t:?}");
+        assert!(!t.iter().any(|t| t.starts_with("Compose project") || t.starts_with("Container")), "nothing chosen: both hidden");
+        assert!(t.iter().any(|t| t == "compose_dir") && t.iter().any(|t| t == "Where to run it"), "the playbook's variable help");
+
+        click(&mut rt, "run");
+        assert!(started(&rx).is_none());
+        assert_eq!(rt.state.form.error.as_deref(), Some("Action is needed to run this."));
+
+        rt.update(|s, _| {
+            s.form.fields.insert("docker_action".into(), TextEdit::new("up"));
+            s.form.fields.insert("container".into(), TextEdit::new("zomboid"));
+        });
+        rt.frame(1.0 / 60.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Compose project") && !t.iter().any(|t| t == "Container"), "{t:?}");
+        click(&mut rt, "run");
+        assert_eq!(rt.state.form.error.as_deref(), Some("Compose project is needed to run this."), "required while shown");
+
+        rt.update(|s, _| {
+            s.form.fields.insert("compose_project".into(), TextEdit::new("docker"));
+            s.form.extra = TextEdit::new("compose_dir=/srv/docker oops");
+        });
+        click(&mut rt, "run");
+        assert!(rt.state.form.error.as_deref().is_some_and(|e| e.contains("`oops` isn't key=value")));
+
+        rt.update(|s, _| s.form.extra = TextEdit::new("compose_dir=/srv/docker"));
+        click(&mut rt, "run");
+        let start = started(&rx).expect("Run didn't start");
+        assert_eq!(
+            start.options.extra_vars,
+            [r#"{"compose_project":"docker","docker_action":"up"}"#, r#"{"compose_dir":"/srv/docker"}"#],
+            "the hidden container field isn't sent; typed variables come last"
+        );
+    }
+
+    #[test]
+    fn a_tall_run_form_keeps_run_in_view() {
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.page = Page::Playbooks;
+        let field = |name: &str| ygg_ipc::PlaybookField {
+            name: name.into(),
+            label: name.into(),
+            help: "Some help that takes a line of its own".into(),
+            kind: String::new(),
+            required: false,
+            choices: vec![],
+            show_if: None,
+        };
+        s.playbooks = vec![PlaybookInfo {
+            path: "/pb/many.yaml".into(),
+            title: None,
+            fields: (0..8).map(|i| field(&format!("field_{i}"))).collect(),
+            asks_password: false,
+            vars_help: vec![],
+            builtin: false,
+        }];
+        s.playbooks_table.select("/pb/many.yaml");
+        let mut rt = Runtime::new(s, view, (1320.0, 600.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        settle(&mut rt);
+        // The fields scroll in the panel; Run sits below them, in the window, before and after scrolling.
+        let ([vx, vy, vw, vh], _) = rt.presented("run-form-scroll").expect("the form scrolls");
+        let ([_, fy, _, fh], _) = rt.presented("run-form").unwrap();
+        assert!(fh > vh, "the form is taller than its scroll area");
+        let run_in_window = |rt: &Runtime<State>| {
+            let ([_, y, _, h], _) = rt.presented("run").unwrap();
+            y >= vy + vh && y + h <= 600.0
+        };
+        assert!(run_in_window(&rt), "Run is in view without scrolling");
+        rt.wheel(vx + vw / 2.0, vy + vh / 2.0, -5000.0);
+        settle(&mut rt);
+        let ([_, moved, _, _], _) = rt.presented("run-form").unwrap();
+        assert!(moved < fy, "the fields scroll");
+        assert!(run_in_window(&rt), "Run stays put");
+    }
+
+    #[test]
+    fn extra_variables_take_pairs_or_a_json_object() {
+        use crate::playbooks::parse_extra;
+        assert_eq!(parse_extra("  ").unwrap(), None);
+        assert_eq!(parse_extra("a=1 b=x=y").unwrap().as_deref(), Some(r#"{"a":"1","b":"x=y"}"#));
+        assert_eq!(parse_extra(r#"{"skip": ["docker"]}"#).unwrap().as_deref(), Some(r#"{"skip":["docker"]}"#));
+        assert!(parse_extra("[1, 2]").is_err(), "not an object, and not key=value either");
+        assert!(parse_extra(r#"{"a": 1}"#).is_ok() && parse_extra("{}").is_ok());
+        assert!(parse_extra(r#"{"a": }"#).is_err());
+        assert!(parse_extra("9lives=1").is_err());
+        assert!(parse_extra("{oops").is_err());
+    }
+
+    #[test]
+    fn reboot_waits_for_confirmation() {
+        let (s, rx) = hosts_page_with_222();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+
+        click(&mut rt, "reboot");
+        assert!(started(&rx).is_none(), "the first click only asks");
+        click(&mut rt, "reboot-cancel");
+        assert!(rt.state.confirm_reboot.is_none());
+        assert!(started(&rx).is_none(), "cancel doesn't reboot");
+
+        click(&mut rt, "reboot");
+        click(&mut rt, "reboot-confirm");
+        let start = started(&rx).expect("confirming didn't start the reboot");
+        assert_eq!(start.kind, RunKind::Playbook { path: "/pb/reboot-and-wait-for-hosts.yaml".into() });
+        assert_eq!(start.options.limit.as_deref(), Some("198.51.100.222"));
+    }
+
+    fn run(id: u64, kind: RunKind, limit: Option<&str>, status: RunStatus) -> RunRecord {
+        RunRecord {
+            id,
+            kind,
+            options: RunOptions { limit: limit.map(Into::into), ..Default::default() },
+            started_at: 0,
+            finished_at: None,
+            status,
+            exit_code: None,
+            hosts: Default::default(),
+            used_password: false,
+            used_become_password: false,
+            retry_of: None,
+            schedule: None,
+            error: None,
+            not_monitored: Vec::new(),
+            started_by: None,
+        }
+    }
+
+    #[test]
+    fn retry_runs_the_failed_hosts_again_and_asks_for_the_passwords_it_used() {
+        use ygg_core::device::Role;
+        use ygg_core::run::HostRecap;
+        let page = |role: Role, kind: RunKind| {
+            let (tx, rx) = mpsc::channel();
+            let mut s = init();
+            s.error = None;
+            s.loaded = true;
+            s.cmd = Some(tx);
+            s.page = Page::Runs;
+            s.me = (Some("laptop".into()), role);
+            let mut r = run(7, kind, Some("lan"), RunStatus::Partial);
+            r.hosts.insert("192.0.2.10".into(), HostRecap { ok: 3, ..Default::default() });
+            r.hosts.insert("192.0.2.11".into(), HostRecap { ok: 1, failed: 1, ..Default::default() });
+            r.used_become_password = true;
+            r.options.check = true;
+            s.runs = vec![r];
+            s.refilter();
+            s.selected_run = Some(7);
+            let mut rt = Runtime::new(s, view, (1320.0, 780.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            (rt, rx)
+        };
+        let playbook = || RunKind::Playbook { path: "/pb/updates.yaml".into() };
+
+        let (rt, _) = page(Role::Viewer, playbook());
+        assert!(rt.find("retry-run").is_none(), "a viewer can't run playbooks");
+        let (rt, _) = page(Role::Operator, RunKind::AdHoc { pattern: "all".into(), module: "ping".into(), args: None });
+        assert!(rt.find("retry-run").is_none(), "commands are an admin's");
+
+        let (mut rt, rx) = page(Role::Operator, playbook());
+        click(&mut rt, "retry-run");
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Retry run #7?"), "{t:?}");
+        assert!(t.iter().any(|t| t.contains("on the host that failed or was unreachable: 192.0.2.11.")), "{t:?}");
+        assert!(t.iter().any(|t| t == "This is a dry run, like the original."), "{t:?}");
+        assert!(rt.find("retry-ssh").is_none(), "no SSH password was used");
+        click(&mut rt, "retry-confirm");
+        assert!(started(&rx).is_none(), "the sudo password the run used comes first");
+
+        rt.update(|s, _| s.retry_become = TextEdit::new("hunter2").secure());
+        rt.frame(0.0);
+        click(&mut rt, "retry-confirm");
+        let start = started(&rx).expect("didn't start the retry");
+        assert_eq!(start.kind, playbook());
+        assert_eq!(start.options.limit.as_deref(), Some("192.0.2.11"), "only the host that failed");
+        assert!(start.options.check, "the same settings");
+        assert_eq!(start.retry_of, Some(7));
+        assert_eq!(start.become_password.as_ref().map(|p| p.expose()), Some("hunter2"));
+        assert!(start.ssh_password.is_none());
+        assert!(rt.state.retry_run.is_none() && rt.state.retry_become.text.is_empty(), "closed, and the password wiped");
+    }
+
+    #[test]
+    fn add_host_always_opens_at_the_top() {
+        let (tx, _rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Hosts;
+        let mut rt = Runtime::new(s, view, (1320.0, 780.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "add-host");
+        let top = rt.find("add-ip").expect("the form's first field").1;
+
+        let (x, y) = rt.find(&form_fields(&rt)).expect("the form's scroll area");
+        rt.wheel(x, y, -400.0);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let scrolled = rt.find("add-ip").map(|p| p.1);
+        assert!(scrolled.is_none_or(|y| y < top - 50.0), "the wheel didn't scroll the form ({top} → {scrolled:?})");
+
+        click(&mut rt, "add-cancel");
+        assert!(rt.state.host_form.is_none(), "Cancel closes it");
+        // At once, while the old one is still on its way out: it would come back as it was.
+        click(&mut rt, "add-host");
+        assert_eq!(rt.find("add-ip").map(|p| p.1), Some(top), "opened where it was left, not at the top");
+    }
+
+    #[test]
+    fn the_edit_form_opens_with_the_dialog_focused_and_scrolls_to_its_end() {
+        let (mut s, _rx) = fleet();
+        for (i, h) in s.hosts.iter_mut().enumerate() {
+            h.name = Some(format!("host{i}.example.lan"));
+            h.groups.insert(if i % 2 == 0 { "games".into() } else { "media".into() });
+        }
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 780.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "edit-host");
+        // The dialog has focus, not a field: no caret for the input method to pull back into view.
+        let focused: Vec<String> = rt.elements().into_iter().filter(|e| e.focused).map(|e| e.path).collect();
+        assert!(!focused.is_empty() && focused.iter().all(|p| p.contains("host-form-dialog") && !p.ends_with("/input")), "{focused:?}");
+
+        let key = form_fields(&rt);
+        let (x, y) = rt.find(&key).unwrap();
+        let ([_, top, _, h], _) = rt.presented(&key).unwrap();
+        for _ in 0..12 {
+            rt.wheel(x, y, -120.0);
+            // What IBus sends as a caret moves on screen. With a focused field, this scrolled it back.
+            rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+            for _ in 0..20 {
+                rt.frame(1.0 / 60.0);
+            }
+        }
+        let ([_, monitor, _, mh], _) = rt.presented("add-monitor").unwrap();
+        assert!(monitor + mh <= top + h, "the end of the form came into view ({monitor} + {mh} vs {top} + {h})");
+    }
+
+    #[test]
+    fn edit_trusts_an_unknown_host_key_once_it_is_confirmed() {
+        let (mut s, rx) = hosts_page_with_222();
+        let ip: IpAddr = "198.51.100.222".parse().unwrap();
+        s.health.insert(ip, healthy(ip, Status::HostKeyUnknown));
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "edit-host");
+        assert!(rt.find("add-hostkey-check").is_some(), "Edit offers Fetch host key while the key isn't trusted");
+
+        let fp = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".to_owned();
+        let scan = ygg_ipc::HostKeyScan { ip, offered: vec![ygg_ipc::HostKeyOffer { kind: "ssh-ed25519".into(), fingerprint: fp.clone() }], trusted: vec![] };
+        rt.update(|s, _| s.apply(Msg::HostKeyScanned(ip, Ok(scan))));
+        settle(&mut rt);
+        click(&mut rt, "add-submit");
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::SaveHost { .. })), "not before the fingerprints are confirmed");
+        assert!(rt.state.host_form.as_ref().and_then(|f| f.error.clone()).is_some_and(|e| e.contains("confirm they match")));
+
+        rt.update(|s, _| s.host_form.as_mut().unwrap().host_key_ok = true);
+        settle(&mut rt);
+        click(&mut rt, "add-submit");
+        let trust = rx.try_iter().find_map(|c| if let Cmd::SaveHost { trust, .. } = c { Some(trust) } else { None });
+        assert_eq!(trust, Some(Some(fp)), "trusts the confirmed key, then saves");
+    }
+
+    fn docker_page() -> (State, mpsc::Receiver<Cmd>) {
+        use ygg_core::docker::{ComposeProject, Container, Docker, DockerHost};
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Docker;
+        s.hosts = vec![Host::new("198.51.100.226".parse().unwrap())];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/docker-container-functions.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false }];
+        let c = |name: &str, state: &str| Container {
+            id: name.into(),
+            name: name.into(),
+            image: "img".into(),
+            state: state.into(),
+            status: "Exited (143) 11 days ago".into(),
+            ports: String::new(),
+            project: Some("docker".into()),
+            service: Some(name.into()),
+        };
+        s.docker = vec![DockerHost {
+            ip: "198.51.100.226".parse().unwrap(),
+            scanned_at: 0,
+            scan_error: None,
+            docker: Docker {
+                containers: vec![c("project_zomboid", "exited"), c("enshrouded", "running")],
+                projects: vec![
+                    ComposeProject { name: "docker".into(), working_dir: "/docker".into(), config_files: vec!["/docker/compose.yml".into()], last_seen: 0 },
+                    ComposeProject { name: "old".into(), working_dir: "/old".into(), config_files: vec![], last_seen: 0 },
+                ],
+                ..Default::default()
+            },
+        }];
+        s.docker_rows = docker::rows(&s.docker);
+        (s, rx)
+    }
+
+    #[test]
+    fn docker_start_runs_the_playbook_and_stays_on_the_page() {
+        let (mut s, rx) = docker_page();
+        s.docker_table.select("c/198.51.100.226/project_zomboid");
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "docker-start");
+
+        let starts = docker_started(&rx).expect("Start didn't start a run");
+        let [start] = starts.as_slice() else { panic!("one run, got {}", starts.len()) };
+        assert_eq!(start.kind, RunKind::Playbook { path: "/pb/docker-container-functions.yaml".into() });
+        assert_eq!(start.options.limit.as_deref(), Some("198.51.100.226"));
+        assert_eq!(start.options.extra_vars, [r#"{"container":"project_zomboid","docker_action":"start"}"#]);
+
+        rt.update(|s, _| s.apply(Msg::DockerStarted { runs: vec![7], failed: vec![] }));
+        assert!(rt.state.page == Page::Docker, "Docker actions don't jump to Runs");
+        assert_eq!(rt.state.docker_last_runs, [7]);
+    }
+
+    #[test]
+    fn compose_down_waits_for_confirmation() {
+        let (mut s, rx) = docker_page();
+        s.docker_table.select("p/198.51.100.226/docker");
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+
+        click(&mut rt, "docker-down");
+        assert!(docker_started(&rx).is_none(), "the first click only asks");
+        click(&mut rt, "docker-down-cancel");
+        assert!(rt.state.docker_confirm_down.is_none());
+
+        click(&mut rt, "docker-down");
+        click(&mut rt, "docker-down-confirm");
+        let starts = docker_started(&rx).expect("confirming didn't take it down");
+        assert_eq!(
+            starts[0].options.extra_vars,
+            [r#"{"compose_dir":"/docker","compose_files":["/docker/compose.yml"],"compose_project":"docker","docker_action":"down"}"#]
+        );
+    }
+
+    /// The Docker page with a second host: sonarr in Compose, watchtower not.
+    fn docker_two_hosts() -> (State, mpsc::Receiver<Cmd>) {
+        use ygg_core::docker::{ComposeProject, Container, Docker, DockerHost};
+        let (mut s, rx) = docker_page();
+        let c = |name: &str, project: Option<&str>| Container {
+            id: name.into(),
+            name: name.into(),
+            image: "img".into(),
+            state: "running".into(),
+            status: "Up 2 days".into(),
+            ports: String::new(),
+            project: project.map(Into::into),
+            service: project.map(|_| name.into()),
+        };
+        s.hosts.push(Host::new("198.51.100.50".parse().unwrap()));
+        s.docker.push(DockerHost {
+            ip: "198.51.100.50".parse().unwrap(),
+            scanned_at: 0,
+            scan_error: None,
+            docker: Docker {
+                containers: vec![c("sonarr", Some("arr")), c("watchtower", None)],
+                projects: vec![ComposeProject { name: "arr".into(), working_dir: "/srv/arr".into(), config_files: vec!["/srv/arr/compose.yml".into()], last_seen: 0 }],
+                ..Default::default()
+            },
+        });
+        s.docker_rows = docker::rows(&s.docker);
+        (s, rx)
+    }
+
+    #[test]
+    fn ticked_containers_are_acted_on_together_one_run_per_host() {
+        let (s, rx) = docker_two_hosts();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        // A project's box ticks all its containers.
+        click(&mut rt, "pick-p/198.51.100.226/docker");
+        assert_eq!(rt.state.docker_picks.len(), 2);
+        click(&mut rt, "pick-c/198.51.100.50/sonarr");
+        assert!(rt.find("docker-several").is_some(), "several ticked: the panel for them all");
+
+        // Stop asks first, with the list; one unticked stays put.
+        click(&mut rt, "docker-bulk-stop");
+        assert!(docker_started(&rx).is_none(), "the first click only asks");
+        click(&mut rt, "docker-bulk-198.51.100.226-enshrouded");
+        click(&mut rt, "docker-bulk-confirm");
+        let starts = docker_started(&rx).expect("confirming stops them");
+        let vars: Vec<(&str, &str)> = starts.iter().map(|s| (s.options.limit.as_deref().unwrap_or(""), s.options.extra_vars[0].as_str())).collect();
+        assert_eq!(
+            vars,
+            [
+                ("198.51.100.226", r#"{"containers":["project_zomboid"],"docker_action":"stop"}"#),
+                ("198.51.100.50", r#"{"containers":["sonarr"],"docker_action":"stop"}"#),
+            ]
+        );
+        rt.update(|s, _| s.apply(Msg::DockerStarted { runs: vec![8, 9], failed: vec![] }));
+        rt.frame(0.0);
+
+        // Start doesn't ask.
+        click(&mut rt, "docker-bulk-start");
+        assert_eq!(docker_started(&rx).map(|s| s.len()), Some(2));
+        rt.update(|s, _| s.apply(Msg::DockerStarted { runs: vec![10, 11], failed: vec![] }));
+        rt.frame(0.0);
+
+        // Update names the Compose services, and leaves out what isn't in Compose.
+        click(&mut rt, "pick-c/198.51.100.50/watchtower");
+        click(&mut rt, "docker-bulk-update");
+        click(&mut rt, "docker-bulk-confirm");
+        let starts = docker_started(&rx).expect("confirming updates them");
+        assert_eq!(starts.len(), 2);
+        let v: serde_json::Value = serde_json::from_str(&starts[0].options.extra_vars[0]).unwrap();
+        assert_eq!(v["docker_action"], "update");
+        assert_eq!(v["compose_updates"][0]["project"], "docker");
+        assert_eq!(v["compose_updates"][0]["services"], serde_json::json!(["project_zomboid", "enshrouded"]));
+        let v: serde_json::Value = serde_json::from_str(&starts[1].options.extra_vars[0]).unwrap();
+        assert_eq!(v["compose_updates"][0]["services"], serde_json::json!(["sonarr"]), "watchtower isn't in Compose");
+    }
+
+    #[test]
+    fn select_all_and_shift_click_tick_containers_only() {
+        let (mut s, _rx) = docker_two_hosts();
+        s.pick_all_docker();
+        assert_eq!(s.docker_picks.len(), 4, "every container, no hosts or projects");
+        s.pick_all_docker();
+        assert!(s.docker_picks.is_empty(), "again: none");
+        s.pick_docker_row("c/198.51.100.226/project_zomboid");
+        s.pick_docker_range("c/198.51.100.50/sonarr");
+        assert_eq!(s.docker_picks.len(), 3, "the range, containers only: {:?}", s.docker_picks);
+    }
+
+    #[test]
+    fn a_viewer_sees_no_buttons_it_cant_use_and_an_operator_no_admin_ones() {
+        use ygg_core::device::Role;
+        let screen = |role: Role, page: Page| {
+            let (mut s, _rx) = hosts_page_with_222();
+            s.target = Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "yggdrasil@ygg.example.lan".into(), port: None, identity: None }));
+            s.me = (Some("phone".into()), role);
+            s.page = page;
+            // Checked, so the details show everything (the Monitored switch among them).
+            let ip: std::net::IpAddr = "198.51.100.222".parse().unwrap();
+            s.health.insert(ip, HostHealth { status: Status::Ok, ..HostHealth::unchecked(ip) });
+            s.playbooks_table.select("/pb/check-for-updates.yaml");
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            rt
+        };
+        let viewer = screen(Role::Viewer, Page::Hosts);
+        for key in ["add-host", "edit-host", "delete-host", "health-check", "reboot", "details-monitored"] {
+            assert!(viewer.find(key).is_none(), "a viewer sees no {key}");
+        }
+        let operator = screen(Role::Operator, Page::Hosts);
+        assert!(operator.find("health-check").is_some() && operator.find("reboot").is_some(), "an operator runs things");
+        for key in ["add-host", "edit-host", "delete-host", "details-monitored"] {
+            assert!(operator.find(key).is_none(), "an operator sees no {key}");
+        }
+        let admin = screen(Role::Admin, Page::Hosts);
+        for key in ["add-host", "edit-host", "delete-host", "health-check", "details-monitored"] {
+            assert!(admin.find(key).is_some(), "an admin sees {key}");
+        }
+        let viewer = screen(Role::Viewer, Page::Playbooks);
+        assert!(viewer.find("run").is_none() && viewer.find("cannot-run").is_some());
+        let operator = screen(Role::Operator, Page::Playbooks);
+        assert!(operator.find("run").is_some() && operator.find("playbook-edit").is_none());
+    }
+
+    #[test]
+    fn until_the_server_answers_a_device_is_offered_nothing() {
+        let s = new_state(Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "yggdrasil@ygg.example.lan".into(), port: None, identity: None })), None);
+        assert!(!s.can_operate());
+        let local = new_state(Some(ygg_ipc::Target::Local("/run/x.sock".into())), None);
+        assert!(local.can_admin(), "the server's own socket may do anything");
+    }
+
+    #[test]
+    fn without_a_server_the_window_shows_how_to_add_one() {
+        let mut s = new_state(None, None);
+        s.servers.saved = ygg_ipc::Servers::default();
+        s.servers.adding = true;
+        s.servers.keys = vec![ssh_local::LocalKey {
+            name: "yggdrasil_lab".into(),
+            path: "/home/me/.ssh/yggdrasil_lab".into(),
+            public: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGwNdHnI7wKxDKcuK3T3nKt8m9yL0sMrAXRr2Nc8ZdYr me@laptop".into(),
+            encrypted: true,
+        }];
+        s.servers.new_key = false;
+        s.page = Page::Hosts;
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.state.shown_page() == Page::Servers, "no server: the Servers page, whatever was picked");
+        assert!(rt.find("servers-form").is_some());
+
+        click(&mut rt, "servers-connect");
+        assert_eq!(rt.state.servers.error.as_deref(), Some("Enter a name for this server."));
+        rt.update(|s, _| {
+            s.servers.name = TextEdit::new("lab");
+            s.servers.host = TextEdit::new("192.0.2.40");
+            s.servers.account = TextEdit::new("yggdrasil");
+            s.servers.key = Some("yggdrasil_lab".into());
+            s.servers.device = TextEdit::new("laptop");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("server-admin-command").is_some(), "the command that lets the key in");
+        click(&mut rt, "servers-connect");
+        assert_eq!(rt.state.servers.error.as_deref(), Some("Fetch its host key first (step 2)."), "never connects to an unchecked host key");
+        assert!(!rt.state.servers.saving);
+    }
+
+    #[test]
+    fn accepting_for_a_group_is_one_acceptance_that_leaves_exposed_hosts_out() {
+        use ygg_core::accept::Scope;
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.loaded = true;
+        s.cmd = Some(tx);
+        let host = |ip: &str, groups: &[&str]| {
+            let mut h = Host::new(ip.parse().unwrap());
+            h.groups = groups.iter().map(|g| (*g).to_owned()).collect();
+            h
+        };
+        s.hosts = vec![host("192.0.2.10", &["lan"]), host("192.0.2.11", &["lan", ygg_core::vuln::INTERNET_FACING]), host("192.0.2.12", &["games"])];
+        let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        s.accept_form = Some(accepted::AcceptForm::one(ip, "vuln:CVE-2026-1".into(), "CVE-2026-1 in openssl (High)".into()));
+        s.accept_form.as_mut().unwrap().covers = accepted::Covers::Wide(Scope::Group("lan".into()));
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("accept-internet-facing").is_some(), "lan has an internet-facing host: the box to take it in");
+        click(&mut rt, "accept-submit");
+        let sent = rx.try_iter().find_map(|c| if let Cmd::Accept(list) = c { Some(list) } else { None }).expect("accepted");
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].scope.clone(), sent[0].internet_facing), (Scope::Group("lan".into()), false));
+
+        // Health problems are only ever for the host itself.
+        let mut s = init();
+        s.hosts = vec![host("192.0.2.10", &["lan"])];
+        s.accept_form = Some(accepted::AcceptForm::one(ip, "health:unreachable".into(), "Unreachable".into()));
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("accept-covers").is_none(), "no choice of hosts for a host problem");
+    }
+
+    #[test]
+    fn a_project_thats_down_can_be_forgotten() {
+        let (mut s, rx) = docker_page();
+        s.docker_table.select("p/198.51.100.226/old");
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "docker-forget");
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::ForgetCompose(_, ref p) if p == "old")));
+    }
+
+    #[test]
+    fn hosts_are_busy_while_something_runs_on_them() {
+        let (mut s, _rx) = hosts_page_with_222();
+        let mut other = Host::new("198.51.100.50".parse().unwrap());
+        other.groups.insert("lan".into());
+        s.hosts[0].groups.insert("lan".into());
+        s.hosts.push(other);
+        let (h222, h50) = (s.hosts[0].clone(), s.hosts[1].clone());
+        assert!(s.busy(&h222).is_none());
+
+        let reboot = RunKind::Playbook { path: "/pb/reboot-and-wait-for-hosts.yaml".into() };
+        s.runs = vec![
+            run(12, reboot.clone(), Some("198.51.100.222"), RunStatus::Running),
+            run(11, reboot, Some("198.51.100.50"), RunStatus::Succeeded),
+        ];
+        assert_eq!(s.busy(&h222).as_deref(), Some("reboot-and-wait-for-hosts.yaml · run #12"));
+        assert!(s.busy(&h50).is_none(), "a finished run doesn't count");
+
+        let adhoc = RunKind::AdHoc { pattern: "lan:!198.51.100.50".into(), module: "ping".into(), args: None };
+        s.runs = vec![run(13, adhoc, None, RunStatus::Running)];
+        assert!(s.busy(&h222).is_some());
+        assert!(s.busy(&h50).is_none(), "excluded by the pattern");
+
+        s.runs.clear();
+        s.check_health(Some(h50.ip));
+        assert_eq!(s.busy(&h50).as_deref(), Some("Health check"));
+        assert!(s.busy(&h222).is_none());
+
+        // The details panel says so.
+        s.pick_host("198.51.100.50");
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("busy").is_some(), "the details panel shows Busy");
+    }
+
+    /// Runs half a second of frames so popups finish animating open.
+    fn settle(rt: &mut Runtime<State>) {
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn added(rx: &mpsc::Receiver<Cmd>) -> Option<Box<Host>> {
+        rx.try_iter().find_map(|c| match c {
+            Cmd::AddHost(h) | Cmd::AddHostWithKey { host: h, .. } => Some(h),
+            _ => None,
+        })
+    }
+
+    /// Types into whichever field has focus, as a person would.
+    fn type_text(rt: &mut Runtime<State>, text: &str) {
+        rt.key(rune::KeyEvent { key: rune::Key::Text(text.into()), mods: rune::Mods::default() });
+        settle(rt);
+    }
+
+    /// Clicks a field (focusing it, caret at the end of short text) and types.
+    fn type_into(rt: &mut Runtime<State>, field: &str, text: &str) {
+        click(rt, field);
+        type_text(rt, text);
+    }
+
+    /// The open host form's scroll area (keyed by which opening it is).
+    fn form_fields(rt: &Runtime<State>) -> String {
+        format!("host-form-fields-{}", rt.state.host_form.as_ref().expect("the host form is open").opened)
+    }
+
+    /// Scrolls the host form until `key` is fully in view (the form is taller
+    /// than its box), as a person would before clicking it.
+    fn in_view(rt: &mut Runtime<State>, key: &str) {
+        let ([vx, vy, vw, vh], _) = rt.presented(&form_fields(rt)).unwrap();
+        for _ in 0..60 {
+            let ([_, y, _, h], _) = rt.presented(key).unwrap_or_else(|| panic!("no element `{key}`"));
+            let dy = if y + h > vy + vh { -40.0 } else if y < vy { 40.0 } else { return };
+            rt.wheel(vx + vw / 2.0, vy + vh / 2.0, dy);
+            settle(rt);
+        }
+        panic!("`{key}` never came into view");
+    }
+
+    #[test]
+    fn plus_opens_the_add_popup_and_sends_a_checked_host() {
+        let (s, rx) = hosts_page_with_222();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "add-host");
+        settle(&mut rt);
+        let f = rt.state.host_form.as_ref().expect("+ opens the popup");
+        assert_eq!((f.user.text.as_str(), f.key.text.as_str(), f.groups.text.as_str()), ("root", "", ""), "root unless changed; nothing else is assumed");
+
+        // Empty: Add host is disabled.
+        click(&mut rt, "add-submit");
+        assert!(added(&rx).is_none());
+
+        // Not an IP: says so, sends nothing.
+        type_into(&mut rt, "add-ip", "198.51.100.509");
+        click(&mut rt, "add-submit");
+        assert!(added(&rx).is_none());
+        let err = rt.state.host_form.as_ref().unwrap().error.clone().unwrap_or_default();
+        assert!(err.contains("isn't an IP address"), "{err:?}");
+        click(&mut rt, "add-cancel");
+        settle(&mut rt);
+
+        // Already in the inventory: refused.
+        click(&mut rt, "add-host");
+        settle(&mut rt);
+        type_into(&mut rt, "add-ip", "198.51.100.222");
+        click(&mut rt, "add-submit");
+        assert!(added(&rx).is_none());
+        let err = rt.state.host_form.as_ref().unwrap().error.clone().unwrap_or_default();
+        assert!(err.contains("already"), "{err:?}");
+        click(&mut rt, "add-cancel");
+        assert!(rt.state.host_form.is_none(), "Cancel closes it");
+        settle(&mut rt);
+
+        // No account (root cleared): asked for, not assumed.
+        click(&mut rt, "add-host");
+        settle(&mut rt);
+        type_into(&mut rt, "add-ip", "198.51.100.60");
+        rt.update(|s, _| s.host_form.as_mut().unwrap().user = TextEdit::new(""));
+        settle(&mut rt);
+        click(&mut rt, "add-submit");
+        assert!(added(&rx).is_none());
+        let err = rt.state.host_form.as_ref().unwrap().error.clone().unwrap_or_default();
+        assert!(err.contains("Enter the account Yggdrasil signs in as"), "{err:?}");
+
+        // Saved defaults are offered first, as suggestions to click.
+        rt.update(|s, _| {
+            s.setup.defaults = ygg_core::setup::SetupDefaults {
+                login_user: Some("admin".into()),
+                ssh_key: Some("~/.ssh/homelab".into()),
+                groups: vec!["lan".into()],
+                networks: vec![],
+            };
+        });
+        settle(&mut rt);
+        click(&mut rt, "suggest-user-0");
+        // A key of your own, not Yggdrasil's: its suggestions show.
+        rt.update(|s, _| s.host_form.as_mut().unwrap().login = Some(1));
+        settle(&mut rt);
+        in_view(&mut rt, "suggest-key-0");
+        click(&mut rt, "suggest-key-0");
+        in_view(&mut rt, "suggest-groups-0");
+        click(&mut rt, "suggest-groups-0");
+        in_view(&mut rt, "add-name");
+        type_into(&mut rt, "add-name", "nas.example.lan");
+        in_view(&mut rt, "add-groups");
+        type_into(&mut rt, "add-groups", ", storage");
+        click(&mut rt, "add-submit");
+        let h = added(&rx).expect("a valid form is sent");
+        assert_eq!(h.ip.to_string(), "198.51.100.60");
+        assert_eq!(h.name.as_deref(), Some("nas.example.lan"));
+        assert_eq!(h.ansible_user.as_deref(), Some("admin"));
+        assert_eq!(h.ssh_key.as_deref(), Some(std::path::Path::new("~/.ssh/homelab")));
+        assert_eq!(h.groups.iter().map(String::as_str).collect::<Vec<_>>(), ["lan", "storage"]);
+        assert!(rt.state.host_form.as_ref().unwrap().saving);
+
+        // The service's answer closes it and selects the new host.
+        rt.update(|s, _| s.apply(Msg::HostAdded(h.ip)));
+        assert!(rt.state.host_form.is_none());
+        assert_eq!(rt.state.hosts_table.selected().next(), Some("198.51.100.60"));
+    }
+
+    #[test]
+    fn a_new_host_gets_yggdrasils_key_after_its_host_key_is_checked() {
+        let (mut s, rx) = hosts_page_with_222();
+        s.fleet = Some(ygg_ipc::FleetStatus { path: Some("/srv/.ssh/yggdrasil-20261124".into()), ..Default::default() });
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "add-host");
+        settle(&mut rt);
+        type_into(&mut rt, "add-ip", "192.0.2.60");
+        assert_eq!(rt.state.host_form.as_ref().unwrap().user.text, "root", "root unless changed");
+        let error = |rt: &Runtime<State>| rt.state.host_form.as_ref().unwrap().error.clone().unwrap_or_default();
+
+        // Yggdrasil's key, added now: not before its host key is checked...
+        click(&mut rt, "add-submit");
+        assert!(added(&rx).is_none());
+        assert!(error(&rt).contains("Fetch the host key first"), "{}", error(&rt));
+        in_view(&mut rt, "add-hostkey-check");
+        click(&mut rt, "add-hostkey-check");
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::ScanHostKey(ip) if ip.to_string() == "192.0.2.60")));
+        let scan = ygg_ipc::HostKeyScan {
+            ip: "192.0.2.60".parse().unwrap(),
+            offered: vec![ygg_ipc::HostKeyOffer { kind: "ssh-ed25519".into(), fingerprint: "SHA256:abc".into() }],
+            trusted: vec![],
+        };
+        rt.update(|s, _| s.apply(Msg::HostKeyScanned(scan.ip, Ok(scan.clone()))));
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "ssh-ed25519  SHA256:abc"));
+        // ...and compared with the host's own...
+        click(&mut rt, "add-submit");
+        assert!(added(&rx).is_none());
+        assert!(error(&rt).contains("confirm they match"), "{}", error(&rt));
+        in_view(&mut rt, "add-hostkey-ok");
+        click(&mut rt, "add-hostkey-ok");
+        // ...and with the password for its first login.
+        click(&mut rt, "add-submit");
+        assert!(error(&rt).contains("password"), "{}", error(&rt));
+        in_view(&mut rt, "add-password");
+        type_into(&mut rt, "add-password", "hunter2");
+        click(&mut rt, "add-submit");
+        let sent = rx.try_iter().find_map(|c| match c {
+            Cmd::AddHostWithKey { host, trust, password, via } => Some((host, trust, password, via)),
+            _ => None,
+        });
+        let (host, trust, password, via) = sent.expect("a checked form is sent");
+        assert_eq!(via, None, "signing in as root itself");
+        assert_eq!(host.ansible_user.as_deref(), Some("root"));
+        assert_eq!(trust.as_deref(), Some("SHA256:abc"));
+        assert_eq!(password.map(|p| p.expose().to_owned()).as_deref(), Some("hunter2"));
+        assert_eq!(host.ssh_key, None, "the run sets it once Yggdrasil's key logs in");
+        assert!(rt.state.host_form.as_ref().unwrap().password.text.is_empty(), "the typed password isn't kept");
+    }
+
+    #[test]
+    fn root_can_get_yggdrasils_key_through_an_account_with_sudo() {
+        let (mut s, rx) = hosts_page_with_222();
+        s.fleet = Some(ygg_ipc::FleetStatus { path: Some("/srv/.ssh/yggdrasil-20261124".into()), ..Default::default() });
+        let ip: std::net::IpAddr = "192.0.2.61".parse().unwrap();
+        let offered = vec![ygg_ipc::HostKeyOffer { kind: "ssh-ed25519".into(), fingerprint: "SHA256:abc".into() }];
+        s.host_form = Some(HostForm {
+            ip: TextEdit::new("192.0.2.61"),
+            scan: Some((ip, Ok(ygg_ipc::HostKeyScan { ip, offered, trusted: vec![] }))),
+            host_key_ok: true,
+            via: true,
+            password: TextEdit::new("hunter2").secure(),
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("add-via-user").is_some(), "asks which account to sign in as");
+        click(&mut rt, "add-submit");
+        assert!(rt.state.host_form.as_ref().unwrap().error.as_deref().unwrap_or("").contains("account with sudo"));
+        rt.update(|s, _| s.host_form.as_mut().unwrap().via_user = TextEdit::new("admin"));
+        rt.frame(0.0);
+        click(&mut rt, "add-submit");
+        let (host, via) = rx
+            .try_iter()
+            .find_map(|c| match c {
+                Cmd::AddHostWithKey { host, via, .. } => Some((host, via)),
+                _ => None,
+            })
+            .expect("sent");
+        assert_eq!(via.as_deref(), Some("admin"));
+        assert_eq!(host.ansible_user.as_deref(), Some("root"), "Yggdrasil signs in as root afterwards");
+    }
+
+    #[test]
+    fn a_host_already_added_gets_the_key_from_its_details() {
+        let (mut s, rx) = hosts_page_with_222();
+        s.fleet = Some(ygg_ipc::FleetStatus { path: Some("/srv/.ssh/yggdrasil-20261124".into()), ..Default::default() });
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "add-fleet-key");
+        assert!(rt.state.fleet_form.is_some());
+        rt.update(|s, _| {
+            let f = s.fleet_form.as_mut().unwrap();
+            f.via = true;
+            f.account = TextEdit::new("admin");
+            f.password = TextEdit::new("hunter2").secure();
+        });
+        rt.frame(0.0);
+        click(&mut rt, "fleet-submit");
+        let sent = rx.try_iter().find_map(|c| match c {
+            Cmd::InstallFleetKey { ips, password, via } => Some((ips, password.map(|p| p.expose().to_owned()), via)),
+            _ => None,
+        });
+        let (ips, password, via) = sent.expect("sent");
+        assert_eq!(ips, ["198.51.100.222".parse::<std::net::IpAddr>().unwrap()]);
+        assert_eq!((password.as_deref(), via.as_deref()), (Some("hunter2"), Some("admin")));
+        assert!(rt.state.fleet_form.is_none(), "closed, and the password with it");
+    }
+
+    #[test]
+    fn the_status_page_points_to_the_servers_page_when_it_needs_you() {
+        let mut s = status_fixture();
+        s.target = Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "yggdrasil@ygg.example.lan".into(), port: None, identity: None }));
+        s.apply(Msg::Refused("ygg.example.lan didn't accept this device's key.".into()));
+        assert_eq!(s.servers_action(), Some("The server refused this computer's sign-in."));
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "open-servers-action");
+        assert!(rt.state.page == Page::Servers);
+        // Answering again clears it.
+        let mut s = status_fixture();
+        s.refused = true;
+        s.apply(Msg::Snapshot(Box::new(data::Snapshot {
+            hosts: vec![],
+            health: vec![],
+            runs: vec![],
+            playbooks: vec![],
+            status: None,
+            schedules: vec![],
+            abom: vec![],
+            docker: vec![],
+            vulns: vec![],
+            setup: Default::default(),
+            system_schedules: vec![],
+            trends: Default::default(),
+            accepted: vec![],
+            ssh_keys: vec![],
+            me: (None, ygg_core::device::Role::Admin),
+            fleet: None,
+        })));
+        assert_eq!(s.servers_action(), None);
+    }
+
+    #[test]
+    fn the_ip_field_has_focus_when_add_opens() {
+        let (s, _rx) = hosts_page_with_222();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "add-host");
+        settle(&mut rt);
+        type_text(&mut rt, "192");
+        assert_eq!(rt.state.host_form.as_ref().unwrap().ip.text, "192", "typing goes straight into the IP field");
+        // Closing while a field has focus must not crash.
+        click(&mut rt, "add-cancel");
+        settle(&mut rt);
+        assert!(rt.state.host_form.is_none());
+    }
+
+    /// The service's "added" reply closes the popup from outside it; the window
+    /// must be clickable again straight away (no leftover backdrop).
+    #[test]
+    fn closing_from_the_services_reply_leaves_the_window_clickable() {
+        let (s, _rx) = hosts_page_with_222();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "add-host");
+        settle(&mut rt);
+        let (x, y) = rt.find("add-host").unwrap();
+        // As poll() delivers it: a committed state change.
+        rt.update(|s, _| s.apply(Msg::HostAdded("10.0.0.1".parse().unwrap())));
+        rt.frame(1.0 / 60.0);
+        let hit = rt.element_at(x, y).map(|p| format!("{p:?}")).unwrap_or_default();
+        assert!(hit.contains("add-host/"), "the + button takes clicks again, got {hit}");
+    }
+
+    #[test]
+    fn edit_changes_everything_but_the_ip() {
+        let (mut s, rx) = hosts_page_with_222();
+        s.hosts[0].groups.insert("lan".into());
+        s.hosts[0].vars.insert("http_port".into(), serde_json::json!(8080));
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "edit-host");
+        settle(&mut rt);
+
+        let f = rt.state.host_form.as_ref().expect("Edit opens the form");
+        assert_eq!(f.editing.map(|ip| ip.to_string()).as_deref(), Some("198.51.100.222"));
+        assert_eq!((f.user.text.as_str(), f.groups.text.as_str()), ("ops", "lan"));
+        assert!(rt.find("add-ip").is_none(), "no IP field when editing");
+        assert!(rt.find("edit-ip").is_some(), "the IP is shown read-only");
+
+        // It opens with the dialog focused, not the name field: click it first.
+        type_into(&mut rt, "add-name", "dev.example.com");
+        type_into(&mut rt, "add-groups", ", docker");
+        click(&mut rt, "add-submit");
+        let h = rx
+            .try_iter()
+            .find_map(|c| if let Cmd::SaveHost { host, trust: None } = c { Some(host) } else { None })
+            .expect("Save changes sends an update, trusting no new key");
+        assert_eq!(h.ip.to_string(), "198.51.100.222");
+        assert_eq!(h.name.as_deref(), Some("dev.example.com"));
+        assert_eq!(h.ansible_user.as_deref(), Some("ops"));
+        assert_eq!(h.groups.iter().map(String::as_str).collect::<Vec<_>>(), ["docker", "lan"]);
+        assert_eq!(h.vars["http_port"], 8080, "variables the form doesn't show are kept");
+
+        rt.update(|s, _| s.apply(Msg::HostSaved(h.ip)));
+        assert!(rt.state.host_form.is_none(), "saving closes it");
+    }
+
+    /// Clicks the Bulk actions menu item showing this text (menu items have no
+    /// key of ours, and the same words appear elsewhere, e.g. "Health check").
+    fn healthy(ip: IpAddr, status: Status) -> HostHealth {
+        HostHealth {
+            ip,
+            status,
+            detail: None,
+            checked_at: 0,
+            last_seen: None,
+            latency_ms: None,
+            uptime_secs: None,
+            load: None,
+            cpus: None,
+            container: None,
+            memory: None,
+            privilege: None,
+            filesystems: vec![],
+            accepted: None,
+        }
+    }
+
+    /// Seven hosts: .222 logs in as ops, .200 is low on disk, the rest are fine.
+    fn fleet() -> (State, mpsc::Receiver<Cmd>) {
+        let (mut s, rx) = hosts_page_with_222();
+        for last in [50, 110, 180, 200, 225, 226] {
+            let mut h = Host::new(format!("198.51.100.{last}").parse().unwrap());
+            h.ansible_user = Some("root".into());
+            s.hosts.push(h);
+        }
+        for h in &s.hosts {
+            let status = if h.ip.to_string() == "198.51.100.200" { Status::Degraded } else { Status::Ok };
+            s.health.insert(h.ip, healthy(h.ip, status));
+        }
+        (s, rx)
+    }
+
+    /// Select all, then the panel's actions act on every host shown.
+    fn all_selected() -> (Runtime<State>, mpsc::Receiver<Cmd>) {
+        let (mut s, rx) = fleet();
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "hosts-select-all");
+        settle(&mut rt);
+        (rt, rx)
+    }
+
+    #[test]
+    fn ticking_hosts_selects_several_and_the_panel_acts_on_them() {
+        let (mut s, rx) = fleet();
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("host-details").is_some(), "one host: its details");
+        click(&mut rt, "pick-198.51.100.50");
+        settle(&mut rt);
+        assert_eq!(rt.state.host_picks.len(), 2, "the tick adds to the host already selected, not replaces it");
+        assert!(rt.find("several").is_some(), "several hosts: the panel for them all");
+        assert_eq!(rt.state.hosts_table.selected_len(), 0, "no row highlight: the ticks show them");
+        click(&mut rt, "bulk-health");
+        let checked = rx.try_iter().find_map(|c| if let Cmd::CheckHealth(ips) = c { Some(ips) } else { None });
+        assert_eq!(checked.map(|v| v.len()), Some(2), "a health check of just those two");
+        click(&mut rt, "pick-198.51.100.50");
+        settle(&mut rt);
+        assert!(rt.find("host-details").is_some(), "back to one host");
+    }
+
+    #[test]
+    fn shift_picks_a_range_and_select_all_toggles() {
+        let (mut s, _rx) = fleet();
+        s.refilter();
+        let ids: Vec<String> = s.hosts_shown.iter().map(|&j| s.hosts[j].inventory_name()).collect();
+        s.pick_host(&ids[1]);
+        s.pick_range(&ids[4]);
+        assert_eq!(s.host_picks.len(), 4, "rows 1 to 4");
+        s.pick_all_shown();
+        assert_eq!(s.host_picks.len(), ids.len());
+        s.pick_all_shown();
+        assert!(s.host_picks.is_empty(), "all selected: Select all clears");
+    }
+
+    #[test]
+    fn groups_change_on_every_selected_host_once_confirmed() {
+        let (mut rt, rx) = all_selected();
+        type_into(&mut rt, "bulk-group", "appliances");
+        click(&mut rt, "bulk-group-add");
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::UpdateHosts(_))), "nothing changes before it's confirmed");
+        assert!(texts(&rt).iter().any(|t| t == "Add 7 hosts to appliances?"), "{:?}", texts(&rt));
+        assert!(rt.find("group-host-198.51.100.50").is_some(), "the preview lists the hosts");
+
+        // Cancel leaves everything as it was, and the name stays for another go.
+        click(&mut rt, "group-confirm-cancel");
+        assert!(rt.state.group_confirm.is_none());
+        assert!(rt.state.hosts.iter().all(|h| !h.groups.contains("appliances")));
+        assert_eq!(rt.state.bulk_group.text, "appliances");
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::UpdateHosts(_))));
+
+        click(&mut rt, "bulk-group-add");
+        click(&mut rt, "group-confirm");
+        let saved = rx.try_iter().find_map(|c| if let Cmd::UpdateHosts(h) = c { Some(h) } else { None }).expect("saved together");
+        assert_eq!(saved.len(), 7);
+        assert!(saved.iter().all(|h| h.groups.contains("appliances")));
+        assert!(rt.state.hosts.iter().all(|h| h.groups.contains("appliances")), "shown at once");
+        assert!(rt.state.bulk_group.text.is_empty(), "the box empties");
+        settle(&mut rt);
+        click(&mut rt, "group-remove");
+        let removed = rx.try_iter().find_map(|c| if let Cmd::UpdateHosts(h) = c { Some(h) } else { None }).expect("saved");
+        assert!(removed.iter().all(|h| !h.groups.contains("appliances")));
+    }
+
+    #[test]
+    fn add_to_all_lists_only_the_hosts_it_adds() {
+        let (mut s, rx) = fleet();
+        for h in s.hosts.iter_mut().take(3) {
+            h.groups.insert("games".into());
+        }
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "hosts-select-all");
+        settle(&mut rt);
+        click(&mut rt, "group-add-all");
+        assert_eq!(rt.state.group_confirm.as_ref().map(|c| c.hosts.len()), Some(4), "asks first, about the 4 not in it");
+        assert!(texts(&rt).iter().any(|t| t == "3 of the selected hosts are already in games."), "{:?}", texts(&rt));
+        click(&mut rt, "group-confirm");
+        let saved = rx.try_iter().find_map(|c| if let Cmd::UpdateHosts(h) = c { Some(h) } else { None }).expect("saved");
+        assert_eq!(saved.len(), 4, "only the ones that weren't in it");
+        assert!(rt.state.hosts.iter().all(|h| h.groups.contains("games")));
+    }
+
+    #[test]
+    fn security_scan_checks_just_the_selected_hosts() {
+        let (mut rt, rx) = all_selected();
+        click(&mut rt, "bulk-security-scan");
+        let scanned = rx.try_iter().find_map(|c| if let Cmd::VulnCheck(ips) = c { Some(ips) } else { None });
+        assert_eq!(scanned.map(|v| v.len()), Some(7), "one check of the 7 selected");
+        assert!(rt.state.vuln_checking, "shows it's scanning");
+    }
+
+    #[test]
+    fn bulk_install_runs_on_the_checked_hosts() {
+        let (mut rt, rx) = all_selected();
+        click(&mut rt, "bulk-install");
+        settle(&mut rt);
+        let b = rt.state.bulk.as_ref().expect("Install updates… opens the confirmation");
+        assert_eq!(b.action, BulkAction::Install);
+        assert_eq!(b.selected.len(), 6, "every healthy host is checked");
+        assert!(!b.selected.contains(&"198.51.100.200".parse().unwrap()), "the low-on-disk host starts unchecked");
+        assert!(rt.find("bulk-sudo").is_some(), "198.51.100.222 logs in as ops, so sudo is asked for");
+
+        click(&mut rt, "bulk-198.51.100.50");
+        assert_eq!(rt.state.bulk.as_ref().unwrap().selected.len(), 5, "unchecking leaves a host out");
+        type_into(&mut rt, "bulk-sudo", "sudo-pw");
+        click(&mut rt, "bulk-confirm");
+
+        let start = started(&rx).expect("confirming starts one run");
+        assert_eq!(start.kind, RunKind::Playbook { path: "/pb/install-available-updates.yaml".into() });
+        let limit = start.options.limit.clone().unwrap();
+        assert_eq!(limit.split(',').count(), 5);
+        assert!(!limit.contains("198.51.100.50,") && !limit.ends_with("198.51.100.50"));
+        assert!(!limit.contains("198.51.100.200"));
+        assert_eq!(start.become_password.as_ref().map(|p| p.expose()), Some("sudo-pw"));
+        assert!(rt.state.bulk.is_none(), "the confirmation closes");
+    }
+
+    #[test]
+    fn bulk_reboot_reboots_them_all_at_once() {
+        let (mut s, rx) = fleet();
+        // All healthy this time: seven hosts.
+        for h in s.health.values_mut() {
+            h.status = Status::Ok;
+        }
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "hosts-select-all");
+        settle(&mut rt);
+        click(&mut rt, "bulk-reboot");
+        settle(&mut rt);
+        assert_eq!(rt.state.bulk.as_ref().unwrap().action, BulkAction::Reboot);
+        click(&mut rt, "bulk-confirm");
+        let start = started(&rx).expect("confirming starts the reboot");
+        assert_eq!(start.kind, RunKind::Playbook { path: "/pb/reboot-and-wait-for-hosts.yaml".into() });
+        assert_eq!(start.options.limit.as_deref().map(|l| l.split(',').count()), Some(7));
+        assert_eq!(start.options.forks, Some(7), "all seven at the same time, not five then two");
+    }
+
+    #[test]
+    fn the_details_panel_widens_by_dragging_its_edge() {
+        let (mut s, _rx) = fleet();
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let before = rt.state.inspector.width();
+        let (x, y) = rt.find("inspector-grip").expect("the panel has a grip");
+        rt.pointer_down(x, y);
+        for step in 1..=10 {
+            rt.pointer_move(x - step as f32 * 20.0, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x - 200.0, y);
+        settle(&mut rt);
+        assert!(rt.state.inspector.width() >= before + 150.0, "dragged 200 points left: {} -> {}", before, rt.state.inspector.width());
+    }
+
+    #[test]
+    fn new_schedule_saves_steps_in_order_and_skips_password_hosts() {
+        use ygg_core::health::Privilege;
+        let (mut s, rx) = hosts_page_with_222();
+        s.page = Page::Schedules;
+        let mut h222 = healthy("198.51.100.222".parse().unwrap(), Status::Ok);
+        h222.privilege = Some(Privilege::PasswordlessSudo);
+        s.health.insert(h222.ip, h222);
+        let mut proxmox = Host::new("198.51.100.200".parse().unwrap());
+        proxmox.ansible_user = Some("ops".into());
+        s.hosts.push(proxmox);
+        let mut hp = healthy("198.51.100.200".parse().unwrap(), Status::Ok);
+        hp.privilege = Some(Privilege::NeedsPassword);
+        s.health.insert(hp.ip, hp);
+
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "new-schedule-empty");
+        settle(&mut rt);
+        assert_eq!(rt.state.schedule_form.as_ref().expect("form opens").cron.text, "0 4 * * 0");
+
+        type_text(&mut rt, "Sunday updates"); // the name field has focus
+        click(&mut rt, "step-reboot-and-wait-for-hosts");
+        click(&mut rt, "step-install-available-updates");
+        scroll_form_down(&mut rt, "host-198.51.100.222");
+        click(&mut rt, "host-198.51.100.200");
+        assert!(rt.state.schedule_form.as_ref().unwrap().hosts.is_empty(), "a host needing a sudo password can't be picked");
+        click(&mut rt, "host-198.51.100.222");
+        click(&mut rt, "schedule-save");
+
+        let saved = rx
+            .try_iter()
+            .find_map(|c| if let Cmd::SaveSchedule(s) = c { Some(s) } else { None })
+            .expect("Save schedule sends it");
+        assert_eq!(saved.name, "Sunday updates");
+        assert_eq!(saved.steps, [std::path::PathBuf::from("/pb/reboot-and-wait-for-hosts.yaml"), "/pb/install-available-updates.yaml".into()], "in the order ticked");
+        assert_eq!(saved.hosts.iter().map(ToString::to_string).collect::<Vec<_>>(), ["198.51.100.222"]);
+        assert!(saved.enabled);
+    }
+
+    /// Scrolls the schedule form until `key` is fully in view.
+    fn scroll_form_down(rt: &mut Runtime<State>, key: &str) {
+        let ([vx, vy, vw, vh], _) = rt.presented("schedule-form-scroll").unwrap();
+        for dy in [-5000.0, 10_000.0] {
+            let ([_, y, _, h], _) = rt.presented(key).unwrap();
+            if y >= vy && y + h <= vy + vh {
+                return;
+            }
+            rt.wheel(vx + vw / 2.0, vy + vh / 2.0, dy);
+            settle(rt);
+        }
+    }
+
+    #[test]
+    fn schedule_form_scrolls_to_the_last_host() {
+        let (mut s, rx) = fleet();
+        s.page = Page::Schedules;
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "new-schedule-empty");
+        settle(&mut rt);
+
+        let ([vx, vy, vw, vh], _) = rt.presented("schedule-form-scroll").expect("the form scrolls");
+        let last = "host-198.51.100.226";
+        let visible = |rt: &Runtime<State>| {
+            let ([_, y, _, h], _) = rt.presented(last).unwrap();
+            y >= vy && y + h <= vy + vh
+        };
+        assert!(!visible(&rt), "the last host starts below the fold");
+        rt.wheel(vx + vw / 2.0, vy + vh / 2.0, -5000.0);
+        settle(&mut rt);
+        if !visible(&rt) {
+            rt.wheel(vx + vw / 2.0, vy + vh / 2.0, 10_000.0);
+            settle(&mut rt);
+        }
+        assert!(visible(&rt), "scrolling brings the last host into view");
+
+        click(&mut rt, last);
+        assert!(rt.state.schedule_form.as_ref().unwrap().hosts.contains(&"198.51.100.226".parse().unwrap()));
+        assert!(rt.find("on-divider").is_some(), "groups and hosts are divided");
+        drop(rx);
+    }
+
+    fn texts(rt: &Runtime<State>) -> Vec<String> {
+        rt.elements().into_iter().filter_map(|e| e.text).collect()
+    }
+
+    fn status_fixture() -> State {
+        let mut s = init();
+        s.target = Some(ygg_ipc::Target::Local("/run/user/1000/yggdrasil.sock".into()));
+        s.loaded = true;
+        s.page = Page::Status;
+        s.fresh_at = ygg_core::health::now_unix() - 840;
+        s.app_status = Some(AppStatus {
+            version: "0.1.0".into(),
+            protocol: ygg_ipc::PROTOCOL_VERSION,
+            build: ygg_core::BUILD_ID.into(),
+            pid: 1,
+            user: "ops".into(),
+            hostname: "ygg".into(),
+            os: "Fedora Linux 44 (Server Edition)".into(),
+            started_at: 0,
+            health_interval_secs: 0,
+            health_schedule: "Every 5 minutes".into(),
+            last_health_round: None,
+            running_runs: 0,
+            database: ygg_ipc::DbStatus {
+                path: "/db".into(),
+                size_bytes: 1,
+                schema_version: 5,
+                hosts: 0,
+                groups: 0,
+                health_records: 0,
+                runs: 0,
+                run_events: 0,
+            },
+            ansible: ygg_ipc::AnsibleStatus {
+                core_version: None,
+                posix_version: None,
+                inventory_script: "/x".into(),
+                playbook_dirs: vec![],
+            },
+            secrets: 0,
+            files: vec![],
+        });
+        s
+    }
+
+    #[test]
+    fn status_page_never_vouches_for_stale_data() {
+        // Fresh: all good.
+        let mut rt = Runtime::new(status_fixture(), view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(texts(&rt).iter().any(|t| t == "All checks passed."));
+
+        // Refused for being older than the service.
+        let mut s = status_fixture();
+        s.error = Some(
+            "protocol mismatch: this program is older than the service (it speaks v6, the service v7). Close it and open it again; if that doesn't help, reinstall it."
+                .into(),
+        );
+        // Expanded, the navigation says it in words (collapsed it's a gold dot,
+        // and the banner on every page says it in full).
+        s.nav_expanded = true;
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "This window is out of date."), "{t:?}");
+        assert!(t.iter().any(|t| t.starts_with("Showing the last known state, from 14 minutes ago")));
+        assert!(t.iter().any(|t| t == "Restart required"));
+        assert!(!t.iter().any(|t| t == "All checks passed."), "stale data isn't vouched for");
+        assert!(!t.iter().any(|t| t.contains("the same as the service")));
+
+        // Service down.
+        let mut s = status_fixture();
+        s.error = Some("can't reach the Yggdrasil service".into());
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Unable to connect to the service."));
+        assert!(!t.iter().any(|t| t == "All checks passed."));
+    }
+
+    #[test]
+    fn status_page_names_the_server_it_is_connected_to() {
+        let mut s = status_fixture();
+        s.target = Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer {
+            name: "lab".into(),
+            destination: "yggdrasil@ygg.example.lan".into(),
+            port: Some(2222),
+            identity: Some("/nowhere/.ssh/lab_device".into()),
+        }));
+        s.me = (Some("laptop".into()), ygg_core::device::Role::Operator);
+        s.nav_expanded = true;
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        for want in [
+            "lab",
+            "yggdrasil@ygg.example.lan, port 2222",
+            "ygg, Fedora Linux 44 (Server Edition)",
+            "laptop (Operator: can run playbooks, checks and scans)",
+            "/nowhere/.ssh/lab_device",
+            "Connected to lab",
+        ] {
+            assert!(t.iter().any(|t| t == want), "{want:?} in {t:?}");
+        }
+
+        // Unreachable: the page and the navigation say which server.
+        let mut s = rt.state;
+        s.error = Some("Couldn't connect to ygg.example.lan: nothing answers on port 2222.".into());
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Unable to connect to lab."), "{t:?}");
+        assert!(t.iter().any(|t| t == "Unable to connect to lab"), "{t:?}");
+        assert!(t.iter().any(|t| t == "yggdrasil@ygg.example.lan, port 2222"), "the server is still shown");
+    }
+
+    #[test]
+    fn delete_needs_delete_typed_out() {
+        let (s, rx) = hosts_page_with_222();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let deleted = |rx: &mpsc::Receiver<Cmd>| rx.try_iter().any(|c| matches!(c, Cmd::DeleteHost(_)));
+
+        for typed in ["", "delete", "DELET", "DELETE "] {
+            click(&mut rt, "delete-host");
+            settle(&mut rt);
+            assert!(rt.state.delete_host.is_some(), "the button opens the confirmation");
+            if !typed.is_empty() {
+                type_text(&mut rt, typed);
+            }
+            click(&mut rt, "delete-confirm");
+            assert!(!deleted(&rx), "{typed:?} must not delete");
+            click(&mut rt, "delete-cancel");
+            settle(&mut rt);
+            assert!(rt.state.delete_host.is_none(), "Cancel closes it");
+        }
+
+        click(&mut rt, "delete-host");
+        settle(&mut rt);
+        type_text(&mut rt, "DELETE");
+        assert!(rt.state.delete_host.as_ref().unwrap().confirmed());
+        click(&mut rt, "delete-confirm");
+        assert!(deleted(&rx), "DELETE deletes");
+    }
+
+    #[test]
+    fn a_previous_runs_events_dont_leak_into_the_log() {
+        let mut s = init();
+        s.log_generation = 2;
+        s.apply(Msg::Event { generation: 1, event: RunEvent::TaskStart { name: "old".into() } });
+        s.apply(Msg::Event { generation: 2, event: RunEvent::TaskStart { name: "new".into() } });
+        assert_eq!(s.log, [RunEvent::TaskStart { name: "new".into() }]);
+    }
+
+    /// Needs the real service: `cargo test -p ygg-ui -- --ignored`.
+    /// Pings plex through the worker exactly as the window does.
+    #[test]
+    #[ignore]
+    fn worker_runs_and_follows_against_the_service() {
+        let paths = Paths::from_env().unwrap();
+        let inbox: Inbox = Default::default();
+        let tx = data::start(ygg_ipc::Target::Local(paths.socket), inbox.clone(), std::sync::Arc::new(|| {}));
+        tx.send(Cmd::Start(Box::new(StartRun {
+            kind: RunKind::AdHoc { pattern: "198.51.100.110".into(), module: "ansible.builtin.ping".into(), args: None },
+            options: RunOptions::default(),
+            ssh_password: None,
+            become_password: None,
+            retry_of: None,
+        })))
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut s = init();
+        while Instant::now() < deadline {
+            for msg in std::mem::take(&mut *inbox.lock().unwrap()) {
+                if let Msg::Started(id) = msg {
+                    s.log_generation += 1;
+                    tx.send(Cmd::Follow { id, generation: s.log_generation }).unwrap();
+                    continue;
+                }
+                s.apply(msg);
+            }
+            if let Some(RunEvent::Finished { record }) = s.log.last() {
+                assert_eq!(record.status, RunStatus::Succeeded, "{record:?}");
+                assert!(s.log.iter().any(|e| matches!(e, RunEvent::HostResult { .. })));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("run didn't finish in 60s; log: {:?}", s.log);
+    }
+}
+
+
