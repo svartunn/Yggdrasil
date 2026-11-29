@@ -25,12 +25,13 @@ word (mint fine, gold needs you, red broken, grey stopped); elsewhere status
 words carry no dot and are coloured only when something needs you (gold) or
 broke (red), so "Succeeded" and "Enabled" are plain. The alert
 lists colour each alert the same way (Critical red, the rest gold). Mint marks
-selection, toggles and focus. Restyled 2026-11-21 after a Hallmark audit; the
-earlier look is in `backups/look-original-2026-11-21`.
+selection, toggles and focus. Restyled 2026-11-21 after a Hallmark audit.
 
 ## Overview
 
-The whole environment on one page (`ygg-ui/src/overview.rs`), top to bottom. It's
+The whole environment on one page (`ygg-ui/src/overview.rs`), top to bottom.
+Needs you leads, on the page itself; the four parts after it each sit on a tile
+(the lighter surface, with a line around it), so each reads as its own unit. It's
 about the environment as a whole: a host is named only when it needs you,
 missed checks, or is near a limit. Every part opens the page with the details.
 

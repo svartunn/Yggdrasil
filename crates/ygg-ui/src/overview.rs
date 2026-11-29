@@ -1,6 +1,7 @@
 //! Overview: the whole environment at a glance, and the page the window opens
 //! on. Top to bottom: what needs you, health and uptime, performance, recent
-//! activity, and the security posture last. It's about the environment as a
+//! activity, and the security posture last. What needs you leads, on the page
+//! itself; the rest each sit on a tile. It's about the environment as a
 //! whole: a host is named only when it needs you, missed checks or is near a
 //! limit. Everything on it opens the page with the details.
 
@@ -29,9 +30,10 @@ pub fn view(s: &State, k: &Kit) -> PageView {
     } else {
         col()
             .w_full()
-            .gap(32.0)
+            .gap(16.0)
             .pb(24.0)
-            .child(needs_you(s, k))
+            // The headline, on the page, with a little more space under it than between tiles.
+            .child(needs_you(s, k).pb(8.0))
             .child(health(s, k))
             .child(performance(s, k))
             .child(activity(s, k))
@@ -43,6 +45,12 @@ pub fn view(s: &State, k: &Kit) -> PageView {
         inspector: None,
         overlays: Vec::new(),
     }
+}
+
+/// A part of the page on its own tile: the panel colour with a line around it,
+/// so each part reads as one unit (the colour alone is too close to the page's).
+fn tile(k: &Kit, key: &str, title: &str) -> El {
+    section(k, key, title).padding(20.0).radius(k.radius.lg).fill(theme::panel()).border(1.0, theme::color(theme::LINE))
 }
 
 // ---- what needs you ----
@@ -213,7 +221,7 @@ fn health(s: &State, k: &Kit) -> El {
         None => el(),
     };
 
-    section(k, "ov-health", "Health")
+    tile(k, "ov-health", "Health")
         .child(figures.pt(4.0))
         .child(text(note.trim().to_owned()).font(k.ty.text_small).color(k.c.text_faint).wrap().help(help).pt(4.0))
         .child(daily_strip(k, &tr.days).pt(10.0))
@@ -316,7 +324,7 @@ fn performance(s: &State, k: &Kit) -> El {
         .child(line_chart(k, "ov-latency", "Median latency", hours, |h| h.latency_ms, " ms"));
 
     let vms = if guests.is_empty() { "VMs and containers".to_owned() } else { theme::count(guests.len(), "VM or container", "VMs and containers") };
-    section(k, "ov-performance", "Performance")
+    tile(k, "ov-performance", "Performance")
         .child(figures.pt(4.0))
         .child(
             text(format!("Machines only: {vms} count in their host's figures."))
@@ -371,8 +379,8 @@ fn latency(ms: Option<u32>) -> String {
     }
 }
 
-/// One fleet measure over the last 7 days: a line between a quiet baseline
-/// and a faint top line, its latest value beside the title. The scale runs
+/// One fleet measure over the last 7 days: a line between quiet lines at the
+/// bottom and top of the scale, its latest value beside the title. The scale runs
 /// from 0 to the next 10 above the week's peak (never past 100%), and says so
 /// under the line.
 fn line_chart(k: &Kit, key: &str, title: &str, hours: &[ygg_core::history::FleetHour], pick: impl Fn(&ygg_core::history::FleetHour) -> Option<f32>, unit: &str) -> El {
@@ -391,8 +399,8 @@ fn line_chart(k: &Kit, key: &str, title: &str, hours: &[ygg_core::history::Fleet
     let mut shape = Shape::new()
         .view_box(span, 100.0)
         .line([0.0, 99.5], [span, 99.5], 1.0, rune::LineCap::Butt, theme::color(theme::LINE))
-        // The top of the scale, fainter than the baseline.
-        .line([0.0, 4.0], [span, 4.0], 1.0, rune::LineCap::Butt, theme::color(theme::ROW_LINE));
+        // The top of the scale, like the baseline: a fainter line all but vanishes on the tile.
+        .line([0.0, 4.0], [span, 4.0], 1.0, rune::LineCap::Butt, theme::color(theme::LINE));
     let points: Vec<[f32; 2]> = vals.iter().map(|(x, v)| [*x, 98.0 - v / top * 94.0]).collect();
     // Hours apart (Yggdrasil wasn't running between them): a faint thin join,
     // so the trend reads as one line without pretending the gap had data.
@@ -489,7 +497,7 @@ fn activity(s: &State, k: &Kit) -> El {
         .radius(k.radius.md)
         .on_press(|s: &mut State| s.page = Page::Docker)
         .child(text(docker).font(k.ty.ui).color(k.c.text_base));
-    section(k, "ov-activity", "Activity")
+    tile(k, "ov-activity", "Activity")
         .child(row().w_full().gap(40.0).pt(4.0).child(runs_chart(s, k)).child(coming_up(s, k)))
         .child(k.interactive(docker_line))
 }
@@ -630,7 +638,7 @@ fn security(s: &State, k: &Kit) -> El {
         )
     };
     let checked = s.vulns.iter().map(|v| v.checked_at).min();
-    section(k, "ov-security", "Security")
+    tile(k, "ov-security", "Security")
         .child(figures.pt(4.0))
         .child(text(lines).font(k.ty.body).color(theme::muted()).wrap().pt(6.0))
         .child(
