@@ -261,6 +261,14 @@ static ICON_SVG: &[u8] = include_bytes!("../assets/yggdrasil.svg");
 /// Matches `yggdrasil.desktop`, so the desktop shows the right icon for the window.
 const APP_ID: &str = "yggdrasil";
 
+/// A new number each time a popup opens. It keys the popup's scroll area, so
+/// each opening starts at the top, even one that catches the last on its way
+/// out (which would come back scrolled as it was left).
+pub fn opening() -> u64 {
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 /// The fields `yggdrasil inventory add` takes, with the same defaults. Also
 /// edits an existing host, whose IP is fixed.
 pub struct HostForm {
@@ -391,6 +399,8 @@ pub struct GroupConfirm {
     pub already: usize,
     /// From the typed box, which empties once they're added.
     pub typed: bool,
+    /// Which opening this is (`opening`): keys its scroll area.
+    pub opened: u64,
 }
 
 /// Which hosts a bulk install or reboot covers, and the sudo password if needed.
@@ -401,6 +411,8 @@ pub struct BulkConfirm {
     /// The ones still ticked.
     pub selected: std::collections::BTreeSet<IpAddr>,
     pub sudo: TextEdit,
+    /// Which opening this is (`opening`): keys its scroll area.
+    pub opened: u64,
 }
 
 impl BulkConfirm {
@@ -413,7 +425,7 @@ impl BulkConfirm {
             .filter(|h| s.busy(h).is_none() && s.health.get(&h.ip).is_none_or(|r| r.status == Status::Ok))
             .map(|h| h.ip)
             .collect();
-        Self { action, hosts, selected, sudo: TextEdit::new("").secure() }
+        Self { action, hosts, selected, sudo: TextEdit::new("").secure(), opened: opening() }
     }
 }
 
@@ -1601,7 +1613,7 @@ fn scene_hosts(s: &mut State) {
             let group = picked.iter().flat_map(|h| h.groups.iter()).find(|g| *g != ygg_core::vuln::INTERNET_FACING).cloned().unwrap_or_else(|| "lan".into());
             let hosts: Vec<IpAddr> = picked.iter().filter(|h| !h.groups.contains(&group)).map(|h| h.ip).collect();
             let already = picked.len() - hosts.len();
-            s.group_confirm = Some(GroupConfirm { group, hosts, already, typed: false });
+            s.group_confirm = Some(GroupConfirm { group, hosts, already, typed: false, opened: opening() });
         }
         Ok("bulk-install") => s.bulk = Some(BulkConfirm::new(s, BulkAction::Install, s.hosts.iter().map(|h| h.ip).collect())),
         Ok("bulk-reboot") => s.bulk = Some(BulkConfirm::new(s, BulkAction::Reboot, s.hosts.iter().map(|h| h.ip).collect())),
@@ -3532,7 +3544,8 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.schedule_form.as_ref().expect("form opens").cron.text, "0 4 * * 0");
 
-        type_text(&mut rt, "Sunday updates"); // the name field has focus
+        // It opens with the dialog focused, not the name field: click it first.
+        type_into(&mut rt, "schedule-name", "Sunday updates");
         click(&mut rt, "step-reboot-and-wait-for-hosts");
         click(&mut rt, "step-install-available-updates");
         scroll_form_down(&mut rt, "host-198.51.100.222");
@@ -3551,9 +3564,14 @@ mod tests {
         assert!(saved.enabled);
     }
 
+    /// The open schedule form's scroll area (keyed by which opening it is).
+    fn schedule_fields(rt: &Runtime<State>) -> String {
+        format!("schedule-form-scroll-{}", rt.state.schedule_form.as_ref().expect("the schedule form is open").opened)
+    }
+
     /// Scrolls the schedule form until `key` is fully in view.
     fn scroll_form_down(rt: &mut Runtime<State>, key: &str) {
-        let ([vx, vy, vw, vh], _) = rt.presented("schedule-form-scroll").unwrap();
+        let ([vx, vy, vw, vh], _) = rt.presented(&schedule_fields(rt)).unwrap();
         for dy in [-5000.0, 10_000.0] {
             let ([_, y, _, h], _) = rt.presented(key).unwrap();
             if y >= vy && y + h <= vy + vh {
@@ -3573,7 +3591,7 @@ mod tests {
         click(&mut rt, "new-schedule-empty");
         settle(&mut rt);
 
-        let ([vx, vy, vw, vh], _) = rt.presented("schedule-form-scroll").expect("the form scrolls");
+        let ([vx, vy, vw, vh], _) = rt.presented(&schedule_fields(&rt)).expect("the form scrolls");
         let last = "host-198.51.100.226";
         let visible = |rt: &Runtime<State>| {
             let ([_, y, _, h], _) = rt.presented(last).unwrap();
@@ -3785,6 +3803,72 @@ mod tests {
         }
         panic!("run didn't finish in 60s; log: {:?}", s.log);
     }
+
+    #[test]
+    fn the_schedule_form_opens_at_the_top_with_the_dialog_focused() {
+        let (mut s, _rx) = fleet();
+        s.page = Page::Schedules;
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "new-schedule");
+        settle(&mut rt);
+        // The dialog has focus, not a field: no caret for the input method to pull back into view.
+        let focused: Vec<String> = rt.elements().into_iter().filter(|e| e.focused).map(|e| e.path).collect();
+        assert!(!focused.is_empty() && focused.iter().all(|p| p.contains("schedule-form-dialog") && !p.ends_with("/input")), "{focused:?}");
+
+        let top = rt.presented("schedule-name").unwrap().0[1];
+        let ([x, y, w, h], _) = rt.presented(&schedule_fields(&rt)).unwrap();
+        for _ in 0..12 {
+            rt.wheel(x + w / 2.0, y + h / 2.0, -120.0);
+            // What IBus sends as a caret moves on screen. With a focused field, this scrolled it back.
+            rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+            for _ in 0..20 {
+                rt.frame(1.0 / 60.0);
+            }
+        }
+        let ([_, last, _, lh], _) = rt.presented("host-198.51.100.226").unwrap();
+        assert!(last + lh <= y + h, "the end of the form came into view ({last} + {lh} vs {y} + {h})");
+
+        click(&mut rt, "schedule-cancel");
+        // At once, while the old one is still on its way out: it would come back as it was.
+        click(&mut rt, "new-schedule");
+        settle(&mut rt);
+        assert_eq!(rt.presented("schedule-name").map(|p| p.0[1]), Some(top), "opened where it was left, not at the top");
+    }
+
+    #[test]
+    fn the_playbook_editor_opens_at_the_top_with_the_dialog_focused() {
+        let (mut s, _rx) = fleet();
+        s.page = Page::Playbooks;
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let long: String = (0..300).map(|i| format!("# line {i}\n")).collect();
+        let open = |rt: &mut Runtime<State>| {
+            rt.update(|s, _| s.apply(Msg::PlaybookOpened("/pb/long.yaml".into(), long.clone())));
+            settle(rt);
+        };
+        // Where the open editor's text starts on screen.
+        let text_top = |rt: &Runtime<State>| {
+            let key = format!("/playbook-text-{}/", rt.state.playbook_editor.as_ref()?.opened);
+            rt.elements().into_iter().find(|e| e.path.contains(&key) && e.path.ends_with("/input")).map(|e| e.rect[1])
+        };
+        open(&mut rt);
+        let focused: Vec<String> = rt.elements().into_iter().filter(|e| e.focused).map(|e| e.path).collect();
+        assert!(!focused.is_empty() && focused.iter().all(|p| p.contains("playbook-editor-dialog") && !p.ends_with("/input")), "{focused:?}");
+        let top = text_top(&rt).unwrap();
+        rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+        settle(&mut rt);
+        assert_eq!(text_top(&rt), Some(top), "no caret at the end for the input method to scroll to");
+
+        let (x, y) = rt.find(&format!("playbook-text-{}", rt.state.playbook_editor.as_ref().unwrap().opened)).unwrap();
+        for _ in 0..3 {
+            rt.wheel(x, y, -400.0);
+            settle(&mut rt);
+        }
+        assert!(text_top(&rt).is_some_and(|t| t < top - 100.0), "the wheel scrolls the text");
+        rt.update(|s, _| s.playbook_editor = None);
+        rt.frame(1.0 / 60.0);
+        open(&mut rt);
+        assert_eq!(text_top(&rt), Some(top), "opened where the last was left, not at the top");
+    }
 }
-
-

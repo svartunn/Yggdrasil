@@ -123,6 +123,8 @@ pub struct DockerConfirm {
     pub items: Vec<(IpAddr, String)>,
     /// The ones still ticked.
     pub selected: BTreeSet<(IpAddr, String)>,
+    /// Which opening this is (`crate::opening`): keys its scroll area.
+    pub opened: u64,
 }
 
 impl DockerConfirm {
@@ -130,7 +132,7 @@ impl DockerConfirm {
     /// which it can't update.
     pub fn new(s: &State, action: Action, items: Vec<(IpAddr, String)>) -> Self {
         let selected = items.iter().filter(|(ip, name)| action != Action::Update || in_compose(s, *ip, name)).cloned().collect();
-        DockerConfirm { action, items, selected }
+        DockerConfirm { action, items, selected, opened: crate::opening() }
     }
 }
 
@@ -1063,7 +1065,7 @@ pub fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .pb(16.0)
         .gap(12.0)
         .child(text(explain).font(k.ty.ui).color(theme::muted()).wrap())
-        .child(col().w_full().max_h(320.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(col().key(format!("docker-bulk-scroll-{}", b.opened)).w_full().max_h(320.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
         .child(
             row()
                 .w_full()

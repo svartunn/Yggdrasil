@@ -687,7 +687,7 @@ fn confirm_group(s: &mut State, group: String, typed: bool) {
         }
         return;
     }
-    s.group_confirm = Some(crate::GroupConfirm { group, hosts, already, typed });
+    s.group_confirm = Some(crate::GroupConfirm { group, hosts, already, typed, opened: crate::opening() });
 }
 
 /// Confirmed: the group onto the hosts the dialog listed, even if the
@@ -734,7 +734,7 @@ fn group_dialog(s: &State, c: &crate::GroupConfirm, k: &Kit, layer: &mut Vec<El>
                 .wrap(),
         )
         // A scroll area needs a definite height to scroll: fit the hosts, up to 260.
-        .child(col().key("group-scroll").w_full().h((n as f32 * 26.0).clamp(26.0, 260.0)).scroll(ScrollSpec { stick_bottom: false }).child(list));
+        .child(col().key(format!("group-scroll-{}", c.opened)).w_full().h((n as f32 * 26.0).clamp(26.0, 260.0)).scroll(ScrollSpec { stick_bottom: false }).child(list));
     if c.already > 0 {
         body = body.child(
             text(format!(
@@ -830,7 +830,7 @@ fn bulk_dialog(s: &State, b: &BulkConfirm, k: &Kit, layer: &mut Vec<El>) {
         // A scroll area needs a definite height to scroll: fit the hosts, up to 300.
         .child(
             col()
-                .key("bulk-scroll")
+                .key(format!("bulk-scroll-{}", b.opened))
                 .w_full()
                 .h((b.hosts.len() as f32 * 30.0).clamp(30.0, 300.0))
                 .scroll(ScrollSpec { stick_bottom: false })
@@ -944,8 +944,7 @@ pub fn red_button(k: &Kit, label: &str, key: &str, full: bool, enabled: bool, on
 /// Opens the host form at its top: each opening gets a scroll area of its
 /// own (`HostForm::opened`), so none starts where an earlier one was left.
 fn open_host_form(s: &mut State, mut form: HostForm) {
-    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    form.opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    form.opened = crate::opening();
     s.host_form = Some(form);
 }
 

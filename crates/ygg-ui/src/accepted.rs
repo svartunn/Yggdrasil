@@ -56,12 +56,14 @@ pub struct AcceptForm {
     pub length: usize,
     pub saving: bool,
     pub error: Option<String>,
+    /// Which opening this is (`crate::opening`): keys its scroll area.
+    pub opened: u64,
 }
 
 impl AcceptForm {
     /// For these things, each on its host.
     pub fn new(items: Vec<Item>) -> Self {
-        AcceptForm { items, fixed: None, covers: Covers::Listed, internet_facing: false, reason: TextEdit::new(""), length: DEFAULT_LENGTH, saving: false, error: None }
+        AcceptForm { items, fixed: None, covers: Covers::Listed, internet_facing: false, reason: TextEdit::new(""), length: DEFAULT_LENGTH, saving: false, error: None, opened: crate::opening() }
     }
 
     /// For one thing on one host.
@@ -396,7 +398,7 @@ pub fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .fit()
         .width(500.0)
         .on_close(|s: &mut State| s.accept_form = None)
-        .child(col().w_full().max_h(620.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
+        .child(col().key(format!("accept-scroll-{}", f.opened)).w_full().max_h(620.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
         .build(k, layer);
 }
 

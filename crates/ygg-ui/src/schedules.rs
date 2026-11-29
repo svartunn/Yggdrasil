@@ -30,15 +30,19 @@ pub struct ScheduleForm {
     pub groups: BTreeSet<String>,
     pub error: Option<String>,
     pub saving: bool,
+    /// Which opening this is (`crate::opening`): keys its scroll area.
+    pub opened: u64,
 }
 
 impl ScheduleForm {
+    /// Empty. Like `ScheduleForm::edit`, it opens with the dialog itself
+    /// focused, not a field: a field with the caret gets scrolled back into
+    /// view whenever the input method reports on it (IBus does as the caret
+    /// moves on screen), so the form couldn't be scrolled away from it.
     pub fn new() -> Self {
-        let mut name = TextEdit::new("");
-        name.focused = true;
         Self {
             id: 0,
-            name,
+            name: TextEdit::new(""),
             description: TextEdit::new(""),
             cron: TextEdit::new("0 4 * * 0"),
             enabled: true,
@@ -47,6 +51,7 @@ impl ScheduleForm {
             groups: BTreeSet::new(),
             error: None,
             saving: false,
+            opened: crate::opening(),
         }
     }
 
@@ -62,6 +67,7 @@ impl ScheduleForm {
             groups: s.groups.clone(),
             error: None,
             saving: false,
+            opened: crate::opening(),
         }
     }
 
@@ -777,7 +783,7 @@ fn form_dialog(s: &State, f: &ScheduleForm, k: &Kit, layer: &mut Vec<El>) {
 
     let body = col()
         .w_full()
-        .child(col().key("schedule-form-scroll").w_full().h(460.0).px(16.0).scroll(ScrollSpec { stick_bottom: false }).child(fields))
+        .child(col().key(format!("schedule-form-scroll-{}", f.opened)).w_full().h(460.0).px(16.0).scroll(ScrollSpec { stick_bottom: false }).child(fields))
         .child(
             row()
                 .w_full()

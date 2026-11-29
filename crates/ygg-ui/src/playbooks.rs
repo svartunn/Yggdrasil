@@ -30,16 +30,20 @@ pub struct Editor {
     pub problems: Option<Vec<String>>,
     /// Cancel was pressed with changes: press again to throw them away.
     pub confirm_discard: bool,
+    /// Which opening this is (`crate::opening`): keys the text's scroll area.
+    pub opened: u64,
 }
 
 impl Editor {
+    /// Opens at the top with the dialog itself focused, not the text: with
+    /// the caret in it (at the end), the input method's reports would scroll
+    /// the text to the caret and keep it there.
     pub fn new(path: std::path::PathBuf, text: String) -> Self {
-        let mut edit = TextEdit::new(text.clone());
-        edit.focused = true;
-        Editor { path, name: None, text: edit, original: text, saving: false, problems: None, confirm_discard: false }
+        Editor { path, name: None, text: TextEdit::new(text.clone()), original: text, saving: false, problems: None, confirm_discard: false, opened: crate::opening() }
     }
 
-    /// A new playbook: a name and its text, both empty.
+    /// A new playbook: a name and its text, both empty. The name has the
+    /// caret: it isn't in a scroll area, so nothing gets pulled back to it.
     pub fn create() -> Self {
         let mut name = TextEdit::new("");
         name.focused = true;
@@ -51,6 +55,7 @@ impl Editor {
             saving: false,
             problems: None,
             confirm_discard: false,
+            opened: crate::opening(),
         }
     }
 
@@ -124,7 +129,7 @@ fn editor(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 })
                 .build(k)
                 .w_full()
-                .key("playbook-text"),
+                .key(format!("playbook-text-{}", ed.opened)),
         )
         .child(
             text(if ed.name.is_some() {
