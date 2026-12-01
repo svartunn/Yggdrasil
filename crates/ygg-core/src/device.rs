@@ -115,7 +115,7 @@ pub fn keys_from_ssh_user_auth(text: &str) -> Vec<String> {
 
 /// The `authorized_keys` line for a device: its key may only run the bridge,
 /// with no terminal, forwarding or agent (`restrict`). `bridge` is the command,
-/// e.g. `/usr/local/bin/yggdrasil bridge --socket /run/yggdrasil/yggdrasil.sock`.
+/// e.g. `/usr/local/bin/yggdrasil bridge --socket /run/ratatoskr/yggdrasil.sock`.
 pub fn authorized_keys_line(d: &Device, bridge: &str) -> Result<String, String> {
     if bridge.contains(['"', '\n', '\r', '\\']) {
         return Err("the bridge command can't contain quotes, backslashes or line breaks".into());
@@ -236,8 +236,8 @@ mod tests {
     #[test]
     fn the_authorized_keys_line_only_allows_the_bridge() {
         let d = Device { name: "laptop".into(), role: Role::Viewer, key: parse_public_key(ED).unwrap(), added_at: 0 };
-        let line = authorized_keys_line(&d, "/usr/local/bin/yggdrasil bridge --socket /run/yggdrasil/yggdrasil.sock").unwrap();
-        assert!(line.starts_with("restrict,command=\"/usr/local/bin/yggdrasil bridge --socket /run/yggdrasil/yggdrasil.sock\" ssh-ed25519 "));
+        let line = authorized_keys_line(&d, "/usr/local/bin/yggdrasil bridge --socket /run/ratatoskr/yggdrasil.sock").unwrap();
+        assert!(line.starts_with("restrict,command=\"/usr/local/bin/yggdrasil bridge --socket /run/ratatoskr/yggdrasil.sock\" ssh-ed25519 "));
         assert!(line.ends_with(" yggdrasil-device:laptop"));
         assert!(authorized_keys_line(&d, "x\" ; sh").is_err(), "no way out of the quotes");
     }

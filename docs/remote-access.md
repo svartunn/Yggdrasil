@@ -137,10 +137,10 @@ service's. To drop that shared connection on the device itself:
 Done once, as root, on a dedicated internal machine running Fedora (not one
 reachable from the internet). Build the packages on a Fedora machine with
 [`contrib/rpm/build-rpm.sh`](../contrib/rpm/build-rpm.sh); they land in
-`target/rpm/`. Copy `yggdrasil` and `yggdrasil-server` to the server, then:
+`target/rpm/`. Copy `yggdrasil-cli` and `yggdrasil-server` to the server, then:
 
 ```sh
-dnf install ./yggdrasil-0*.rpm ./yggdrasil-server-*.rpm
+dnf install ./yggdrasil-cli-*.rpm ./yggdrasil-server-*.rpm
 systemctl enable --now yggdrasild
 ```
 
@@ -148,16 +148,28 @@ To update: build again, copy, `dnf upgrade` the same files. The service
 restarts by itself and keeps its data and devices. A package's release ends in
 the build ID the Status page shows (`rpm -q yggdrasil-server`).
 
-On a desktop, the window: `dnf install ./yggdrasil-0*.rpm ./yggdrasil-gui-*.rpm`.
+A server installed before 2026-11-30 runs the service as `yggdrasil`, with its
+data in `/var/lib/yggdrasil`. Update it once with
+[`contrib/rpm/move-to-ratatoskr.sh`](../contrib/rpm/move-to-ratatoskr.sh)
+instead (as root, with the new `yggdrasil-cli` and `yggdrasil-server`): it backs
+the data up, installs the packages, moves the data and removes the old account.
+Then, on each device, save the server again under the same name with the
+account `ratatoskr` (`yggdrasil servers add <name> ratatoskr@<server> --identity
+<key>`, or the Servers page), which replaces it, and install `yggdrasil-cli`
+there with `dnf install`, since the command line's package had a different name
+before.
+
+On a desktop, the window: `dnf install ./yggdrasil-cli-*.rpm ./yggdrasil-gui-*.rpm`.
 `yggdrasil-gui` puts it in the menu (Yggdrasil, under System) with its icon,
 and brings what it loads when it runs (Vulkan, Wayland or X11, fontconfig);
-`yggdrasil` is the command line, which every device needs too. Window and
+`yggdrasil-cli` is the command line, which every device needs too. Window and
 server must be the same build: update them together.
 
 `yggdrasil-server` is the rest, from [`contrib/rpm/`](../contrib/rpm/)
 (tested on Fedora 44 with SELinux enforcing):
 
-- A system account, `yggdrasil` (home `/var/lib/yggdrasil`): no password, a
+- A system account, `ratatoskr` (home `/var/lib/ratatoskr`; named after the
+  squirrel who carries messages up and down Yggdrasil): no password, a
   normal shell (sshd runs the forced command through it), its own `~/.ssh`
   (0700; a one-line SELinux rule labels it so sshd may read it).
 - Ansible, its POSIX collection, `ssh`, sshd and `sshpass` (for logging in to
@@ -165,7 +177,7 @@ server must be the same build: update them together.
   owned by root, so the service can run them but not change them.
 - Yggdrasil's own playbooks in `/usr/share/yggdrasil/playbooks`: always listed,
   read only, updated with the package. Your own go in
-  `/var/lib/yggdrasil/playbooks` (made for you, and your playbook folder until
+  `/var/lib/ratatoskr/playbooks` (made for you, and your playbook folder until
   you pick others), where the window can edit them.
 - The service as a systemd **system** service (`yggdrasild.service`) running as
   that account, with `UMask=0077`, `NoNewPrivileges`, `ProtectSystem=strict`,
@@ -176,9 +188,9 @@ server must be the same build: update them together.
 - sshd, for that account only (`/etc/ssh/sshd_config.d/45-yggdrasil.conf`):
 
   ```
-  Match User yggdrasil
+  Match User ratatoskr
       AuthenticationMethods publickey
-      ForceCommand /usr/bin/yggdrasil bridge --socket /run/yggdrasil/yggdrasil.sock
+      ForceCommand /usr/bin/yggdrasil bridge --socket /run/ratatoskr/yggdrasil.sock
       ExposeAuthInfo yes
       DisableForwarding yes
       PermitTTY no
@@ -196,7 +208,7 @@ server must be the same build: update them together.
   yggdrasil-admin setup` the defaults for new hosts (an admin device can run
   `yggdrasil setup` instead).
 
-Removing the packages leaves the account and its data in `/var/lib/yggdrasil`.
+Removing the packages leaves the account and its data in `/var/lib/ratatoskr`.
 
 After installing: add a device (above; the window's Servers page walks you
 through it), then add your hosts from the window.

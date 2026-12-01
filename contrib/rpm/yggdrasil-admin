@@ -23,4 +23,4 @@ while [ $# -gt 0 ]; do
 done
 systemctl -q is-active yggdrasild ||
     echo "yggdrasil-admin: the service isn't running; start it with: systemctl enable --now yggdrasild" >&2
-exec runuser -u yggdrasil -- /usr/bin/yggdrasil "${args[@]}"
+exec runuser -u ratatoskr -- /usr/bin/yggdrasil "${args[@]}"

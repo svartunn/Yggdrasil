@@ -529,7 +529,7 @@ fn form(s: &State, k: &Kit) -> El {
         account_field = account_field.child(chips(
             k,
             "account",
-            vec![("yggdrasil".into(), "yggdrasil (the account the yggdrasil-server package makes)".into())],
+            vec![("ratatoskr".into(), "ratatoskr (the account the yggdrasil-server package makes)".into())],
             |s, v| s.servers.account = TextEdit::new(v),
         ));
     }

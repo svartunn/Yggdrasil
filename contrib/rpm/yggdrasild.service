@@ -6,17 +6,17 @@ After=network-online.target
 
 [Service]
 Type=simple
-User=yggdrasil
-Group=yggdrasil
+User=ratatoskr
+Group=ratatoskr
 ExecStart=/usr/bin/yggdrasild
 Restart=on-failure
 RestartSec=5
 # Where it keeps everything; yggdrasil-admin reads the same file.
 EnvironmentFile=/usr/lib/yggdrasil/server.env
 Environment=RUST_LOG=info
-RuntimeDirectory=yggdrasil
+RuntimeDirectory=ratatoskr
 RuntimeDirectoryMode=0700
-StateDirectory=yggdrasil
+StateDirectory=ratatoskr
 StateDirectoryMode=0700
 UMask=0077
 # Locked down: it needs its own folder, the network and ssh, nothing else.

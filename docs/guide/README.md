@@ -24,7 +24,7 @@ H=$(mktemp -d); mkdir -p "$H/.ssh" "$H/.config/yggdrasil"; chmod 700 "$H/.ssh" "
 ssh-keygen -q -t ed25519 -N "" -C laptop -f "$H/.ssh/lab_device"
 ssh-keygen -q -t ed25519 -N "" -C "" -f "$H/hostkey"
 echo "ygg.example.lan $(cut -d' ' -f1,2 "$H/hostkey.pub")" > "$H/.ssh/known_hosts"; rm "$H"/hostkey*
-printf '{"default":"lab","servers":[{"name":"lab","destination":"yggdrasil@ygg.example.lan","identity":"%s/.ssh/lab_device"}]}\n' "$H" \
+printf '{"default":"lab","servers":[{"name":"lab","destination":"ratatoskr@ygg.example.lan","identity":"%s/.ssh/lab_device"}]}\n' "$H" \
   > "$H/.config/yggdrasil/servers.json"; chmod 600 "$H/.config/yggdrasil/servers.json"
 
 cargo build -p ygg-ui

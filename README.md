@@ -61,11 +61,11 @@ In short:
 contrib/rpm/build-rpm.sh                     # builds the packages into target/rpm/
 
 # on the server:
-sudo dnf install ./yggdrasil-0*.rpm ./yggdrasil-server-*.rpm
+sudo dnf install ./yggdrasil-cli-*.rpm ./yggdrasil-server-*.rpm
 sudo systemctl enable --now yggdrasild
 
 # on your computer:
-sudo dnf install ./yggdrasil-0*.rpm ./yggdrasil-gui-*.rpm
+sudo dnf install ./yggdrasil-cli-*.rpm ./yggdrasil-gui-*.rpm
 ```
 
 Then open Yggdrasil: its Servers page walks you through connecting to the server,

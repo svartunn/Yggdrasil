@@ -305,7 +305,7 @@ Servers**.
 Adding one, step by step:
 
 1. **Server address**: a name for it, the server's name or address (and port),
-   and its account (the yggdrasil-server package makes `yggdrasil`).
+   and its account (the yggdrasil-server package makes `ratatoskr`).
 2. **Verify host key**: **Fetch host key** shows the key it offers; compare it
    with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server's
    console and tick The fingerprints match. It's added to `~/.ssh/known_hosts`

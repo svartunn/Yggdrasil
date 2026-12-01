@@ -330,7 +330,7 @@ enum Command {
             plain ssh and check its fingerprint before saving it here.",
         after_help = "Examples:\n  \
             yggdrasil servers                                   what's saved\n  \
-            yggdrasil servers add lab yggdrasil@ygg.example.lan --identity ~/.ssh/ygg_device\n  \
+            yggdrasil servers add lab ratatoskr@ygg.example.lan --identity ~/.ssh/ygg_device\n  \
             yggdrasil servers test lab                          connect and say who you are there\n  \
             yggdrasil servers default local                     use this computer's service again\n  \
             yggdrasil --server lab status                       one command against one server"
@@ -394,7 +394,7 @@ pub(crate) enum ServersCmd {
     Add {
         /// What to call it: lab
         name: String,
-        /// Its service account: yggdrasil@ygg.example.lan
+        /// Its service account: ratatoskr@ygg.example.lan
         destination: String,
         #[arg(long)]
         port: Option<u16>,

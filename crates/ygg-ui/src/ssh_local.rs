@@ -526,7 +526,7 @@ mod tests {
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
         let key = make_key(&ssh.join("dev"), "yggdrasil-test", None).unwrap();
         std::fs::set_permissions(&key.path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let server = ygg_ipc::SshServer { name: "lab".into(), destination: "yggdrasil@192.0.2.40".into(), port: None, identity: Some(key.path.clone()) };
+        let server = ygg_ipc::SshServer { name: "lab".into(), destination: "ratatoskr@192.0.2.40".into(), port: None, identity: Some(key.path.clone()) };
 
         let find = |checks: &[ygg_ipc::FileCheck], label: &str| checks.iter().find(|c| c.label == label).cloned().unwrap_or_else(|| panic!("no {label}"));
         let checks = device_checks_in(Some(&servers), Some(&ssh), None, &server);

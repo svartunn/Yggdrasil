@@ -36,7 +36,7 @@ impl Target {
 pub struct SshServer {
     /// What you call it: `lab`.
     pub name: String,
-    /// The service account on the server: `yggdrasil@ygg.example.lan`.
+    /// The service account on the server: `ratatoskr@ygg.example.lan`.
     pub destination: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
@@ -51,7 +51,7 @@ impl SshServer {
     pub fn validate(&self) -> Result<(), String> {
         ygg_core::device::validate_name(&self.name).map_err(|_| format!("`{}` isn't a server name: lower-case letters, digits and dashes", self.name))?;
         let Some((user, host)) = self.destination.split_once('@') else {
-            return Err(format!("`{}` isn't user@host (the server's service account, e.g. yggdrasil@ygg.example.lan)", self.destination));
+            return Err(format!("`{}` isn't user@host (the server's service account, e.g. ratatoskr@ygg.example.lan)", self.destination));
         };
         let user_ok = !user.is_empty()
             && user.len() <= 32
@@ -286,19 +286,19 @@ mod tests {
 
     #[test]
     fn nothing_on_the_ssh_line_can_be_an_option() {
-        assert!(server("yggdrasil@ygg.example.lan").validate().is_ok());
-        assert!(server("yggdrasil@192.0.2.40").validate().is_ok());
-        for bad in ["-oProxyCommand=sh@x", "yggdrasil@-oProxyCommand=sh", "ygg drasil@host", "yggdrasil@host x", "host", "@host", "Root@host", "yggdrasil@.host"] {
+        assert!(server("ratatoskr@ygg.example.lan").validate().is_ok());
+        assert!(server("ratatoskr@192.0.2.40").validate().is_ok());
+        for bad in ["-oProxyCommand=sh@x", "ratatoskr@-oProxyCommand=sh", "ygg drasil@host", "ratatoskr@host x", "host", "@host", "Root@host", "ratatoskr@.host"] {
             assert!(server(bad).validate().is_err(), "{bad}");
         }
-        let mut s = server("yggdrasil@ygg.example.lan");
+        let mut s = server("ratatoskr@ygg.example.lan");
         s.identity = Some("relative/key".into());
         assert!(s.validate().is_err(), "key paths are absolute");
     }
 
     #[test]
     fn the_ssh_command_is_locked_down_and_ends_options_before_the_host() {
-        let mut s = server("yggdrasil@ygg.example.lan");
+        let mut s = server("ratatoskr@ygg.example.lan");
         s.port = Some(2222);
         s.identity = Some("/home/me/.ssh/ygg_device".into());
         let c = s.command(Some(Path::new("/run/user/1000/yggdrasil-ssh"))).unwrap();
@@ -316,16 +316,16 @@ mod tests {
             assert!(args.iter().any(|a| a == want), "{want}");
         }
         let dashdash = args.iter().position(|a| a == "--").expect("`--` before the destination");
-        assert_eq!(&args[dashdash + 1..], ["yggdrasil@ygg.example.lan", "bridge"]);
+        assert_eq!(&args[dashdash + 1..], ["ratatoskr@ygg.example.lan", "bridge"]);
         assert_eq!(c.get_program(), "ssh");
     }
 
     #[test]
     fn ssh_errors_come_out_in_plain_words() {
-        let s = server("yggdrasil@ygg.example.lan");
+        let s = server("ratatoskr@ygg.example.lan");
         assert!(explain_ssh("Host key verification failed.\n", &s).contains("compare the fingerprint"));
-        assert!(explain_ssh("yggdrasil@ygg.example.lan: Permission denied (publickey).\n", &s).contains("yggdrasil-admin devices add"));
-        assert!(refused("yggdrasil@ygg.example.lan: Permission denied (publickey).\n"));
+        assert!(explain_ssh("ratatoskr@ygg.example.lan: Permission denied (publickey).\n", &s).contains("yggdrasil-admin devices add"));
+        assert!(refused("ratatoskr@ygg.example.lan: Permission denied (publickey).\n"));
         assert!(!refused("ssh: connect to host ygg.example.lan port 22: Connection refused\n"), "not there isn't turned away");
         assert!(explain_ssh("@@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n", &s).contains("CHANGED"));
         assert!(explain_ssh("ssh: connect to host ygg.example.lan port 22: Connection refused\n", &s).starts_with("can't reach"));
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn the_target_is_the_named_server_then_the_default_then_this_computer() {
         let sock = Some(PathBuf::from("/run/user/1000/yggdrasil.sock"));
-        let mut saved = Servers { default: None, servers: vec![server("yggdrasil@ygg.example.lan")] };
+        let mut saved = Servers { default: None, servers: vec![server("ratatoskr@ygg.example.lan")] };
         assert_eq!(saved.target(None, sock.clone()), Ok(Target::Local(sock.clone().unwrap())));
         assert!(matches!(saved.target(Some("lab"), sock.clone()), Ok(Target::Ssh(_))));
         saved.default = Some("lab".into());

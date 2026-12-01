@@ -166,11 +166,11 @@ mod tests {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, "ssh-ed25519 AAAAother admin@box\nrestrict,command=\"old\" ssh-ed25519 AAAAgone yggdrasil-device:gone\n").unwrap();
         let d = Device { name: "laptop".into(), role: Role::Viewer, key: parse_public_key(ED).unwrap(), added_at: 0 };
-        sync_authorized_keys(&file, &[d], "/usr/local/bin/yggdrasil bridge --socket /run/yggdrasil/yggdrasil.sock").unwrap();
+        sync_authorized_keys(&file, &[d], "/usr/local/bin/yggdrasil bridge --socket /run/ratatoskr/yggdrasil.sock").unwrap();
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.contains("admin@box"), "other lines stay");
         assert!(!text.contains("yggdrasil-device:gone"), "removed devices go");
-        assert!(text.contains("restrict,command=\"/usr/local/bin/yggdrasil bridge --socket /run/yggdrasil/yggdrasil.sock\" ssh-ed25519 AAAAC3"));
+        assert!(text.contains("restrict,command=\"/usr/local/bin/yggdrasil bridge --socket /run/ratatoskr/yggdrasil.sock\" ssh-ed25519 AAAAC3"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }

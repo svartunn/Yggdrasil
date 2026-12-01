@@ -1,22 +1,24 @@
 # Yggdrasil's RPMs. contrib/rpm/build-rpm.sh builds the programs with cargo and
 # then this spec, so there's no %build here. Three packages:
-#   yggdrasil         the command line: all a device needs, and the server's bridge
+#   yggdrasil-cli     the command line: all a device needs, and the server's bridge
 #   yggdrasil-server  the service, its own account, sshd's lock on that account,
 #                     the SELinux label sshd needs to read its keys, and
 #                     Yggdrasil's own playbooks (read only)
 #   yggdrasil-gui     the window, with its menu entry and icon
 # How the pieces fit: docs/remote-access.md and docs/adr/0001.
+# No package is called plain `yggdrasil`: Fedora has one by that name (Red Hat's
+# Insights client), and its updates would replace ours.
 
 %global debug_package %{nil}
 # Builds are told apart by their release, not by a changelog.
 %global source_date_epoch_from_changelog 0
-%global account yggdrasil
+%global account ratatoskr
 %global home %{_sharedstatedir}/%{account}
 
 Name:           yggdrasil
 Version:        %{ygg_version}
 Release:        %{ygg_release}%{?dist}
-Summary:        Homelab manager: the command line
+Summary:        Homelab manager
 License:        MIT
 Source0:        %{name}-%{version}.tar.gz
 Source1:        yggdrasild.service
@@ -30,16 +32,26 @@ Source8:        yggdrasil.desktop
 Source9:        yggdrasil.svg
 
 BuildRequires:  systemd-rpm-macros
-Requires:       openssh-clients
 
 %description
+Yggdrasil, a homelab manager: the command line (yggdrasil-cli), the service
+(yggdrasil-server) and the window (yggdrasil-gui).
+
+%package cli
+Summary:        Homelab manager: the command line
+Requires:       openssh-clients
+# Called yggdrasil up to 0.1.0; this takes its place. Fedora's own yggdrasil
+# starts at 0.4, so it's left alone.
+Obsoletes:      yggdrasil < 0.1.1
+
+%description cli
 The yggdrasil command line. On a device it reaches a Yggdrasil server through
 ssh, with the device's own key; on the server it is also the bridge that sshd
 runs for those keys.
 
 %package server
 Summary:        Homelab manager: the service, for a server of its own
-Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       %{name}-cli%{?_isa} = %{version}-%{release}
 Requires:       ansible-core
 Requires:       ansible-collection-ansible-posix
 Requires:       openssh-clients
@@ -78,7 +90,7 @@ Requires:       hicolor-icon-theme
 # A Vulkan driver: Mesa's for most graphics; NVIDIA's own driver brings its own.
 Recommends:     mesa-vulkan-drivers
 # The command line, for what the window doesn't do.
-Recommends:     %{name}%{?_isa} = %{version}-%{release}
+Recommends:     %{name}-cli%{?_isa} = %{version}-%{release}
 
 %description gui
 yggdrasil-gui, the window: hosts and their health, Docker, runs and their
@@ -96,8 +108,8 @@ install -Dpm 0755 bin/yggdrasil-inventory %{buildroot}%{_bindir}/yggdrasil-inven
 install -Dpm 0755 %{SOURCE6} %{buildroot}%{_bindir}/yggdrasil-admin
 install -Dpm 0644 %{SOURCE1} %{buildroot}%{_unitdir}/yggdrasild.service
 install -Dpm 0644 %{SOURCE7} %{buildroot}%{_prefix}/lib/yggdrasil/server.env
-install -Dpm 0644 %{SOURCE2} %{buildroot}%{_sysusersdir}/yggdrasil.conf
-install -Dpm 0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/yggdrasil.conf
+install -Dpm 0644 %{SOURCE2} %{buildroot}%{_sysusersdir}/%{account}.conf
+install -Dpm 0644 %{SOURCE3} %{buildroot}%{_tmpfilesdir}/%{account}.conf
 install -Dpm 0600 %{SOURCE4} %{buildroot}%{_sysconfdir}/ssh/sshd_config.d/45-yggdrasil.conf
 install -Dpm 0644 %{SOURCE5} %{buildroot}%{_datadir}/selinux/packages/yggdrasil.cil
 # The window, in the menu with its icon.
@@ -112,12 +124,12 @@ find %{buildroot}%{_datadir}/yggdrasil -type f -exec chmod 0644 {} +
 
 %post server
 # The account, then its home and SSH folder, labelled for sshd before they're made.
-systemd-sysusers %{_sysusersdir}/yggdrasil.conf || :
+systemd-sysusers %{_sysusersdir}/%{account}.conf || :
 if command -v semodule >/dev/null; then
     semodule -X 200 -i %{_datadir}/selinux/packages/yggdrasil.cil ||
         echo "yggdrasil-server: couldn't add the SELinux label for %{home}/.ssh, so sshd may not read its keys" >&2
 fi
-systemd-tmpfiles --create %{_tmpfilesdir}/yggdrasil.conf || :
+systemd-tmpfiles --create %{_tmpfilesdir}/%{account}.conf || :
 restorecon -R %{home} >/dev/null 2>&1 || :
 %systemd_post yggdrasild.service
 # sshd takes its settings for the account now, if they check out.
@@ -140,7 +152,7 @@ if [ "$1" -eq 0 ]; then
     if systemctl -q is-active sshd.service && sshd -t; then systemctl reload sshd.service || :; fi
 fi
 
-%files
+%files cli
 %{_bindir}/yggdrasil
 
 %files server
@@ -150,8 +162,8 @@ fi
 %{_unitdir}/yggdrasild.service
 %dir %{_prefix}/lib/yggdrasil
 %{_prefix}/lib/yggdrasil/server.env
-%{_sysusersdir}/yggdrasil.conf
-%{_tmpfilesdir}/yggdrasil.conf
+%{_sysusersdir}/%{account}.conf
+%{_tmpfilesdir}/%{account}.conf
 %config(noreplace) %{_sysconfdir}/ssh/sshd_config.d/45-yggdrasil.conf
 %{_datadir}/selinux/packages/yggdrasil.cil
 %{_datadir}/yggdrasil

@@ -117,6 +117,11 @@ async fn main() -> Result<()> {
         Ok(n) => info!("{n} earlier run(s) where only some hosts failed are now marked partial"),
         Err(e) => tracing::warn!("reclassifying partial runs: {e:#}"),
     }
+    match fleet::follow_moved_key(&store) {
+        Ok(0) => {}
+        Ok(n) => info!("{n} host(s) now use Yggdrasil's key from its current folder"),
+        Err(e) => tracing::warn!("pointing hosts at Yggdrasil's key: {e:#}"),
+    }
     // From now on a VM host's memory counts what its VMs use: the charts say
     // from when, since the points before count what they hold.
     if matches!(store.setting::<u64>(ygg_core::history::MEMORY_LOAD_SETTING), Ok(None))

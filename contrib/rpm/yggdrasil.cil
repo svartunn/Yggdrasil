@@ -1,4 +1,4 @@
 ; From the yggdrasil-server package. sshd may only read the service account's
 ; authorized_keys when its SSH folder is labelled as SSH home files, the way a
 ; login user's ~/.ssh is.
-(filecon "/var/lib/yggdrasil/\.ssh(/.*)?" any (system_u object_r ssh_home_t ((s0) (s0))))
+(filecon "/var/lib/ratatoskr/\.ssh(/.*)?" any (system_u object_r ssh_home_t ((s0) (s0))))

@@ -81,6 +81,31 @@ async fn hosts(state: &State) -> Result<Vec<Host>> {
     Ok(tokio::task::spawn_blocking(move || store.hosts()).await??)
 }
 
+/// At start: hosts on Yggdrasil's own key keep its full path, so after the
+/// service's folder moves (the account was renamed from `yggdrasil` to
+/// `ratatoskr`), point them at the key where it is now. Returns how many moved.
+pub fn follow_moved_key(store: &ygg_store::Store) -> Result<usize> {
+    follow_moved_key_in(store, &ssh_dir()?)
+}
+
+fn follow_moved_key_in(store: &ygg_store::Store, dir: &Path) -> Result<usize> {
+    let Some(key) = store.setting::<FleetKey>(fleet::SETTING)? else { return Ok(0) };
+    let names: Vec<&str> = std::iter::once(&key.current).chain(key.previous.as_ref()).map(|k| k.name.as_str()).collect();
+    let mut moved = 0;
+    for mut host in store.hosts()? {
+        let Some(name) = host.ssh_key.as_deref().and_then(Path::file_name).and_then(|n| n.to_str()).filter(|n| names.contains(n)) else {
+            continue;
+        };
+        let now = path_in(dir, name)?;
+        if host.ssh_key.as_deref().map(expand_tilde).as_deref() != Some(now.as_path()) {
+            host.ssh_key = Some(now);
+            store.put_host(&host)?;
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
 /// Which host logs in with what.
 pub async fn status(state: &State) -> Result<FleetStatus> {
     status_of(load(state).await?.as_ref(), &hosts(state).await?, &ssh_dir()?)
@@ -1222,6 +1247,39 @@ esac
         // No key yet: every host is on something else.
         let none = status_of(None, &hosts, &ssh).unwrap();
         assert!(none.key.is_none() && none.other.len() == 4);
+    }
+
+    #[test]
+    fn hosts_follow_the_key_when_its_folder_moves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ygg_store::Store::open(&tmp.path().join("db.redb")).unwrap();
+        let (old, new) = (Path::new("/var/lib/yggdrasil/.ssh"), Path::new("/var/lib/ratatoskr/.ssh"));
+        let put = |ip: &str, key: Option<PathBuf>| {
+            let mut h = Host::new(ip.parse().unwrap());
+            h.ssh_key = key;
+            store.put_host(&h).unwrap();
+        };
+        put("192.0.2.1", Some(old.join("yggdrasil-20261201")));
+        put("192.0.2.2", Some(old.join("yggdrasil-20261124")));
+        put("192.0.2.3", Some(new.join("yggdrasil-20261201")));
+        put("192.0.2.4", Some("/elsewhere/key".into()));
+        put("192.0.2.5", None);
+        // No key made yet: nothing to follow.
+        assert_eq!(follow_moved_key_in(&store, new).unwrap(), 0);
+
+        let key = FleetKey {
+            current: Key { name: "yggdrasil-20261201".into(), created_at: 2 },
+            previous: Some(Key { name: "yggdrasil-20261124".into(), created_at: 1 }),
+        };
+        store.put_setting(fleet::SETTING, &key).unwrap();
+        assert_eq!(follow_moved_key_in(&store, new).unwrap(), 2, "the current and the previous key both move");
+        let key_of = |ip: &str| store.host(ip.parse().unwrap()).unwrap().unwrap().ssh_key;
+        assert_eq!(key_of("192.0.2.1"), Some(new.join("yggdrasil-20261201")));
+        assert_eq!(key_of("192.0.2.2"), Some(new.join("yggdrasil-20261124")));
+        assert_eq!(key_of("192.0.2.3"), Some(new.join("yggdrasil-20261201")));
+        assert_eq!(key_of("192.0.2.4"), Some("/elsewhere/key".into()), "a key of the user's own stays");
+        assert_eq!(key_of("192.0.2.5"), None);
+        assert_eq!(follow_moved_key_in(&store, new).unwrap(), 0, "only once");
     }
 }
 

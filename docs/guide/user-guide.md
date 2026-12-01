@@ -83,7 +83,7 @@ It builds three packages into `target/rpm/`:
 
 | Package | Install on | Contains |
 |---|---|---|
-| `yggdrasil` | every machine | the command line |
+| `yggdrasil-cli` | every machine | the command line |
 | `yggdrasil-server` | the server | the service, its account, its SSH settings and Yggdrasil's own playbooks |
 | `yggdrasil-gui` | your devices | the window, with its menu entry and icon |
 
@@ -93,14 +93,15 @@ Copy the command line and server packages to the server, then install them and
 start the service:
 
 ```
-scp target/rpm/yggdrasil-0*.rpm target/rpm/yggdrasil-server-*.rpm <you>@<server>:
+scp target/rpm/yggdrasil-cli-*.rpm target/rpm/yggdrasil-server-*.rpm <you>@<server>:
 # then, on the server:
-sudo dnf install ./yggdrasil-0*.rpm ./yggdrasil-server-*.rpm
+sudo dnf install ./yggdrasil-cli-*.rpm ./yggdrasil-server-*.rpm
 sudo systemctl enable --now yggdrasild
 ```
 
-The server package creates a system account, `yggdrasil` (home
-`/var/lib/yggdrasil`), and lets it sign in over SSH with keys only, and only to
+The server package creates a system account, `ratatoskr` (home
+`/var/lib/ratatoskr`; named after the squirrel who carries messages up and down
+Yggdrasil), and lets it sign in over SSH with keys only, and only to
 run the bridge. The service runs as that account, locked down by systemd, and
 can write only to its own folder.
 
@@ -125,7 +126,7 @@ network only.
 ## 3. Install on your computer
 
 ```
-sudo dnf install ./yggdrasil-0*.rpm ./yggdrasil-gui-*.rpm
+sudo dnf install ./yggdrasil-cli-*.rpm ./yggdrasil-gui-*.rpm
 ```
 
 Yggdrasil then appears in your desktop's menu, under System.
@@ -136,7 +137,7 @@ Open Yggdrasil. With no server saved, it opens on the **Servers** page, which
 takes you through four steps:
 
 1. **Server address**: a name for the server (for example `lab`), its address,
-   and its account, `yggdrasil`.
+   and its account, `ratatoskr`.
 2. **Verify host key**: press **Fetch host key**. On the server's own console
    (not over SSH), run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` and
    compare. Tick **The fingerprints match** only if they're the same.
@@ -163,7 +164,7 @@ sudo yggdrasil-admin devices add laptop --role admin --key-file laptop.pub
 # back on the device; compare the fingerprint with the server's own first:
 ssh-keyscan -t ed25519 <server> | ssh-keygen -lf -
 ssh-keyscan -t ed25519 <server> >> ~/.ssh/known_hosts
-yggdrasil servers add lab yggdrasil@<server> --identity ~/.ssh/yggdrasil_device
+yggdrasil servers add lab ratatoskr@<server> --identity ~/.ssh/yggdrasil_device
 yggdrasil servers test lab
 ```
 
@@ -222,14 +223,22 @@ Build the packages again, then update the server and your devices together; the
 window and the service must be the same build. On the server:
 
 ```
-sudo dnf upgrade ./yggdrasil-0*.rpm ./yggdrasil-server-*.rpm
+sudo dnf upgrade ./yggdrasil-cli-*.rpm ./yggdrasil-server-*.rpm
 ```
 
 On each device:
 
 ```
-sudo dnf upgrade ./yggdrasil-0*.rpm ./yggdrasil-gui-*.rpm
+sudo dnf upgrade ./yggdrasil-cli-*.rpm ./yggdrasil-gui-*.rpm
 ```
+
+**Installed before 30 November 2026?** The service account was called
+`yggdrasil` then, and the command line's package too. Update this once with
+`dnf install` instead of `dnf upgrade`, and on the server run
+`sudo contrib/rpm/move-to-ratatoskr.sh ./yggdrasil-cli-*.rpm ./yggdrasil-server-*.rpm`
+instead: it backs up your data, installs the packages and moves the data to the
+new account. Then, on each device, add the server again under the same name
+with the account `ratatoskr` (**Servers** page); it replaces the old entry.
 
 The service restarts by itself and keeps its data, devices and keys. A run in
 progress at that moment is stopped, so update when the Status page shows no
@@ -368,7 +377,7 @@ From the command line, `yggdrasil docker` lists them.
 | Task | In the window | On the command line |
 |---|---|---|
 | Switch to another server | **Servers**: **Connect** | `yggdrasil servers default <name>` |
-| Add a server | **Servers**: Add a server | `yggdrasil servers add <name> yggdrasil@<server>` |
+| Add a server | **Servers**: Add a server | `yggdrasil servers add <name> ratatoskr@<server>` |
 | See devices | | `yggdrasil devices` |
 | Change a device's role | | `yggdrasil devices role laptop viewer` |
 | Remove a device | | `yggdrasil devices remove laptop` |
@@ -440,11 +449,11 @@ shows the results.
 
 | Row | Should be | Why it matters |
 |---|---|---|
-| Service socket | `/run/yggdrasil/yggdrasil.sock`, 600 | How everything reaches the service. Anyone who could open it could do anything. |
-| Database folder | `/var/lib/yggdrasil`, 700 | The service's home: the database, keys and playbooks. |
+| Service socket | `/run/ratatoskr/yggdrasil.sock`, 600 | How everything reaches the service. Anyone who could open it could do anything. |
+| Database folder | `/var/lib/ratatoskr`, 700 | The service's home: the database, keys and playbooks. |
 | Database | `yggdrasil.redb`, 600 | Everything Yggdrasil knows (see the next chapter). |
 | Master key | `.treeroot/heartwood.key`, 600 | Opens the encrypted secrets. Grey until you run `sudo yggdrasil-admin init`. Once set up, its folder and the **Secrets folder** are checked too. |
-| SSH folder | `/var/lib/yggdrasil/.ssh`, 700 | Yggdrasil's keys and the hosts' keys it trusts. |
+| SSH folder | `/var/lib/ratatoskr/.ssh`, 700 | Yggdrasil's keys and the hosts' keys it trusts. |
 | Devices' keys | `.ssh/authorized_keys`, 600 | One line per device. If others can write to it, sshd turns every device away. |
 | SSH key, used by N hosts | the private key, 600 | A key the server signs in to hosts with, normally Yggdrasil's own. |
 | Known hosts | `.ssh/known_hosts`, 644 at most | The host keys the server trusts. A host not in it can't be reached. |
@@ -452,8 +461,8 @@ shows the results.
 | Service unit | `yggdrasild.service`, root's, 644 at most | How systemd runs the service. Only root may change it, so the service can't loosen its own limits. |
 
 Fixes are written for where they're run: on the server, as root (for example
-`sudo chmod 600 /var/lib/yggdrasil/.ssh/authorized_keys`, or
-`sudo chown yggdrasil: …` to hand a file back to the service's account).
+`sudo chmod 600 /var/lib/ratatoskr/.ssh/authorized_keys`, or
+`sudo chown ratatoskr: …` to hand a file back to the service's account).
 
 ## The other sections
 
@@ -470,7 +479,7 @@ Fixes are written for where they're run: on the server, as root (for example
 ## In short
 
 Yggdrasil keeps what it knows in one file on the server,
-`/var/lib/yggdrasil/yggdrasil.redb`. It's a redb database: a single-file,
+`/var/lib/ratatoskr/yggdrasil.redb`. It's a redb database: a single-file,
 embedded store that only the service opens. The window, the command line and
 playbooks never touch the file. They send requests, and the service checks them
 and saves the result. Every record is stored as JSON.
@@ -505,7 +514,7 @@ and saves the result. Every record is stored as JSON.
 - The schema has a version (shown on the Status page). A newer build upgrades an
   older database when the service starts, without losing anything. An older
   build refuses a database from a newer one instead of misreading it.
-- **To back up**, stop the service and copy `/var/lib/yggdrasil` (the database,
+- **To back up**, stop the service and copy `/var/lib/ratatoskr` (the database,
   keys, playbooks and secrets), then start it again. Keep the master key's copy
   offline, separate from the backup.
 

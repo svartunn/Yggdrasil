@@ -4,7 +4,7 @@ Part of [How Yggdrasil works](how-it-works.md). **Generated** by `scripts/code-m
 from [Graphify](https://github.com/Graphify-Labs/graphify)'s graph of the code (a local
 parse; nothing sent anywhere); don't edit it by hand, run the script again.
 
-2863 nodes and 7781 connections in the graph; each file lists
+2874 nodes and 7801 connections in the graph; each file lists
 its 6 most connected types and functions (tests left out), most connected first.
 
 ## Crates
@@ -76,7 +76,7 @@ flowchart LR
 | [src/abom.rs](../crates/ygg-service/src/abom.rs) | [`parse()`](../crates/ygg-service/src/abom.rs#L445), [`scan()`](../crates/ygg-service/src/abom.rs#L165), [`scan_hosts()`](../crates/ygg-service/src/abom.rs#L235), [`scan_host()`](../crates/ygg-service/src/abom.rs#L335), [`parse_advisories()`](../crates/ygg-service/src/abom.rs#L782), [`parse_firewall()`](../crates/ygg-service/src/abom.rs#L722) |
 | [src/devices.rs](../crates/ygg-service/src/devices.rs) | [`ssh_dir()`](../crates/ygg-service/src/devices.rs#L108), [`add()`](../crates/ygg-service/src/devices.rs#L32), [`by_key()`](../crates/ygg-service/src/devices.rs#L26), [`set_role()`](../crates/ygg-service/src/devices.rs#L47), [`remove()`](../crates/ygg-service/src/devices.rs#L55), [`sync_authorized_keys()`](../crates/ygg-service/src/devices.rs#L81) |
 | [src/events.rs](../crates/ygg-service/src/events.rs) | [`Parser`](../crates/ygg-service/src/events.rs#L22), [`Parsed`](../crates/ygg-service/src/events.rs#L15), [`classify_unreachable()`](../crates/ygg-service/src/events.rs#L156), [`Events`](../crates/ygg-service/src/events.rs#L16), [`Stats`](../crates/ygg-service/src/events.rs#L18), [`MAX_TEXT`](../crates/ygg-service/src/events.rs#L13) |
-| [src/fleet.rs](../crates/ygg-service/src/fleet.rs) | [`install_one()`](../crates/ygg-service/src/fleet.rs#L408), [`Failed`](../crates/ygg-service/src/fleet.rs#L380), [`install()`](../crates/ygg-service/src/fleet.rs#L156), [`rotate_hosts()`](../crates/ygg-service/src/fleet.rs#L312), [`start_rotation()`](../crates/ygg-service/src/fleet.rs#L207), [`Run`](../crates/ygg-service/src/fleet.rs#L877) |
+| [src/fleet.rs](../crates/ygg-service/src/fleet.rs) | [`install_one()`](../crates/ygg-service/src/fleet.rs#L433), [`Failed`](../crates/ygg-service/src/fleet.rs#L405), [`install()`](../crates/ygg-service/src/fleet.rs#L181), [`rotate_hosts()`](../crates/ygg-service/src/fleet.rs#L337), [`start_rotation()`](../crates/ygg-service/src/fleet.rs#L232), [`Run`](../crates/ygg-service/src/fleet.rs#L902) |
 | [src/health.rs](../crates/ygg-service/src/health.rs) | [`run()`](../crates/ygg-service/src/health.rs#L31), [`record()`](../crates/ygg-service/src/health.rs#L133), [`watched_only()`](../crates/ygg-service/src/health.rs#L125), [`check()`](../crates/ygg-service/src/health.rs#L189), [`count_vm_use()`](../crates/ygg-service/src/health.rs#L159), [`log_change()`](../crates/ygg-service/src/health.rs#L177) |
 | [src/hostkeys.rs](../crates/ygg-service/src/hostkeys.rs) | [`trust()`](../crates/ygg-service/src/hostkeys.rs#L34), [`scan()`](../crates/ygg-service/src/hostkeys.rs#L27), [`trusted()`](../crates/ygg-service/src/hostkeys.rs#L90), [`keyscan()`](../crates/ygg-service/src/hostkeys.rs#L69), [`append()`](../crates/ygg-service/src/hostkeys.rs#L101), [`offers()`](../crates/ygg-service/src/hostkeys.rs#L60) |
 | [src/main.rs](../crates/ygg-service/src/main.rs) | [`State`](../crates/ygg-service/src/main.rs#L34), [`main()`](../crates/ygg-service/src/main.rs#L87), [`Args`](../crates/ygg-service/src/main.rs#L84) |

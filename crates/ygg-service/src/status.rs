@@ -170,7 +170,7 @@ const DATA_FILE: Want = Want { max: 0o600, exec: false, required: true, owner: O
 /// How fixes are written: on a server (installed from the packages, run as its
 /// own account) everything is done as root; run by hand, as yourself.
 struct Fixes {
-    /// The service's account: `yggdrasil`.
+    /// The service's account: `ratatoskr`.
     account: String,
     server: bool,
 }

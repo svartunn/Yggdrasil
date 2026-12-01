@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds Yggdrasil's RPMs into target/rpm/ (docs/remote-access.md):
-#   yggdrasil         the command line, for devices and the server
+#   yggdrasil-cli     the command line, for devices and the server
 #   yggdrasil-server  the service, for a server of its own
 #   yggdrasil-gui     the window, with its menu entry, for devices
 #
@@ -74,5 +74,5 @@ if command -v restorecon >/dev/null; then restorecon -F "$out"/*.rpm 2>/dev/null
 echo "== Built"
 (cd "$out" && sha256sum ./*.rpm)
 echo
-echo "On the server, as root:   dnf install ./yggdrasil-[0-9]*.rpm ./yggdrasil-server-*.rpm   (dnf upgrade to update)"
-echo "On a desktop, as root:    dnf install ./yggdrasil-[0-9]*.rpm ./yggdrasil-gui-*.rpm"
+echo "On the server, as root:   dnf install ./yggdrasil-cli-*.rpm ./yggdrasil-server-*.rpm   (dnf upgrade to update)"
+echo "On a desktop, as root:    dnf install ./yggdrasil-cli-*.rpm ./yggdrasil-gui-*.rpm"

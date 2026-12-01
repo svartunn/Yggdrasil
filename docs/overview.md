@@ -116,14 +116,14 @@ As installed from the packages ([Remote access](remote-access.md#setting-up-the-
 | `/usr/bin/{yggdrasild,yggdrasil,yggdrasil-inventory,yggdrasil-admin}` | The programs, owned by root | the packages |
 | `/usr/lib/systemd/system/yggdrasild.service`, `/usr/lib/yggdrasil/server.env` | The service unit and its paths | systemd, `yggdrasil-admin` |
 | `/etc/ssh/sshd_config.d/45-yggdrasil.conf` | sshd's rules for the service account: keys only, the bridge only | sshd |
-| `/run/yggdrasil/yggdrasil.sock` | The socket (0600) | service listens; the bridge and `yggdrasil-admin` connect |
-| `/var/lib/yggdrasil/yggdrasil.redb` | The database (0600) | **service only** |
-| `/var/lib/yggdrasil/.treeroot/heartwood.key` | The master key (age identity, 0600, folder 0700), once `yggdrasil-admin init` made it | `init` writes; `secret` reads |
-| `/var/lib/yggdrasil/saplings/<name>.age` | Encrypted secrets (0600, folder 0700) | `yggdrasil secret` |
-| `/usr/share/yggdrasil/playbooks`, `/var/lib/yggdrasil/playbooks` | Yggdrasil's own playbooks (read only), and yours (until you pick other folders) | service lists, runs, edits and creates them |
-| `/var/lib/yggdrasil/.ssh/` | Yggdrasil's own key, `known_hosts` (the host keys it trusts) and `authorized_keys` (one line per device, allowed only to run the bridge) | the service |
+| `/run/ratatoskr/yggdrasil.sock` | The socket (0600) | service listens; the bridge and `yggdrasil-admin` connect |
+| `/var/lib/ratatoskr/yggdrasil.redb` | The database (0600) | **service only** |
+| `/var/lib/ratatoskr/.treeroot/heartwood.key` | The master key (age identity, 0600, folder 0700), once `yggdrasil-admin init` made it | `init` writes; `secret` reads |
+| `/var/lib/ratatoskr/saplings/<name>.age` | Encrypted secrets (0600, folder 0700) | `yggdrasil secret` |
+| `/usr/share/yggdrasil/playbooks`, `/var/lib/ratatoskr/playbooks` | Yggdrasil's own playbooks (read only), and yours (until you pick other folders) | service lists, runs, edits and creates them |
+| `/var/lib/ratatoskr/.ssh/` | Yggdrasil's own key, `known_hosts` (the host keys it trusts) and `authorized_keys` (one line per device, allowed only to run the bridge) | the service |
 
-**On a device** (`yggdrasil`, plus `yggdrasil-gui` for the window):
+**On a device** (`yggdrasil-cli`, plus `yggdrasil-gui` for the window):
 
 | Path | What | Who reads/writes it |
 |---|---|---|

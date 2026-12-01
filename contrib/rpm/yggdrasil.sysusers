@@ -1,4 +1,7 @@
 # From the yggdrasil-server package: the service's own account. Its shell is a
 # normal one because sshd runs the bridge (its forced command) through it; it
 # has no password, so sshd takes its keys only.
-u yggdrasil - "Yggdrasil service" /var/lib/yggdrasil /bin/bash
+# Named after Ratatoskr, the squirrel who carries messages up and down
+# Yggdrasil. Not `yggdrasil`: Fedora's own yggdrasil package (Red Hat's
+# Insights client) has an account by that name, with /var/lib/yggdrasil.
+u ratatoskr - "Yggdrasil service" /var/lib/ratatoskr /bin/bash

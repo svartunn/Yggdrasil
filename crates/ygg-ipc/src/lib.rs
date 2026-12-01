@@ -714,7 +714,7 @@ pub struct ImportSummary {
 pub enum Error {
     #[error(
         "unable to reach the Yggdrasil service at {path} ({source}).\n\
-         To manage a Yggdrasil server from here, save it first: `yggdrasil servers add <name> yggdrasil@<server>` \
+         To manage a Yggdrasil server from here, save it first: `yggdrasil servers add <name> ratatoskr@<server>` \
          (or the window's Servers page). On the server itself, run commands as the service's account: \
          `sudo yggdrasil-admin <command>` (start the service first if needed: `systemctl start yggdrasild`)."
     )]

@@ -1502,7 +1502,7 @@ fn fixture(s: &mut State) {
         protocol: ygg_ipc::PROTOCOL_VERSION,
         build: ygg_core::BUILD_ID.into(),
         pid: 1234,
-        user: "yggdrasil".into(),
+        user: "ratatoskr".into(),
         hostname: "ygg".into(),
         os: "Fedora Linux 44 (Server Edition)".into(),
         started_at: now - 3 * 86_400,
@@ -1511,7 +1511,7 @@ fn fixture(s: &mut State) {
         last_health_round: Some(now - 60),
         running_runs: 0,
         database: ygg_ipc::DbStatus {
-            path: "/var/lib/yggdrasil/yggdrasil.redb".into(),
+            path: "/var/lib/ratatoskr/yggdrasil.redb".into(),
             size_bytes: 2 * 1024 * 1024,
             schema_version: 1,
             hosts: 4,
@@ -1526,19 +1526,19 @@ fn fixture(s: &mut State) {
             inventory_script: "/usr/bin/yggdrasil-inventory".into(),
             playbook_dirs: vec![
                 ygg_ipc::PlaybookDirStatus { path: "/usr/share/yggdrasil/playbooks".into(), exists: true, playbooks: 12, builtin: true },
-                ygg_ipc::PlaybookDirStatus { path: "/var/lib/yggdrasil/playbooks".into(), exists: true, playbooks: 1, builtin: false },
+                ygg_ipc::PlaybookDirStatus { path: "/var/lib/ratatoskr/playbooks".into(), exists: true, playbooks: 1, builtin: false },
             ],
         },
         secrets: 0,
         files: vec![
-            file("Service socket", "/run/yggdrasil/yggdrasil.sock", Some(0o600), 0o600, None),
-            file("Database folder", "/var/lib/yggdrasil", Some(0o700), 0o700, None),
-            file("Database", "/var/lib/yggdrasil/yggdrasil.redb", Some(0o600), 0o600, None),
-            file("Master key", "/var/lib/yggdrasil/.treeroot/heartwood.key", None, 0o600, Some("Not configured (required only for secrets). To configure it, run on the server: sudo yggdrasil-admin init")),
-            file("SSH folder", "/var/lib/yggdrasil/.ssh", Some(0o700), 0o700, None),
-            file("Devices' keys", "/var/lib/yggdrasil/.ssh/authorized_keys", Some(0o600), 0o600, None),
-            file("SSH key, used by 4 hosts", "/var/lib/yggdrasil/.ssh/yggdrasil-20261127", Some(0o600), 0o600, None),
-            file("Known hosts", "/var/lib/yggdrasil/.ssh/known_hosts", Some(0o644), 0o644, None),
+            file("Service socket", "/run/ratatoskr/yggdrasil.sock", Some(0o600), 0o600, None),
+            file("Database folder", "/var/lib/ratatoskr", Some(0o700), 0o700, None),
+            file("Database", "/var/lib/ratatoskr/yggdrasil.redb", Some(0o600), 0o600, None),
+            file("Master key", "/var/lib/ratatoskr/.treeroot/heartwood.key", None, 0o600, Some("Not configured (required only for secrets). To configure it, run on the server: sudo yggdrasil-admin init")),
+            file("SSH folder", "/var/lib/ratatoskr/.ssh", Some(0o700), 0o700, None),
+            file("Devices' keys", "/var/lib/ratatoskr/.ssh/authorized_keys", Some(0o600), 0o600, None),
+            file("SSH key, used by 4 hosts", "/var/lib/ratatoskr/.ssh/yggdrasil-20261127", Some(0o600), 0o600, None),
+            file("Known hosts", "/var/lib/ratatoskr/.ssh/known_hosts", Some(0o644), 0o644, None),
             file("Inventory script", "/usr/bin/yggdrasil-inventory", Some(0o755), 0o755, None),
             file("Service unit", "/usr/lib/systemd/system/yggdrasild.service", Some(0o644), 0o644, None),
         ],
@@ -1550,7 +1550,7 @@ fn fixture(s: &mut State) {
             created_at: now - 2 * 86_400,
         }),
         previous: None,
-        path: Some("/var/lib/yggdrasil/.ssh/yggdrasil-20261127".into()),
+        path: Some("/var/lib/ratatoskr/.ssh/yggdrasil-20261127".into()),
         on_key: s.hosts.iter().map(|h| h.ip).collect(),
         waiting: Vec::new(),
         other: Vec::new(),
@@ -1567,7 +1567,7 @@ fn fixture(s: &mut State) {
     };
     s.playbooks = vec![
         pb("/usr/share/yggdrasil/playbooks/check-for-updates.yaml", "Check for updates", true),
-        pb("/var/lib/yggdrasil/playbooks/restart-plex-server.yaml", "Restart Plex server", false),
+        pb("/var/lib/ratatoskr/playbooks/restart-plex-server.yaml", "Restart Plex server", false),
     ];
     // One partial run, for the Runs page and its Retry dialog.
     let recap = |failed, unreachable| ygg_core::run::HostRecap { ok: 4, failed, unreachable, ..Default::default() };
@@ -1813,7 +1813,7 @@ fn scene_servers(s: &mut State) {
             p.adding = true;
             p.name = TextEdit::new("lab");
             p.host = TextEdit::new("192.0.2.40");
-            p.account = TextEdit::new("yggdrasil");
+            p.account = TextEdit::new("ratatoskr");
             p.scan = Some((
                 "192.0.2.40".into(),
                 None,
@@ -2830,7 +2830,7 @@ mod tests {
         use ygg_core::device::Role;
         let screen = |role: Role, page: Page| {
             let (mut s, _rx) = hosts_page_with_222();
-            s.target = Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "yggdrasil@ygg.example.lan".into(), port: None, identity: None }));
+            s.target = Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "ratatoskr@ygg.example.lan".into(), port: None, identity: None }));
             s.me = (Some("phone".into()), role);
             s.page = page;
             // Checked, so the details show everything (the Monitored switch among them).
@@ -2862,7 +2862,7 @@ mod tests {
 
     #[test]
     fn until_the_server_answers_a_device_is_offered_nothing() {
-        let s = new_state(Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "yggdrasil@ygg.example.lan".into(), port: None, identity: None })), None);
+        let s = new_state(Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "ratatoskr@ygg.example.lan".into(), port: None, identity: None })), None);
         assert!(!s.can_operate());
         let local = new_state(Some(ygg_ipc::Target::Local("/run/x.sock".into())), None);
         assert!(local.can_admin(), "the server's own socket may do anything");
@@ -2891,7 +2891,7 @@ mod tests {
         rt.update(|s, _| {
             s.servers.name = TextEdit::new("lab");
             s.servers.host = TextEdit::new("192.0.2.40");
-            s.servers.account = TextEdit::new("yggdrasil");
+            s.servers.account = TextEdit::new("ratatoskr");
             s.servers.key = Some("yggdrasil_lab".into());
             s.servers.device = TextEdit::new("laptop");
         });
@@ -3221,7 +3221,7 @@ mod tests {
     #[test]
     fn the_status_page_points_to_the_servers_page_when_it_needs_you() {
         let mut s = status_fixture();
-        s.target = Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "yggdrasil@ygg.example.lan".into(), port: None, identity: None }));
+        s.target = Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer { name: "lab".into(), destination: "ratatoskr@ygg.example.lan".into(), port: None, identity: None }));
         s.apply(Msg::Refused("ygg.example.lan didn't accept this device's key.".into()));
         assert_eq!(s.servers_action(), Some("The server refused this computer's sign-in."));
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
@@ -3697,7 +3697,7 @@ mod tests {
         let mut s = status_fixture();
         s.target = Some(ygg_ipc::Target::Ssh(ygg_ipc::SshServer {
             name: "lab".into(),
-            destination: "yggdrasil@ygg.example.lan".into(),
+            destination: "ratatoskr@ygg.example.lan".into(),
             port: Some(2222),
             identity: Some("/nowhere/.ssh/lab_device".into()),
         }));
@@ -3708,7 +3708,7 @@ mod tests {
         let t = texts(&rt);
         for want in [
             "lab",
-            "yggdrasil@ygg.example.lan, port 2222",
+            "ratatoskr@ygg.example.lan, port 2222",
             "ygg, Fedora Linux 44 (Server Edition)",
             "laptop (Operator: can run playbooks, checks and scans)",
             "/nowhere/.ssh/lab_device",
@@ -3725,7 +3725,7 @@ mod tests {
         let t = texts(&rt);
         assert!(t.iter().any(|t| t == "Unable to connect to lab."), "{t:?}");
         assert!(t.iter().any(|t| t == "Unable to connect to lab"), "{t:?}");
-        assert!(t.iter().any(|t| t == "yggdrasil@ygg.example.lan, port 2222"), "the server is still shown");
+        assert!(t.iter().any(|t| t == "ratatoskr@ygg.example.lan, port 2222"), "the server is still shown");
     }
 
     #[test]
