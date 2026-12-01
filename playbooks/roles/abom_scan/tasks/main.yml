@@ -6,5 +6,6 @@
   ansible.builtin.command:
     argv: ["{{ abom_scan_cli }}", abom, scan, "{{ inventory_hostname }}"]
   delegate_to: localhost
+  connection: local  # this machine, even when the inventory lists it as 127.0.0.1
   become: false
   changed_when: false

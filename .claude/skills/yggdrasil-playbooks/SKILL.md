@@ -186,6 +186,7 @@ service (it validates, locks, stores):
         argv: ["{{ _cli }}", <command>, report-..., "{{ inventory_hostname }}"]
         stdin: "{{ some_dict | to_json }}"         # always to_json, never a bare dict
       delegate_to: localhost
+      connection: local  # this machine, even when the inventory lists it as 127.0.0.1
       become: false
       changed_when: false
       check_mode: false
@@ -201,6 +202,12 @@ shows). A new kind of data needs a new request, CLI command, store field
 **Under `delegate_to: localhost`, `ansible_host`/`ansible_port` are
 localhost's.** Use `hostvars[inventory_hostname].ansible_host | default(inventory_hostname)`.
 (This once marked every host unreachable.)
+
+**Every `delegate_to: localhost` task also gets `connection: local`.** Ansible
+treats 127.0.0.1 as localhost, so once the service's own machine is a host in the
+inventory (as 127.0.0.1), a delegated task takes that host's login and SSHes
+into it, failing with "Host key verification failed". It made every Docker
+update fail at its final ABOM scan (2026-11-30).
 
 ## 7. Safety
 

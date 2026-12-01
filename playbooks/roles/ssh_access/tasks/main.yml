@@ -72,6 +72,7 @@
       - "true"
   loop: "{{ ssh_access_users }}"
   delegate_to: localhost
+  connection: local  # this machine, even when the inventory lists it as 127.0.0.1
   become: false
   changed_when: false
   check_mode: false  # read-only, so it's useful in --check runs too

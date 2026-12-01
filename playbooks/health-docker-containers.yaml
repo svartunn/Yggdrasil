@@ -235,6 +235,7 @@
         argv: ["{{ _dh_cli }}", docker, report-images, "{{ inventory_hostname }}"]
         stdin: "{{ _dh_images.checks | to_json }}"
       delegate_to: localhost
+      connection: local  # this machine, even when the inventory lists it as 127.0.0.1
       become: false
       changed_when: false
       check_mode: false
