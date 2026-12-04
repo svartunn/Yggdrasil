@@ -100,8 +100,8 @@ enum Command {
     #[command(
         subcommand,
         long_about = "Manage encrypted secrets: API tokens and the like.\n\n\
-            Each secret is an age-encrypted file in /opt/yggdrasil/.saplings, unlocked by the key \
-            in ~/.treeroot. Server login passwords are never stored here; Ansible asks for those \
+            Each secret is an age-encrypted file in /var/lib/ratatoskr/saplings on the server, \
+            unlocked by the master key in /var/lib/ratatoskr/.treeroot. Server login passwords are never stored here; Ansible asks for those \
             at a prompt (-k)."
     )]
     Secret(SecretCmd),
