@@ -100,3 +100,17 @@ A Critical or High CVE in an installed package. It **counts** when a fix exists,
 
 **Exposure**:
 How a host can be reached from the internet: nothing, every open port, or forwarded ports only.
+
+## Probes and extensions
+
+**Probe**:
+A short script the **service** sends to a **host** over SSH and runs there, leaving nothing behind, that reports back named values. The **health check** is the built-in one.
+_Avoid_: check (a health check or a Status page check), collector, SSH script
+
+**Reading**:
+What one **probe** reported from one **host** at one time.
+_Avoid_: sample, result
+
+**Extension**:
+An add-on installed on the server that gives the window a page of its own, built from what it gathers from **hosts** and the commands it offers (a Minecraft server's players and commands, for one).
+_Avoid_: plugin, module (both are Ansible words here)
