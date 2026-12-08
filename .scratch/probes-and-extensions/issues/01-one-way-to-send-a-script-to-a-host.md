@@ -6,9 +6,13 @@ Part of the probes and extensions spec (`../spec.md`).
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The ABOM scan streams its script the shared way, and its results are unchanged: existing tests pass.
-- [ ] Tests can replace SSH with a stand-in that runs a streamed script locally with a given interpreter; a test shows output, exit code and a time-out coming back through it.
-- [ ] The script travels on standard input only: nothing is written on the host.
-- [ ] Clippy is clean and every test passes.
+- [x] The ABOM scan streams its script the shared way, and its results are unchanged: existing tests pass.
+- [x] Tests can replace SSH with a stand-in that runs a streamed script locally with a given interpreter; an ABOM scan goes through it in a test. (Exit codes and time-outs: see Comments.)
+- [x] The script travels on standard input only: nothing is written on the host.
+- [x] Clippy is clean and every test passes.
+
+## Comments
+
+- 2026-12-07: Done on branch `probes-and-extensions`. Tests sit only at the agreed seams, so the stand-in is proven through the service: an ABOM scan of 127.0.0.1 runs the real scan script on the test machine. Exit codes and time-outs need a request that can run any script; ticket 03 (Check now) tests them there, and its criteria already list them.

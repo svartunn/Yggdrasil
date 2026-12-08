@@ -926,6 +926,8 @@ mod tests {
             fleet_lock: Default::default(),
             fleet_tried: Default::default(),
             known_hosts_lock: Default::default(),
+            // Scripts meant for a host run on this machine instead.
+            reach: crate::reach::Reach::Local,
         });
         let listener = bind(&socket).unwrap();
         tokio::spawn(serve(listener, state.clone()));
@@ -975,6 +977,19 @@ mod tests {
             Some(Response::Error(e)) => e,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_abom_scan_reaches_its_host_through_the_shared_way() {
+        // The harness reaches hosts with the stand-in, so this scans this machine.
+        let (_tmp, socket, state) = service().await;
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        state.store.put_host(&Host::new(ip)).unwrap();
+        crate::abom::scan(&state, Some(vec![ip]), None).await.unwrap();
+        let mut c = Conn::open(&socket).await;
+        let Some(Response::Abom(Some(abom))) = c.ask(Request::AbomHost { ip }).await else { panic!("no ABOM for {ip}") };
+        assert_eq!(abom.error, None, "the whole script ran to its end");
+        assert!(abom.os.is_some(), "it read this machine's system");
     }
 
     #[tokio::test]

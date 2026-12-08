@@ -9,13 +9,10 @@
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::info;
@@ -24,9 +21,9 @@ use ygg_core::abom::{Abom, AbomSummary, Advisory, Cert, Firewall, Package, Port,
 use ygg_core::docker::{ComposeProject, Container, Docker};
 use ygg_core::health::now_unix;
 use ygg_core::run::{ABOM_SCAN_ACTION, HostRecap, Outcome, RunEvent, RunId, RunKind, RunRecord, RunStatus, ScanParent};
-use ygg_core::paths::expand_tilde;
 
 use crate::State;
+use crate::reach::{Reach, Stopped};
 
 /// dnf may refresh its metadata for the advisories, so allow for a slow mirror.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(240);
@@ -257,12 +254,13 @@ async fn scan_hosts(
     record.not_monitored = hosts.iter().filter(|h| not_counted.contains(&h.ip)).map(ToString::to_string).collect();
 
     let limit = Arc::new(Semaphore::new(PARALLEL));
+    let reach = state.reach;
     let mut tasks = JoinSet::new();
     for host in hosts {
         let limit = limit.clone();
         tasks.spawn(async move {
             let _permit = limit.acquire_owned().await;
-            scan_host(&host).await
+            scan_host(reach, &host).await
         });
     }
     let mut results = Vec::new();
@@ -332,7 +330,7 @@ async fn scan_hosts(
     .await?
 }
 
-async fn scan_host(host: &Host) -> Abom {
+async fn scan_host(reach: Reach, host: &Host) -> Abom {
     let mut abom = Abom {
         ip: host.ip,
         scanned_at: now_unix(),
@@ -357,41 +355,13 @@ async fn scan_host(host: &Host) -> Abom {
         running_kernel_package: None,
     };
 
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-T",
-        "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=10",
-        "-o", "StrictHostKeyChecking=yes",
-        "-o", "UpdateHostKeys=no",
-        "-o", "LogLevel=ERROR",
-        "-o", "ControlMaster=no",
-        "-o", "ControlPath=none",
-    ]);
-    if let Some(key) = &host.ssh_key {
-        cmd.arg("-i").arg(expand_tilde(key));
-    }
-    if let Some(user) = &host.ansible_user {
-        cmd.arg("-l").arg(user);
-    }
-    cmd.arg("--").arg(host.ip.to_string()).arg("sh -s");
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-
-    let run = async {
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(SCRIPT.as_bytes()).await?;
-            // Dropping it closes stdin, so `sh -s` sees the end of the script.
-        }
-        child.wait_with_output().await
-    };
-    let output = match tokio::time::timeout(SCAN_TIMEOUT, run).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
+    let output = match reach.stream(host, "sh -s", SCRIPT.as_bytes(), SCAN_TIMEOUT).await {
+        Ok(output) => output,
+        Err(Stopped::Io(e)) => {
             abom.error = Some(format!("running ssh: {e}"));
             return abom;
         }
-        Err(_) => {
+        Err(Stopped::TimedOut) => {
             abom.error = Some("the scan took longer than 2 minutes".into());
             return abom;
         }

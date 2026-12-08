@@ -14,6 +14,7 @@ mod fleet;
 mod health;
 mod hostkeys;
 mod playbooks;
+mod reach;
 mod runner;
 mod schedules;
 mod server;
@@ -58,6 +59,8 @@ pub struct State {
     pub fleet_tried: fleet::Tried,
     /// Serialises writes to the service account's known_hosts.
     pub known_hosts_lock: tokio::sync::Mutex<()>,
+    /// How scripts reach hosts: over SSH, or (in tests) on this machine.
+    pub reach: reach::Reach,
 }
 
 /// Takes no arguments; this exists so `--help` and `--version` work.
@@ -146,6 +149,7 @@ async fn main() -> Result<()> {
         fleet_lock: Default::default(),
         fleet_tried: Default::default(),
         known_hosts_lock: Default::default(),
+        reach: reach::Reach::Ssh,
     });
 
     info!(socket = %socket.display(), db = %state.paths.database.display(), "yggdrasild {} started", env!("CARGO_PKG_VERSION"));
