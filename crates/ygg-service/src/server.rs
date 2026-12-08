@@ -1049,6 +1049,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_linux_scripts_cant_share_a_probe_name() {
+        let (_tmp, socket, state) = service().await;
+        let dir = &state.paths.probes;
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("players.sh"), probe_file("Players", "Who's online.", "echo '{}'\n")).unwrap();
+        let python = probe_file("Players", "Who's online.", "print('{}')\n").replace("interpreter: sh", "interpreter: python3").replace("#!/bin/sh", "#!/usr/bin/env python3");
+        std::fs::write(dir.join("players.py"), python).unwrap();
+        let mut c = Conn::open(&socket).await;
+        let list = probe_list(c.ask(Request::Probes).await);
+        let players: Vec<&ygg_ipc::ProbeInfo> = list.iter().filter(|p| p.id == "players").collect();
+        assert_eq!(players.len(), 2, "both are listed");
+        for p in players {
+            assert!(p.problem.as_deref().is_some_and(|e| e.contains("players.py") && e.contains("players.sh")), "{:?}", p.problem);
+        }
+    }
+
+    #[tokio::test]
     async fn a_probe_shows_its_script() {
         let (_tmp, socket, state) = service().await;
         std::fs::create_dir_all(&state.paths.probes).unwrap();

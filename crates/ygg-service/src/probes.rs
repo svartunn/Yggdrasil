@@ -32,13 +32,16 @@ pub const FORMAT: u32 = 1;
 
 /// Every probe: the built-ins, then the probe files in `dir`, by name.
 pub fn catalogue(dir: &Path) -> Vec<ProbeInfo> {
-    built_in().into_iter().chain(files(dir)).map(|p| p.info).collect()
+    BUILT_IN.iter().cloned().chain(files(dir)).map(|p| p.info).collect()
 }
 
 /// One probe and its script, by its name in the list.
 pub fn detail(dir: &Path, id: &str) -> Option<ProbeDetail> {
-    built_in().into_iter().chain(files(dir)).find(|p| p.info.id == id)
+    BUILT_IN.iter().cloned().chain(files(dir)).find(|p| p.info.id == id)
 }
+
+/// Yggdrasil's own probes. Their names are taken: no probe file may use one.
+static BUILT_IN: LazyLock<Vec<ProbeDetail>> = LazyLock::new(built_in);
 
 fn built_in() -> Vec<ProbeDetail> {
     let probe = |id: &str, name: &str, about: &str, job, on_runs, script: &str| ProbeDetail {
@@ -98,7 +101,16 @@ fn files(dir: &Path) -> Vec<ProbeDetail> {
             Some(read(&path, id, interpreter))
         })
         .collect();
-    found.sort_by(|a, b| a.info.id.cmp(&b.info.id));
+    found.sort_by(|a, b| (&a.info.id, &a.info.interpreter).cmp(&(&b.info.id, &b.info.interpreter)));
+    // One script per system under a name: `.sh` and `.py` are both for Linux.
+    let ids: Vec<String> = found.iter().map(|p| p.info.id.clone()).collect();
+    for p in &mut found {
+        let same: Vec<&String> = ids.iter().filter(|id| **id == p.info.id).collect();
+        if same.len() > 1 {
+            let id = &p.info.id;
+            p.info.problem = Some(format!("two scripts are called {id} ({id}.py and {id}.sh), and both are for Linux: keep one"));
+        }
+    }
     found
 }
 
@@ -122,7 +134,7 @@ fn read(path: &Path, id: &str, interpreter: &str) -> ProbeDetail {
         info.about = h.about;
         info.every_secs = Some(h.every_secs);
         info.timeout_secs = Some(h.timeout_secs);
-        if built_in().iter().any(|b| b.info.id == id) {
+        if BUILT_IN.iter().any(|b| b.info.id == id) {
             return Err(format!("`{id}` is a built-in probe's name: rename the file"));
         }
         syntax(path, &script, interpreter)
