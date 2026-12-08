@@ -156,9 +156,8 @@ pub struct State {
     pub extension_host_open: bool,
     /// An extension's Settings, while open.
     pub extension_settings: Option<extensions::SettingsForm>,
-    /// The extension action whose run form is open: its label and its
-    /// playbook (the form itself is `form`, as on the Playbooks page).
-    pub extension_action: Option<(String, std::path::PathBuf)>,
+    /// The extension action whose run form is open.
+    pub extension_action: Option<extensions::ActionForm>,
     /// The probe whose script is open, and the script once it's here.
     pub probe_open: Option<String>,
     pub probe_script: Option<Result<ygg_ipc::ProbeDetail, String>>,
@@ -2644,6 +2643,32 @@ mod tests {
         assert!(matches!(&start.kind, RunKind::Playbook { path } if path == std::path::Path::new("/ext/game/playbooks/say.yaml")), "{:?}", start.kind);
         assert_eq!((start.options.limit.as_deref(), start.options.extra_vars.as_slice()), (Some("192.0.2.10"), [r#"{"message":"hello"}"#.to_owned()].as_slice()));
         assert!(rt.state.extension_action.is_none(), "the form closes once the run is asked for");
+
+        // Elsewhere too, an admin's action is for admins: no Run on the Playbooks page.
+        rt.update(|s, _| {
+            s.page = Page::Playbooks;
+            s.refilter();
+            s.playbooks_table.select("/ext/game/playbooks/console.yaml");
+        });
+        settle(&mut rt);
+        assert!(rt.find("run").is_none(), "an operator can't run Console");
+        assert!(texts(&rt).iter().any(|t| t == "Running this playbook needs an admin: it's an admin's action on the Test game page."), "{:?}", texts(&rt));
+        rt.update(|s, _| s.playbooks_table.select("/ext/game/playbooks/say.yaml"));
+        settle(&mut rt);
+        assert!(rt.find("run").is_some(), "but can run Say");
+        // Nor can they retry a run of it.
+        for (file, retry) in [("console.yaml", false), ("say.yaml", true)] {
+            rt.update(|s, _| {
+                let mut r = run(7, RunKind::Playbook { path: format!("/ext/game/playbooks/{file}").into() }, Some("192.0.2.10"), RunStatus::Failed);
+                r.hosts.insert("192.0.2.10".into(), ygg_core::run::HostRecap { failed: 1, ..Default::default() });
+                s.runs = vec![r];
+                s.refilter();
+                s.selected_run = Some(7);
+                s.page = Page::Runs;
+            });
+            settle(&mut rt);
+            assert_eq!(rt.find("retry-run").is_some(), retry, "{file}");
+        }
 
         // Its playbooks can be picked in a schedule.
         rt.update(|s, _| {

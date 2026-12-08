@@ -399,7 +399,7 @@ pub fn view(s: &State, k: &Kit) -> PageView {
             .scroll(ScrollSpec { stick_bottom: false })
             .child(form(s, k, &mut overlays)),
     );
-    if let Some(path) = selected(s).map(|p| p.path.clone()).filter(|_| s.can_operate()) {
+    if let Some(path) = selected(s).filter(|p| s.can(crate::extensions::run_access(s, &p.path))).map(|p| p.path.clone()) {
         inspector = inspector.child(
             col().key("run-zone").w_full().px(18.0).py(14.0).child(
                 Button::new("Run")
@@ -808,11 +808,14 @@ fn form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(p) = selected(s) else {
         return card.child(text("Pick a playbook to run it.").font(k.ty.ui).color(theme::muted()));
     };
-    // A viewer sees which playbook it is, and nothing to run it with.
-    if !s.can_operate() {
-        return card
-            .child(text(name(p)).font(k.ty.body_medium).color(k.c.text_base).wrap())
-            .child(text("Running playbooks needs an operator or an admin.").font(k.ty.ui).color(theme::muted()).wrap().key("cannot-run"));
+    // A viewer sees which playbook it is, and nothing to run it with; so does
+    // an operator, for an extension's admin action.
+    if !s.can(crate::extensions::run_access(s, &p.path)) {
+        let why = match &p.extension {
+            Some(from) if s.can_operate() => format!("Running this playbook needs an admin: it's an admin's action on the {from} page."),
+            _ => "Running playbooks needs an operator or an admin.".to_owned(),
+        };
+        return card.child(text(name(p)).font(k.ty.body_medium).color(k.c.text_base).wrap()).child(text(why).font(k.ty.ui).color(theme::muted()).wrap().key("cannot-run"));
     }
 
     let mut head = row()

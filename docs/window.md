@@ -105,7 +105,7 @@ a container outside Compose is left out of it, and says so.
 | Table | The latest 200 runs: status, what and on which hosts, started, took, result | `Runs` |
 | Log | The selected run, live while it runs (skipped results hidden unless asked) | `FollowRun` |
 | Retry with password | When hosts refused the key: re-run those hosts with a password | `StartRun` (retry) |
-| Retry… | A playbook or command run that ended partial, failed or in an error: a dialog runs it again with the same settings on the hosts that failed or were unreachable (on everything it was for, when it stopped before saying which), and asks again for the passwords it used. Hosts with an untrusted host key are left out, and so are hosts that refused the key when no password was used (Retry with password is for those). Shown to operators (playbooks) and admins (commands) | `StartRun` (retry) |
+| Retry… | A playbook or command run that ended partial, failed or in an error: a dialog runs it again with the same settings on the hosts that failed or were unreachable (on everything it was for, when it stopped before saying which), and asks again for the passwords it used. Hosts with an untrusted host key are left out, and so are hosts that refused the key when no password was used (Retry with password is for those). Shown to operators (playbooks) and admins (commands, and an extension's admin actions) | `StartRun` (retry) |
 | Cancel | Stop a running run | `CancelRun` |
 
 ABOM scans are runs too: "ABOM scan", "ABOM init scan", "ABOM scan after docker-container-functions.yaml".
@@ -319,7 +319,10 @@ at most. With no hosts yet, the page says to pick them in Settings.
 **Its actions** are buttons under the host line, each shown only to the roles
 its manifest allows. One opens its playbook's run form in a dialog titled by
 the action ("Say"), the same form as on the Playbooks page, with Limit to set to
-the host the page shows; Run starts an ordinary run and opens it on Runs.
+the host the page shows; Run starts an ordinary run and opens it on Runs. An
+admin's action stays an admin's elsewhere too: operators get no Run for its
+playbook on the Playbooks page ("Running this playbook needs an admin: it's an
+admin's action on the Minecraft page.") and no Retry for its runs.
 
 **Settings** (admins) sets its hosts and its settings' values
 (`SetExtensionSettings`): the groups and hosts its probes read, as on the

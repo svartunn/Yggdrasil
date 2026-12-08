@@ -184,7 +184,7 @@ pub fn view(s: &State, k: &Kit) -> PageView {
                     .key("cancel")
             });
         }
-        let on = r.retry_on().filter(|_| s.can(run_access(r)))?;
+        let on = r.retry_on().filter(|_| s.can(run_access(s, r)))?;
         Some(
             Button::new("Retry…")
                 .on_press(move |s: &mut State| s.retry_run = Some(id))
@@ -204,9 +204,14 @@ pub fn view(s: &State, k: &Kit) -> PageView {
     PageView { main, actions, inspector: None, overlays }
 }
 
-/// What running it again takes: an ad-hoc command, an admin; a playbook, an operator.
-fn run_access(r: &RunRecord) -> ygg_ipc::Access {
-    if matches!(r.kind, RunKind::AdHoc { .. }) { ygg_ipc::Access::Admin } else { ygg_ipc::Access::Operate }
+/// What running it again takes: an ad-hoc command, an admin; a playbook, an
+/// operator, or an admin for an extension's admin action.
+fn run_access(s: &State, r: &RunRecord) -> ygg_ipc::Access {
+    match &r.kind {
+        RunKind::AdHoc { .. } => ygg_ipc::Access::Admin,
+        RunKind::Playbook { path } => crate::extensions::run_access(s, path),
+        _ => ygg_ipc::Access::Operate,
+    }
 }
 
 fn close_retry(s: &mut State) {
@@ -343,7 +348,7 @@ fn retry_panel(s: &State, r: &RunRecord, k: &Kit) -> Option<El> {
     if r.status == RunStatus::Running || r.used_password || refused.is_empty() || matches!(r.kind, RunKind::AbomScan { .. } | RunKind::VulnCheck { .. }) {
         return None;
     }
-    if !s.can(run_access(r)) {
+    if !s.can(run_access(s, r)) {
         return None;
     }
     let names: Vec<String> = refused.iter().map(|h| s.host_label(h)).collect();

@@ -8,12 +8,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rune::{El, Icon, ScrollSpec, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, Kit, RadioGroup, RadioItem, Select, SelectAppearance, TextInput};
 use serde_json::Value;
 use ygg_core::Host;
+use ygg_core::device::Role;
 use ygg_core::extension::{Action, Column, ExtensionSettings, Setting, Tile, Widget, chart_step, split};
 use ygg_core::health::{long_duration, now_unix};
 use ygg_core::probe::Reading;
@@ -270,6 +271,29 @@ fn action_playbook<'a>(s: &'a State, page: &ExtensionPage, a: &Action) -> Option
     s.playbooks.iter().find(|p| p.extension.is_some() && p.path.ends_with(&tail))
 }
 
+/// What running a playbook takes: for an extension's, the least role of the
+/// actions that run it (the service holds every run of it to that role), else
+/// an operator's.
+pub fn run_access(s: &State, path: &Path) -> ygg_ipc::Access {
+    let least = s
+        .extension_pages
+        .iter()
+        .flat_map(|page| page.manifest.actions.iter().map(move |a| (page, a)))
+        .filter(|(page, a)| action_playbook(s, page, a).is_some_and(|p| p.path == path))
+        .map(|(_, a)| a.role)
+        .min();
+    if least == Some(Role::Admin) { ygg_ipc::Access::Admin } else { ygg_ipc::Access::Operate }
+}
+
+/// An extension action whose run form is open (its values are `State::form`,
+/// as on the Playbooks page).
+pub struct ActionForm {
+    pub label: String,
+    pub path: PathBuf,
+    /// Which opening this is (it keys the scroll area, so each starts at the top).
+    pub opened: u64,
+}
+
 /// Its actions this window's role may use: a button each, which opens its
 /// playbook's run form for the host shown.
 fn action_buttons(s: &State, k: &Kit, page: &ExtensionPage) -> Option<El> {
@@ -298,7 +322,7 @@ pub fn open_action(s: &mut State, i: usize) {
     let Some(p) = action_playbook(s, page, a) else { return };
     let (limit, label, path, asks) = (host.ip.to_string(), a.label.clone(), p.path.clone(), p.asks_password);
     s.form = RunForm { limit: TextEdit::new(limit), ask_pass: asks, ..RunForm::default() };
-    s.extension_action = Some((label, path));
+    s.extension_action = Some(ActionForm { label, path, opened: crate::opening() });
 }
 
 /// One part of the page, as it stands on one host; `None` when it shows nothing.
@@ -522,7 +546,7 @@ pub fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
 
 /// An action's run form: its playbook's, as on the Playbooks page.
 fn action_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let Some((label, path)) = &s.extension_action else { return };
+    let Some(ActionForm { label, path, opened }) = &s.extension_action else { return };
     let Some(p) = s.playbooks.iter().find(|p| &p.path == path) else { return };
     // Its lists open above the dialog.
     let mut lists = Vec::new();
@@ -556,7 +580,7 @@ fn action_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .px(16.0)
         .pb(16.0)
         .gap(14.0)
-        .child(col().key("ext-action-fields").w_full().max_h(480.0).scroll(ScrollSpec { stick_bottom: false }).child(form))
+        .child(col().key(format!("ext-action-fields-{opened}")).w_full().max_h(480.0).scroll(ScrollSpec { stick_bottom: false }).child(form))
         .child(buttons);
     Dialog::new("ext-action", label.clone()).open(true).fit().width(560.0).on_close(|s: &mut State| s.extension_action = None).child(body).build(k, layer);
     layer.extend(lists);
