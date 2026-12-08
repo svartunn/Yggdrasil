@@ -319,9 +319,9 @@ fn performance(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(28.0)
         .flex_wrap()
-        .child(line_chart(k, "ov-cpu", "CPU in use", hours, |h| h.cpu, "%"))
-        .child(line_chart(k, "ov-mem", "Memory in use", hours, |h| h.mem, "%"))
-        .child(line_chart(k, "ov-latency", "Median latency", hours, |h| h.latency_ms, " ms"));
+        .child(line_chart(k, fleet_line("ov-cpu", "CPU in use", hours, |h| h.cpu, "%")))
+        .child(line_chart(k, fleet_line("ov-mem", "Memory in use", hours, |h| h.mem, "%")))
+        .child(line_chart(k, fleet_line("ov-latency", "Median latency", hours, |h| h.latency_ms, " ms")));
 
     let vms = if guests.is_empty() { "VMs and containers".to_owned() } else { theme::count(guests.len(), "VM or container", "VMs and containers") };
     tile(k, "ov-performance", "Performance")
@@ -379,40 +379,65 @@ fn latency(ms: Option<u32>) -> String {
     }
 }
 
-/// One fleet measure over the last 7 days: a line between quiet lines at the
-/// bottom and top of the scale, its latest value beside the title. The scale runs
-/// from 0 to the next 10 above the week's peak (never past 100%), and says so
-/// under the line.
-fn line_chart(k: &Kit, key: &str, title: &str, hours: &[ygg_core::history::FleetHour], pick: impl Fn(&ygg_core::history::FleetHour) -> Option<f32>, unit: &str) -> El {
-    let span = (TREND_SECS / HOUR) as f32;
-    let start = now_unix().saturating_sub(TREND_SECS);
-    let vals: Vec<(f32, f32)> = hours.iter().filter_map(|h| Some(((h.at.saturating_sub(start) / HOUR) as f32, pick(h)?))).collect();
-    let peak = vals.iter().map(|(_, v)| *v).fold(0.0, f32::max);
-    let top = next_ten(peak);
-    let top = if unit == "%" { top.min(100.0) } else { top };
-    let latest = match vals.last() {
+/// One fleet measure, hourly over the last 7 days.
+fn fleet_line<'a>(key: &'a str, title: &'a str, hours: &[ygg_core::history::FleetHour], pick: impl Fn(&ygg_core::history::FleetHour) -> Option<f32>, unit: &'a str) -> Line<'a> {
+    let points: Vec<(u64, f32)> = hours.iter().filter_map(|h| Some((h.at, pick(h)?))).collect();
+    let latest = match points.last() {
         None => "—".to_owned(),
         Some((_, v)) if unit == " ms" && *v < 1.0 => "<1 ms".to_owned(),
         Some((_, v)) => format!("{v:.0}{unit}"),
     };
+    Line { key, title, points, span: TREND_SECS, step: HOUR, unit, latest }
+}
+
+/// A line over time, as `line_chart` draws it.
+pub struct Line<'a> {
+    pub key: &'a str,
+    pub title: &'a str,
+    /// (unix seconds, value), oldest first: each the start of its step.
+    pub points: Vec<(u64, f32)>,
+    /// How far back it reaches, in seconds.
+    pub span: u64,
+    /// How long each point covers, in seconds: points further apart have
+    /// nothing between them.
+    pub step: u64,
+    /// After the numbers on its scale: "%", " ms".
+    pub unit: &'a str,
+    /// Its latest value, as shown beside the title.
+    pub latest: String,
+}
+
+/// A measure over time: a line between quiet lines at the bottom and top of
+/// the scale, its latest value beside the title. The scale runs from 0 to the
+/// next 10 above the peak (never past 100%), and says so under the line.
+pub fn line_chart(k: &Kit, line: Line) -> El {
+    let Line { key, title, points, span, step, unit, latest } = line;
+    // Drawn a week of hours wide, whatever it covers: the marks keep their size.
+    let (wide, start) = (168.0, now_unix().saturating_sub(span));
+    let per_step = wide * step as f32 / span.max(1) as f32;
+    let vals: Vec<(f32, f32)> = points.iter().map(|(at, v)| ((at.saturating_sub(start) / step.max(1)) as f32 * per_step, *v)).collect();
+    let peak = vals.iter().map(|(_, v)| *v).fold(0.0, f32::max);
+    let top = next_ten(peak);
+    let top = if unit == "%" { top.min(100.0) } else { top };
 
     let mut shape = Shape::new()
-        .view_box(span, 100.0)
-        .line([0.0, 99.5], [span, 99.5], 1.0, rune::LineCap::Butt, theme::color(theme::LINE))
+        .view_box(wide, 100.0)
+        .line([0.0, 99.5], [wide, 99.5], 1.0, rune::LineCap::Butt, theme::color(theme::LINE))
         // The top of the scale, like the baseline: a fainter line all but vanishes on the tile.
-        .line([0.0, 4.0], [span, 4.0], 1.0, rune::LineCap::Butt, theme::color(theme::LINE));
+        .line([0.0, 4.0], [wide, 4.0], 1.0, rune::LineCap::Butt, theme::color(theme::LINE));
     let points: Vec<[f32; 2]> = vals.iter().map(|(x, v)| [*x, 98.0 - v / top * 94.0]).collect();
-    // Hours apart (Yggdrasil wasn't running between them): a faint thin join,
-    // so the trend reads as one line without pretending the gap had data.
+    // Steps apart (nothing was read between them): a faint thin join, so the
+    // trend reads as one line without pretending the gap had data.
+    let apart = 1.5 * per_step;
     let faint = theme::color(theme::MOSS).alpha(0.35);
-    for pair in points.windows(2).filter(|p| p[1][0] - p[0][0] > 1.5) {
+    for pair in points.windows(2).filter(|p| p[1][0] - p[0][0] > apart) {
         shape = shape.stroke(vec![pair[0], pair[1]], 1.0, faint);
     }
-    // Consecutive hours: the line itself.
+    // Consecutive steps: the line itself.
     let ink = theme::color(theme::MINT);
     let mut run: Vec<[f32; 2]> = Vec::new();
     for p in points {
-        if run.last().is_some_and(|last: &[f32; 2]| p[0] - last[0] > 1.5) {
+        if run.last().is_some_and(|last: &[f32; 2]| p[0] - last[0] > apart) {
             shape = draw_run(shape, std::mem::take(&mut run), ink);
         }
         run.push(p);
@@ -421,17 +446,25 @@ fn line_chart(k: &Kit, key: &str, title: &str, hours: &[ygg_core::history::Fleet
         shape = draw_run(shape, run, ink);
     }
     let scale = format!("0 to {}{unit}", trim(top));
+    let per = match step / HOUR {
+        0 | 1 => "hourly".to_owned(),
+        n => format!("every {n} hours"),
+    };
+    let over = match span / 86_400 {
+        0 | 1 => format!("{} hours", span / HOUR),
+        days => format!("{days} days"),
+    };
     col()
         .key(key.to_owned())
         .grow(1.0)
         .min_w(240.0)
         .gap(6.0)
         .child(row().w_full().center_y().child(text(title.to_owned()).font(k.ty.ui_medium).color(k.c.text_base)).child(el().grow(1.0)).child(text(latest).font(k.ty.ui).color(k.c.text_base)))
-        .child(canvas(shape).w_full().h(64.0).help(format!("{title}, hourly over 7 days ({scale})")))
+        .child(canvas(shape).w_full().h(64.0).help(format!("{title}, {per} over {over} ({scale})")))
         .child(
             row()
                 .w_full()
-                .child(text("7 days ago").font(k.ty.text_xsmall).color(theme::muted()))
+                .child(text(format!("{over} ago")).font(k.ty.text_xsmall).color(theme::muted()))
                 .child(el().grow(1.0))
                 .child(text(scale).font(k.ty.text_xsmall).color(theme::muted()))
                 .child(el().grow(1.0))
@@ -455,8 +488,8 @@ fn trim(v: f32) -> String {
 }
 
 fn draw_run(shape: Shape, run: Vec<[f32; 2]>, ink: Color) -> Shape {
-    // A lone hour is a short bar (1.5 hours each side), so it still shows on a
-    // 7-day axis where an hour is about 2 points wide.
+    // A lone point is a short bar (1.5 hours of a week each side), so it still
+    // shows where an hour of a week is about 2 points wide.
     let run = if run.len() == 1 { vec![[run[0][0] - 1.5, run[0][1]], [run[0][0] + 1.5, run[0][1]]] } else { run };
     shape.stroke(run, 2.5, ink)
 }

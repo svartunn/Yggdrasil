@@ -235,6 +235,24 @@ pub struct ExtensionPage {
     /// The latest reading of each of its probes (`<id>/<probe>`) from each host.
     #[serde(default)]
     pub readings: Vec<ygg_core::probe::Reading>,
+    /// Its charts' lines, each host's.
+    #[serde(default)]
+    pub charts: Vec<ChartLine>,
+}
+
+/// One host's line on an extension page's chart: the chart's value averaged
+/// over each step of its days, oldest first. A step with no number in it (its
+/// readings failed, or there were none) is left out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChartLine {
+    /// `<probe>.<value>`, as the chart names it.
+    pub value: String,
+    pub days: u32,
+    pub ip: std::net::IpAddr,
+    /// How long each step is, in seconds (`ygg_core::extension::chart_step`).
+    pub step: u64,
+    /// Each step's start (unix seconds) and average.
+    pub points: Vec<(u64, f64)>,
 }
 
 /// What Settings suggests for an extension: hosts, from what their latest

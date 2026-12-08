@@ -1,24 +1,25 @@
 //! An extension's page (ADR 0010), drawn from its manifest: the latest
-//! readings of its probes from one of its hosts, as tiles, details and
-//! notices. Admins also get Settings: its hosts and its settings' values, with
-//! suggestions from its probes and from scans. Everything a host sent is shown
-//! as plain text.
+//! readings of its probes from one of its hosts, as tiles, details, notices
+//! and tables, and their history as charts. Admins also get Settings: its
+//! hosts and its settings' values, with suggestions from its probes and from
+//! scans. Everything a host sent is shown as plain text.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
-use rune::{El, Icon, ScrollSpec, TextEdit, TextStyle, col, row, text};
+use rune::{El, Icon, ScrollSpec, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, Kit, RadioGroup, RadioItem, Select, SelectAppearance, TextInput};
 use serde_json::Value;
 use ygg_core::Host;
-use ygg_core::extension::{ExtensionSettings, Setting, Tile, Widget, split};
+use ygg_core::extension::{Column, ExtensionSettings, Setting, Tile, Widget, chart_step, split};
 use ygg_core::health::{long_duration, now_unix};
 use ygg_core::probe::Reading;
 use ygg_ipc::{ExtensionInfo, ExtensionPage, Suggestions};
 
 use crate::data::Cmd;
 use crate::hosts::short_name;
+use crate::overview::{Line, line_chart};
 use crate::{Page, PageView, State, banner, field, section, theme};
 
 /// For an extension without an icon of its own: a puzzle piece.
@@ -128,10 +129,7 @@ pub fn plain(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Bool(b) => if *b { "Yes" } else { "No" }.to_owned(),
-        Value::Number(n) if n.is_f64() => {
-            let s = format!("{:.2}", n.as_f64().unwrap_or_default());
-            s.trim_end_matches('0').trim_end_matches('.').to_owned()
-        }
+        Value::Number(n) if n.is_f64() => number(n.as_f64().unwrap_or_default()),
         Value::Number(n) => n.to_string(),
         Value::Null => "—".to_owned(),
         Value::Array(items) if items.is_empty() => "None".to_owned(),
@@ -151,6 +149,12 @@ fn says_so(v: &Value) -> bool {
         Value::Object(o) => !o.is_empty(),
         Value::Null => false,
     }
+}
+
+/// A number to two decimals at most: "61.4", "3".
+fn number(f: f64) -> String {
+    let s = format!("{f:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// A probe's name, as its header gives it.
@@ -267,12 +271,7 @@ fn widget(s: &State, k: &Kit, page: &ExtensionPage, w: &Widget, ip: IpAddr, i: u
         }
         Widget::Details { probe, values } => {
             let title = probe_name(s, &format!("{}/{probe}", page.info.id));
-            let mut out = section(k, &format!("extension-details-{i}"), &title)
-                .max_w(480.0)
-                .padding(20.0)
-                .radius(k.radius.lg)
-                .fill(theme::panel())
-                .border(1.0, theme::color(theme::LINE));
+            let mut out = card(k, section(k, &format!("extension-details-{i}"), &title)).max_w(480.0);
             match reading(page, probe, ip) {
                 Some(r) if r.error.is_some() => out = out.child(text("Failed.").font(k.ty.ui).color(theme::color(theme::EMBER))),
                 Some(Reading { values: Some(got), .. }) => {
@@ -289,8 +288,79 @@ fn widget(s: &State, k: &Kit, page: &ExtensionPage, w: &Widget, ip: IpAddr, i: u
             Found::Value(v) if says_so(v) => Some(banner(k, theme::color(theme::GOLD), words).key(format!("extension-notice-{i}"))),
             _ => None,
         },
-        // Tables and charts come next.
-        Widget::Table { .. } | Widget::Chart { .. } => None,
+        Widget::Table { label, rows, columns } => Some(table(k, page, label, rows, columns, ip, i)),
+        Widget::Chart { label, value, days } => {
+            let line = page.charts.iter().find(|c| c.value == *value && c.days == *days && c.ip == ip);
+            let points = line.map_or_else(Vec::new, |l| l.points.iter().map(|(at, v)| (*at, *v as f32)).collect());
+            let latest = line.and_then(|l| l.points.last()).map_or_else(|| "—".to_owned(), |(_, v)| number(*v));
+            let step = line.map_or_else(|| chart_step(*days, 0), |l| l.step);
+            let chart = Line { key: "line", title: label, points, span: u64::from(*days) * 86_400, step, unit: "", latest };
+            Some(card(k, col().key(format!("extension-chart-{i}")).w_full()).child(line_chart(k, chart)))
+        }
+    }
+}
+
+/// The page's panels: tiles, details, tables and charts.
+fn card(k: &Kit, content: El) -> El {
+    content.padding(20.0).radius(k.radius.lg).fill(theme::panel()).border(1.0, theme::color(theme::LINE))
+}
+
+/// The most rows a table shows.
+const MAX_ROWS: usize = 100;
+
+/// Rows from a list in the shown host's latest reading: of objects, a column
+/// for each key it names (each key, in alphabetical order, when it names
+/// none); of plain values, one.
+fn table(k: &Kit, page: &ExtensionPage, label: &str, rows: &str, columns: &[Column], ip: IpAddr, i: usize) -> El {
+    let out = card(k, section(k, &format!("extension-table-{i}"), label)).max_w(720.0);
+    let say = |out: El, words: String, ink| out.child(text(words).font(k.ty.ui).color(ink).wrap());
+    let items = match lookup(page, rows, ip) {
+        Found::Value(Value::Array(items)) if !items.is_empty() => items,
+        Found::Value(Value::Array(_)) => return say(out, "None.".into(), theme::muted()),
+        Found::Value(_) => return say(out, format!("{rows} isn't a list."), theme::muted()),
+        Found::Failed => return say(out, "Failed.".into(), theme::color(theme::EMBER)),
+        Found::Nothing => return say(out, "Nothing read yet.".into(), theme::muted()),
+    };
+    // Each column's heading and key; a list of plain values has one column, headed only when named.
+    let keys: BTreeSet<&str>;
+    let heads: Vec<(&str, Option<&str>)> = if !items.iter().all(Value::is_object) {
+        columns.first().map(|c| (c.label.as_str(), None)).into_iter().collect()
+    } else if columns.is_empty() {
+        keys = items.iter().filter_map(Value::as_object).flat_map(|o| o.keys().map(String::as_str)).collect();
+        keys.iter().map(|key| (*key, Some(*key))).collect()
+    } else {
+        columns.iter().map(|c| (c.label.as_str(), Some(c.key.as_str()))).collect()
+    };
+    let cell = |words: String, font, ink| text(words.clone()).font(font).color(ink).truncate().grow(1.0).min_w(0.0).help_when_truncated(words);
+    let ruled = || el().w_full().h(1.0).fill(theme::color(theme::ROW_LINE));
+    let mut list = col().w_full();
+    if !heads.is_empty() {
+        let mut head = row().key("head").w_full().gap(16.0).pb(6.0);
+        for (heading, _) in &heads {
+            head = head.child(cell((*heading).to_owned(), k.ty.text_small, theme::muted()));
+        }
+        list = list.child(head).child(el().w_full().h(1.0).fill(theme::color(theme::LINE)));
+    }
+    for (r, item) in items.iter().take(MAX_ROWS).enumerate() {
+        if r > 0 {
+            list = list.child(ruled());
+        }
+        let mut line = row().key(format!("row{r}")).w_full().gap(16.0).py(8.0);
+        match heads.as_slice() {
+            [] | [(_, None)] => line = line.child(cell(plain(item), k.ty.ui, k.c.text_base)),
+            _ => {
+                for (_, key) in &heads {
+                    let words = key.and_then(|key| item.get(key)).map_or_else(|| "—".to_owned(), plain);
+                    line = line.child(cell(words, k.ty.ui, k.c.text_base));
+                }
+            }
+        }
+        list = list.child(line);
+    }
+    let out = out.child(list);
+    match items.len().saturating_sub(MAX_ROWS) {
+        0 => out,
+        more => say(out, format!("And {more} more."), theme::muted()),
     }
 }
 
@@ -304,14 +374,7 @@ fn tile(k: &Kit, page: &ExtensionPage, t: &Tile, ip: IpAddr) -> El {
             _ => (plain(v), k.c.text_base),
         },
     };
-    col()
-        .min_w(160.0)
-        .max_w(360.0)
-        .gap(2.0)
-        .padding(20.0)
-        .radius(k.radius.lg)
-        .fill(theme::panel())
-        .border(1.0, theme::color(theme::LINE))
+    card(k, col().min_w(160.0).max_w(360.0).gap(2.0))
         .child(text(words).font(TextStyle::new(26.0, 600.0).lh(32.0).features("'tnum' 1")).color(ink).wrap().key("value"))
         .child(text(t.label.clone()).font(k.ty.text_small).color(theme::muted()).wrap().key("label"))
 }

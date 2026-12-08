@@ -60,7 +60,7 @@ actions:                        # buttons, each one of its playbooks
 | `icon` | Its icon's file in the folder |
 | `hosts` | `{listening?: [port]}`: Settings suggests the hosts whose latest scan found one of these TCP ports listening |
 | `settings` | Each `{name, label, help?, required?, choices?, suggest?}`: text, or one of `choices`. `name` is lowercase letters, digits and `_`; `host` and `name` are every probe's own. `suggest` names a value one of its probes reports ([Its hosts and settings](#its-hosts-and-settings)) |
-| `page` | Widgets, top to bottom: `tiles` (figures side by side, each `{label, value, of?}`), `details` (one probe's values as a list: `{probe, values?}`), `notice` (a line shown while a value is true or not 0: `{when, text}`), `table` (rows from a list in a reading: `{label, rows, columns?: [{label, key}]}`) and `chart` (a number's history: `{label, value, days?}`, 7 days when left out) |
+| `page` | Widgets, top to bottom: `tiles` (figures side by side, each `{label, value, of?}`), `details` (one probe's values as a list: `{probe, values?}`), `notice` (a line shown while a value is true or not 0: `{when, text}`), `table` (rows from a list in a reading: `{label, rows, columns?: [{label, key}]}`; a list of objects gets a column for each named key, or for each key when none are named, and a list of plain values one column) and `chart` (a number's history: `{label, value, days?}`, over 7 days when left out, at most 365) |
 | `actions` | Buttons: `{label, playbook, role?}`, with `playbook` a file in its `playbooks` folder and `role` the least role that may use it (`operator`, the default, or `admin`) |
 
 A value is named `<probe>.<value>`: one of its probes, and one of the names in
@@ -89,6 +89,7 @@ playbooks, no page.
   `probes/`.
 - Every action's playbook is a playbook in `playbooks/`, and actions are for
   operators or admins.
+- Every chart covers 1 to 365 days (history is kept for a year).
 - Adding or checking a folder also runs `ansible-playbook --syntax-check` on
   each of its playbooks (too slow to run on every listing).
 
@@ -123,6 +124,9 @@ yggdrasil extensions                                 # every extension, loaded o
   name order, with its icon ([The window](../window.md#extension-pages-below-the-line)).
   It shows its widgets for one of its hosts at a time, from its probes' latest
   readings there; a failed reading shows as "Failed", with why at the top.
+  Charts draw a number's history there like the Overview's: each hour's average
+  (longer steps for a longer span, or a probe that runs less often than every
+  half hour), with a gap where no reading had the number.
 - **Its probes** join the Probes section of the Playbooks page as
   `<id>/<probe>`, marked "From the Minecraft extension.". They run on the
   extension's hosts, or on hosts of their own when an admin picks some for one

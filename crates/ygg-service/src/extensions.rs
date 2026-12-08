@@ -19,9 +19,11 @@ use anyhow::{Result, bail, ensure};
 use serde_yaml_ng::Value;
 use ygg_core::Host;
 use ygg_core::device::Role;
-use ygg_core::extension::{ExtensionSettings, FORMAT, MANIFEST, Manifest, SETTINGS_SETTING, Widget, split, valid_name};
+use ygg_core::extension::{CHART_DAYS, ExtensionSettings, FORMAT, MANIFEST, Manifest, SETTINGS_SETTING, Widget, chart_lines, chart_step, split, valid_name};
+use ygg_core::health::now_unix;
+use ygg_core::history::HOUR;
 use ygg_core::probe::SCHEDULES_SETTING;
-use ygg_ipc::{ExtensionInfo, ExtensionPage, HostSuggestion, PlaybookInfo, ProbeDetail, ProbeSource, Suggestions, ValueSuggestion};
+use ygg_ipc::{ChartLine, ExtensionInfo, ExtensionPage, HostSuggestion, PlaybookInfo, ProbeDetail, ProbeSource, Suggestions, ValueSuggestion};
 use ygg_store::Store;
 
 use crate::{State, playbooks, probes};
@@ -194,6 +196,13 @@ fn examine(dir: &Path) -> Examined {
         }
     }
     named.extend(manifest.page.iter().filter_map(|w| if let Widget::Details { probe, .. } = w { Some(probe.as_str()) } else { None }));
+    for w in &manifest.page {
+        if let Widget::Chart { label, days, .. } = w
+            && !CHART_DAYS.contains(days)
+        {
+            problems.push(format!("its chart {label} covers {days} days: a chart covers 1 to 365, as long as history is kept"));
+        }
+    }
     named.sort_unstable();
     named.dedup();
     for probe in named.into_iter().filter(|p| !has_probe(p)) {
@@ -495,7 +504,7 @@ pub async fn remove(state: &State, id: &str) -> Result<()> {
 }
 
 /// What a loaded extension's page is drawn from: its manifest, its hosts and
-/// settings, and its probes' latest readings.
+/// settings, its probes' latest readings, and its charts' lines.
 pub async fn page(state: &State, id: &str) -> Result<Option<ExtensionPage>> {
     let (root, store, id) = (state.paths.extensions.clone(), state.store.clone(), id.to_owned());
     tokio::task::spawn_blocking(move || -> Result<Option<ExtensionPage>> {
@@ -505,7 +514,19 @@ pub async fn page(state: &State, id: &str) -> Result<Option<ExtensionPage>> {
         for p in &probes {
             readings.extend(store.readings(&p.info.id)?);
         }
-        Ok(Some(ExtensionPage { info, manifest, settings, readings }))
+        let (schedules, now) = (probes::schedules(&store)?, now_unix());
+        let mut charts: Vec<ChartLine> = Vec::new();
+        for w in &manifest.page {
+            let Widget::Chart { value, days, .. } = w else { continue };
+            let Some((probe, name)) = split(value) else { continue };
+            let probe = format!("{id}/{probe}");
+            // Each step holds a reading of the probe, however often it runs.
+            let every = probes.iter().find(|p| p.info.id == probe).and_then(|p| schedules.get(&probe).and_then(|s| s.every_secs).or(p.info.every_secs));
+            let step = chart_step(*days, every.unwrap_or(HOUR));
+            let points = store.probe_history(&probe, name, now.saturating_sub(u64::from(*days) * 86_400))?;
+            charts.extend(chart_lines(&points, step).into_iter().map(|(ip, points)| ChartLine { value: value.clone(), days: *days, ip, step, points }));
+        }
+        Ok(Some(ExtensionPage { info, manifest, settings, readings, charts }))
     })
     .await?
 }

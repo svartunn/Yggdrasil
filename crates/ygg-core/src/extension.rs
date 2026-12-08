@@ -28,6 +28,9 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::history::HOUR;
+use crate::probe::{Point, Sum};
+
 use crate::Host;
 use crate::device::Role;
 
@@ -152,6 +155,34 @@ fn week() -> u32 {
     7
 }
 
+/// How many days a chart may cover: history is kept for a year.
+pub const CHART_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
+
+/// How long each point of a chart over `days` covers, for a probe that runs
+/// every `every` seconds: an hour, or a few, so that a chart has at most a
+/// week's worth of hours and every point holds a reading even when a round
+/// runs late.
+pub fn chart_step(days: u32, every: u64) -> u64 {
+    HOUR * u64::from(days.div_ceil(7)).max((2 * every).div_ceil(HOUR)).max(1)
+}
+
+/// Each host's line on a chart: the average of its points over each `step`
+/// seconds, at the step's start, oldest first. A step with nothing in it is
+/// left out, so the chart shows a gap there.
+pub fn chart_lines(points: &[Point], step: u64) -> BTreeMap<IpAddr, Vec<(u64, f64)>> {
+    let mut sums: BTreeMap<(IpAddr, u64), Sum> = BTreeMap::new();
+    for p in points {
+        let s = sums.entry((p.ip, p.at - p.at % step)).or_default();
+        s.sum += p.value;
+        s.count += 1;
+    }
+    let mut lines: BTreeMap<IpAddr, Vec<(u64, f64)>> = BTreeMap::new();
+    for ((ip, at), s) in sums {
+        lines.entry(ip).or_default().push((at, s.sum / f64::from(s.count)));
+    }
+    lines
+}
+
 /// A figure: a value, and optionally the most it can be ("4 of 10").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -253,4 +284,35 @@ pub fn split(value: &str) -> Option<(&str, &str)> {
 pub fn valid_name(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chart_has_at_most_a_weeks_worth_of_hours() {
+        let every_15m = 15 * 60;
+        assert_eq!(chart_step(7, every_15m), HOUR);
+        assert_eq!(chart_step(1, every_15m), HOUR);
+        assert_eq!(chart_step(8, every_15m), 2 * HOUR);
+        assert_eq!(chart_step(30, every_15m), 5 * HOUR);
+        assert_eq!(chart_step(365, every_15m), 53 * HOUR);
+        // Each point holds a reading of a probe that runs less often, late or not.
+        assert_eq!(chart_step(7, HOUR), 2 * HOUR);
+        assert_eq!(chart_step(7, 24 * HOUR), 48 * HOUR);
+    }
+
+    #[test]
+    fn a_charts_line_averages_each_step_and_leaves_out_empty_ones() {
+        let (a, b): (IpAddr, IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap());
+        let at = |ip, at, value| Point { at, ip, value };
+        let hour = 1_000 * HOUR;
+        // Two readings in one hour, none in the next, one after; another host's own.
+        let points = [at(a, hour + 60, 2.0), at(b, hour + 90, 7.0), at(a, hour + 120, 4.0), at(a, hour + 2 * HOUR + 5, 5.0)];
+        let lines = chart_lines(&points, HOUR);
+        assert_eq!(lines[&a], [(hour, 3.0), (hour + 2 * HOUR, 5.0)]);
+        assert_eq!(lines[&b], [(hour, 7.0)]);
+        assert_eq!(chart_lines(&points, 4 * HOUR)[&a], [(hour, 11.0 / 3.0)], "longer steps take in more");
+    }
 }

@@ -1381,9 +1381,12 @@ mod tests {
         extension_folder(&root.join("wrong-name"), "other-id", "");
         extension_folder(&root.join("no-playbook"), "no-playbook", "");
         std::fs::remove_file(root.join("no-playbook/playbooks/say.yaml")).unwrap();
+        extension_folder(&root.join("long-chart"), "long-chart", "");
+        edit("long-chart", "page:\n", "page:\n  - chart: { label: Players, value: players.online, days: 400 }\n");
 
         let list = extensions_list(c.ask(Request::Extensions).await);
-        for (id, why) in [("newer", "newer Yggdrasil"), ("unknown", "colour"), ("scripted", "icon"), ("missing", "nowhere"), ("wrong-name", "folder"), ("no-playbook", "say.yaml")] {
+        let broken = [("newer", "newer Yggdrasil"), ("unknown", "colour"), ("scripted", "icon"), ("missing", "nowhere"), ("wrong-name", "folder"), ("no-playbook", "say.yaml"), ("long-chart", "400 days")];
+        for (id, why) in broken {
             let e = list.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{id} isn't listed"));
             assert!(e.problem.as_deref().is_some_and(|p| p.contains(why)), "{id}: {:?}", e.problem);
         }
@@ -1420,6 +1423,45 @@ mod tests {
             state.store.setting(ygg_core::probe::SCHEDULES_SETTING).unwrap().unwrap_or_default();
         assert!(schedules.is_empty());
         assert!(state.paths.extensions.join(".game.removed").exists(), "a hidden copy stays");
+    }
+
+    #[tokio::test]
+    async fn a_chart_gets_each_hours_average_with_gaps_where_readings_failed() {
+        use ygg_core::probe::Reading;
+        let (tmp, socket, state) = service().await;
+        let (ip, other): (std::net::IpAddr, std::net::IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap());
+        let src = tmp.path().join("incoming/game");
+        extension_folder(&src, "game", "");
+        let manifest = std::fs::read_to_string(src.join("extension.yaml")).unwrap();
+        std::fs::write(src.join("extension.yaml"), manifest.replace("page:\n", "page:\n  - chart: { label: Players online, value: players.online }\n")).unwrap();
+        let mut c = Conn::open(&socket).await;
+        assert_eq!(checked(c.ask(Request::AddExtension { folder: src }).await).1, Vec::<String>::new());
+
+        let hour = ygg_core::health::now_unix() / 3600 * 3600;
+        let reading = |ip, at: u64, online: Option<f64>| Reading {
+            probe: "game/players".into(),
+            ip,
+            at,
+            took_ms: 1,
+            values: online.map(|n| serde_json::json!({"online": n, "max": 10}).as_object().unwrap().clone()),
+            error: online.is_none().then(|| "not answering".into()),
+        };
+        // Three hours ago two readings, then one that failed, then one; the
+        // other host's only one is older than the chart's 7 days.
+        for r in [
+            reading(ip, hour - 3 * 3600 + 60, Some(2.0)),
+            reading(ip, hour - 3 * 3600 + 120, Some(4.0)),
+            reading(ip, hour - 2 * 3600 + 60, None),
+            reading(ip, hour - 3600 + 60, Some(5.0)),
+            reading(other, hour - 8 * 86_400, Some(9.0)),
+        ] {
+            state.store.replace_readings("game/players", &[r]).unwrap();
+        }
+        let Some(Response::ExtensionPage(Some(page))) = c.ask(Request::ExtensionPage { id: "game".into() }).await else { panic!("no page") };
+        assert_eq!(page.charts.len(), 1, "{:?}", page.charts);
+        let line = &page.charts[0];
+        assert_eq!((line.value.as_str(), line.days, line.ip, line.step), ("players.online", 7, ip, 3600), "hourly over 7 days, as the probe runs every 15m");
+        assert_eq!(line.points, [(hour - 3 * 3600, 3.0), (hour - 3600, 5.0)], "each hour's average, and nothing for the hour that failed");
     }
 
     #[tokio::test]

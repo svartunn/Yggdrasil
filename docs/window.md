@@ -309,6 +309,8 @@ and "Last read" in the title bar says when its probes last read that one.
 | Tiles | Figures side by side: a value from a reading, or "3 of 20" with an `of`; "Failed" (red) when its probe's latest reading failed, "—" before there's a reading | same |
 | Details | One probe's values (those named, or all of them), each name and value; "Failed." when its latest reading failed | same |
 | Notice | Its line, with a gold dot, while its value is true, a number other than 0, or text or a list that isn't empty | same |
+| Table | A list in a reading as rows, with a line between them: a list of objects gets a column for each key the manifest names (headed by its label; "—" where a row lacks it), or for each key, in alphabetical order, when it names none; a list of plain values gets one column. "None." when the list is empty, "Failed." when its probe's latest reading failed; at most 100 rows, then "And 12 more." | same |
+| Chart | A number's history on that host, drawn as the Overview draws its charts: the average of each hour over the last 7 days (or its `days`), the latest beside its title, the scale from 0 to the next 10 above the peak. An hour with no number (its readings failed, or there were none) leaves a gap, joined by a faint thin line. A longer span or a probe that runs less often than every half hour gets longer steps ("every 2 hours"), so a chart has at most 168 | `ExtensionPage.charts` |
 
 Every value a host sent is shown as plain text: a list as its items ("alex,
 robin, sam", or "None"), true and false as Yes and No, numbers to two decimals

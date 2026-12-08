@@ -1729,7 +1729,7 @@ fn fixture(s: &mut State) {
 /// A made-up extension and its page (the extension scene): on media, 3 of 20
 /// players and the server falling behind; on vps, its tick probe failing.
 fn fixture_extension(s: &mut State, now: u64) {
-    use ygg_core::extension::{ExtensionSettings, Manifest, Setting, Tile, Widget};
+    use ygg_core::extension::{Column, ExtensionSettings, Manifest, Setting, Tile, Widget};
     let info = ygg_ipc::ExtensionInfo {
         id: "game".into(),
         name: "Game server".into(),
@@ -1766,6 +1766,12 @@ fn fixture_extension(s: &mut State, now: u64) {
                 Tile { label: "Milliseconds per tick".into(), value: "tick.mspt".into(), of: None },
             ]),
             Widget::Notice { when: "tick.lagging".into(), text: "The server is falling behind: ticks take longer than 50 ms.".into() },
+            Widget::Table {
+                label: "Who's online".into(),
+                rows: "players.list".into(),
+                columns: [("Player", "name"), ("World", "world"), ("Ping (ms)", "ping")].map(|(label, key)| Column { label: label.into(), key: key.into() }).to_vec(),
+            },
+            Widget::Chart { label: "Players online".into(), value: "players.online".into(), days: 7 },
             Widget::Details { probe: "players".into(), values: vec!["names".into(), "version".into()] },
         ],
         actions: vec![],
@@ -1784,11 +1790,36 @@ fn fixture_extension(s: &mut State, now: u64) {
         manifest,
         settings: ExtensionSettings { hosts: [media, vps].into(), ..Default::default() },
         readings: vec![
-            reading("players", media, Some(serde_json::json!({"online": 3, "max": 20, "names": ["alex", "robin", "sam"], "version": "1.4.2"})), None),
+            reading(
+                "players",
+                media,
+                Some(serde_json::json!({
+                    "online": 3, "max": 20, "names": ["alex", "robin", "sam"], "version": "1.4.2",
+                    "list": [{"name": "alex", "world": "overworld", "ping": 24}, {"name": "robin", "world": "nether", "ping": 61}, {"name": "sam", "world": "overworld", "ping": 18}],
+                })),
+                None,
+            ),
             reading("tick", media, Some(serde_json::json!({"mspt": 61.4, "lagging": true})), None),
-            reading("players", vps, Some(serde_json::json!({"online": 0, "max": 10, "names": [], "version": "1.4.2"})), None),
+            reading("players", vps, Some(serde_json::json!({"online": 0, "max": 10, "names": [], "version": "1.4.2", "list": []})), None),
             reading("tick", vps, None, Some("connection refused: is its admin console on?")),
         ],
+        // A week of evenings busier than mornings, and five hours two days ago
+        // when every reading failed.
+        charts: vec![ygg_ipc::ChartLine {
+            value: "players.online".into(),
+            days: 7,
+            ip: media,
+            step: 3600,
+            points: (0..168u64)
+                .rev()
+                .filter(|ago| !(49..54).contains(ago))
+                .map(|ago| {
+                    let at = now / 3600 * 3600 - ago * 3600;
+                    let evening = (((at / 3600 % 24) as f64 - 20.0) / 24.0 * std::f64::consts::TAU).cos();
+                    (at, (5.0 + 5.0 * evening + (ago * 37 % 10) as f64 / 10.0 - 0.5).max(0.0))
+                })
+                .collect(),
+        }],
     }];
     s.extensions = vec![info];
     for (id, name, about) in [("game/players", "Players", "Who's online, of how many."), ("game/tick", "Tick time", "How long the server takes over each tick.")] {
@@ -2469,6 +2500,7 @@ mod tests {
                 reading("players", Some(serde_json::json!({"online": 3, "max": 10, "broadcast": true, "names": ["alex", "<b>sam</b>"]})), None),
                 reading("tick", None, Some("connection refused")),
             ],
+            charts: vec![],
         }
     }
 
@@ -2518,6 +2550,57 @@ mod tests {
         click(&mut rt, "nav-ext-game");
         assert!(rt.state.page == Page::Extension && rt.state.extension_open.as_deref() == Some("game"));
         assert!(texts(&rt).iter().any(|t| t == "Test game"), "its name is the page's title");
+    }
+
+    #[test]
+    fn an_extension_page_shows_tables_and_charts_of_its_readings() {
+        use ygg_core::extension::{Column, Widget};
+        let (mut s, _rx) = game_state(ygg_core::device::Role::Viewer);
+        let page = &mut s.extension_pages[0];
+        let column = |label: &str, key: &str| Column { label: label.into(), key: key.into() };
+        page.manifest.page.extend([
+            Widget::Table { label: "Who's online".into(), rows: "players.list".into(), columns: vec![column("Player", "name"), column("Ping", "ping")] },
+            Widget::Table { label: "Everything".into(), rows: "players.list".into(), columns: vec![] },
+            Widget::Table { label: "Names".into(), rows: "players.names".into(), columns: vec![] },
+            Widget::Table { label: "Banned".into(), rows: "players.banned".into(), columns: vec![] },
+            Widget::Chart { label: "Players this week".into(), value: "players.online".into(), days: 7 },
+        ]);
+        let values = page.readings[0].values.as_mut().unwrap();
+        values.insert("list".into(), serde_json::json!([{"name": "alex", "ping": 24}, {"name": "<b>sam</b>", "world": "nether"}]));
+        values.insert("banned".into(), serde_json::json!([]));
+        let (nas, hour): (IpAddr, u64) = ("192.0.2.10".parse().unwrap(), ygg_core::health::now_unix() / 3600 * 3600);
+        let points = vec![(hour - 5 * 3600, 2.0), (hour - 4 * 3600, 4.0), (hour - 3600, 2.5)];
+        page.charts.push(ygg_ipc::ChartLine { value: "players.online".into(), days: 7, ip: nas, step: 3600, points });
+        let mut rt = Runtime::new(s, view, (1320.0, 2400.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let inside = |rt: &Runtime<State>, key: &str| -> Vec<String> {
+            rt.elements().into_iter().filter(|e| e.path.split('/').any(|p| p == key)).filter_map(|e| e.text).collect()
+        };
+
+        // The rows, with the columns it names: plain text, and a dash for what a row lacks.
+        assert_eq!(inside(&rt, "extension-table-3"), ["Who's online", "Player", "Ping", "alex", "24", "<b>sam</b>", "—"]);
+        // None named: a column for each key.
+        assert_eq!(inside(&rt, "extension-table-4"), ["Everything", "name", "ping", "world", "alex", "24", "—", "<b>sam</b>", "—", "nether"]);
+        // A list of plain values: one column, under the table's own title.
+        assert_eq!(inside(&rt, "extension-table-5"), ["Names", "alex", "<b>sam</b>"]);
+        // An empty list says so.
+        assert_eq!(inside(&rt, "extension-table-6"), ["Banned", "None."]);
+
+        // The chart: its latest hour beside its title, over the last 7 days.
+        let chart = inside(&rt, "extension-chart-7");
+        assert_eq!(chart[..2], ["Players this week", "2.5"], "{chart:?}");
+        assert!(chart.iter().any(|t| t == "7 days ago") && chart.iter().any(|t| t == "0 to 10"), "{chart:?}");
+        let helps: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
+        assert!(helps.iter().any(|h| h == "Players this week, hourly over 7 days (0 to 10)"), "{helps:?}");
+
+        // Its other host has no line yet; a failed reading says so in its tables.
+        rt.update(|s, _| {
+            s.extension_host = Some("192.0.2.11".parse().unwrap());
+            s.extension_pages[0].readings[0] = ygg_core::probe::Reading { ip: "192.0.2.11".parse().unwrap(), values: None, error: Some("not answering".into()), ..s.extension_pages[0].readings[0].clone() };
+        });
+        settle(&mut rt);
+        assert_eq!(inside(&rt, "extension-table-3"), ["Who's online", "Failed."]);
+        assert_eq!(inside(&rt, "extension-chart-7")[..2], ["Players this week", "—"]);
     }
 
     #[test]

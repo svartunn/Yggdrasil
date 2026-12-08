@@ -490,7 +490,7 @@ async fn yours(state: &State, id: &str) -> Result<ProbeDetail> {
     Ok(probe)
 }
 
-fn schedules(store: &Store) -> Result<BTreeMap<String, ProbeSchedule>> {
+pub(crate) fn schedules(store: &Store) -> Result<BTreeMap<String, ProbeSchedule>> {
     Ok(store.setting(SCHEDULES_SETTING)?.unwrap_or_default())
 }
 
