@@ -148,6 +148,10 @@ pub struct State {
     /// The probe a Check now is running for, and why the last one couldn't run.
     pub probe_checking: Option<String>,
     pub probe_check_error: Option<String>,
+    /// Writing or editing one of your probes.
+    pub probe_editor: Option<playbooks::ProbeEditor>,
+    /// A probe waiting for "Delete it?": its name in the list, and its title.
+    pub probe_delete: Option<(String, String)>,
     pub playbooks_table: TableState,
 
     pub schedules: Vec<ygg_ipc::ScheduleView>,
@@ -718,6 +722,29 @@ impl State {
                     self.send(Cmd::SearchRuns(self.runs_search.text.trim().to_lowercase()));
                 }
             }
+            Msg::ProbeSaved(result) => match result {
+                Ok(problems) if problems.is_empty() => {
+                    // Saved: the open row shows the script as it is now.
+                    if let Some(id) = self.probe_editor.take().and_then(|e| e.id)
+                        && self.probe_open.as_deref() == Some(id.as_str())
+                    {
+                        self.probe_script = None;
+                        self.send(Cmd::OpenProbe(id));
+                    }
+                }
+                Ok(problems) => {
+                    if let Some(e) = self.probe_editor.as_mut() {
+                        e.problems = problems;
+                        e.saving = false;
+                    }
+                }
+                Err(why) => {
+                    if let Some(e) = self.probe_editor.as_mut() {
+                        e.problems = vec![why];
+                        e.saving = false;
+                    }
+                }
+            },
             Msg::ProbeChecked(id, result) => {
                 if self.probe_checking.as_deref() == Some(id.as_str()) {
                     self.probe_checking = None;
@@ -1088,6 +1115,8 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         probe_hosts_form: None,
         probe_checking: None,
         probe_check_error: None,
+        probe_editor: None,
+        probe_delete: None,
         playbooks_table: TableState::new(),
         schedules: Vec::new(),
         schedules_table: TableState::new(),
@@ -2246,6 +2275,70 @@ mod tests {
         settle(&mut rt);
         click(&mut rt, "probe-hosts-save");
         assert_eq!(saved(&rx).map(|s| s.every_secs), Some(Some(300)));
+    }
+
+    #[test]
+    fn admins_write_edit_and_delete_probes_in_the_window() {
+        use ygg_core::device::Role;
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            let (tx, rx) = mpsc::channel();
+            let mut s = init();
+            s.error = None;
+            s.loaded = true;
+            s.cmd = Some(tx);
+            s.page = Page::Playbooks;
+            s.me = (Some("laptop".into()), role);
+            s.probes = vec![probe_info("disk-temp", ygg_ipc::ProbeSource::Yours, None, None)];
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            click(&mut rt, "probe-disk-temp");
+            rt.update(|s, _| {
+                let info = s.probes[0].clone();
+                s.apply(Msg::ProbeOpened(Ok(ygg_ipc::ProbeDetail { info, script: "#!/bin/sh\necho '{}'\n".into(), readings: vec![] })));
+            });
+            settle(&mut rt);
+            if role != Role::Admin {
+                for key in ["probe-new", "probe-edit", "probe-delete"] {
+                    assert!(rt.find(key).is_none(), "{role:?}: {key}");
+                }
+                continue;
+            }
+
+            // A new one: its name and its script; what the check finds stays in view.
+            click(&mut rt, "probe-new");
+            settle(&mut rt);
+            rt.update(|s, _| {
+                let e = s.probe_editor.as_mut().expect("the editor is open");
+                e.name = TextEdit::new("uptime");
+            });
+            settle(&mut rt);
+            click(&mut rt, "probe-editor-save");
+            let sent = rx.try_iter().find_map(|c| if let Cmd::SaveProbe { id, create, .. } = c { Some((id, create)) } else { None });
+            assert_eq!(sent, Some(("uptime".into(), true)));
+            rt.update(|s, _| s.apply(Msg::ProbeSaved(Ok(vec!["syntax error: unexpected `then`".into()]))));
+            settle(&mut rt);
+            assert!(rt.find("probe-editor-problems").is_some(), "the check's problems show, and nothing closes");
+            rt.update(|s, _| s.apply(Msg::ProbeSaved(Ok(vec![]))));
+            settle(&mut rt);
+            assert!(rt.state.probe_editor.is_none(), "saved: the editor closes");
+
+            // Editing the open one starts from its script.
+            click(&mut rt, "probe-edit");
+            settle(&mut rt);
+            assert_eq!(rt.state.probe_editor.as_ref().map(|e| e.text.text.clone()), Some("#!/bin/sh\necho '{}'\n".into()));
+            click(&mut rt, "probe-editor-save");
+            let sent = rx.try_iter().find_map(|c| if let Cmd::SaveProbe { id, create, .. } = c { Some((id, create)) } else { None });
+            assert_eq!(sent, Some(("disk-temp".into(), false)));
+            rt.update(|s, _| s.apply(Msg::ProbeSaved(Ok(vec![]))));
+            settle(&mut rt);
+
+            // Deleting asks first.
+            click(&mut rt, "probe-delete");
+            settle(&mut rt);
+            assert!(rx.try_iter().all(|c| !matches!(c, Cmd::DeleteProbe(_))), "not before it's confirmed");
+            click(&mut rt, "probe-delete-confirm");
+            assert!(rx.try_iter().any(|c| matches!(c, Cmd::DeleteProbe(ref id) if id == "disk-temp")));
+        }
     }
 
     #[test]

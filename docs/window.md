@@ -121,7 +121,12 @@ file with no header, a bad one or a syntax error says why it can't run. Every
 role sees them; a row opens each host's latest reading (its values, or why it
 failed) and its script (`Probes`, `Probe`). Your own probes also say how their
 last round went: "12 of 13 hosts answered, 2m ago.", or "No rounds yet.". On
-them, operators and admins get **Check now**: a round on its hosts at once, not a run
+them, admins also get **Edit** and **Delete…** (asks first; the script is kept
+hidden, and where it runs, its readings and its history go), and **+** by the
+heading starts a new one from a header that passes the check. Saving checks the
+header and the script's syntax and saves only if both pass, keeping the version
+before (`CreateProbe`, `SaveProbe`, `DeleteProbe`). On them, operators and
+admins get **Check now**: a round on its hosts at once, not a run
 (`CheckProbe`). Where your probes run is set on the Schedules page.
 
 | Part | Shows | From |

@@ -642,6 +642,25 @@ enum ProbesCmd {
         /// Its name in the list
         name: String,
     },
+    /// Create a probe from a file (or what's piped in), saved only if it passes the check
+    Add {
+        /// Its name: lowercase letters, digits, - and _ (disk-temp)
+        name: String,
+        /// The script, header and all; standard input when left out
+        file: Option<PathBuf>,
+    },
+    /// Replace one of your probes with a new version, saved only if it passes the check
+    Update {
+        /// Its name in the list
+        name: String,
+        /// The script, header and all; standard input when left out
+        file: Option<PathBuf>,
+    },
+    /// Delete one of your probes (kept hidden beside the others), with where it ran, its readings and its history
+    Remove {
+        /// Its name in the list
+        name: String,
+    },
     /// One of a probe's numbers over time, on each of its hosts
     History {
         /// Its name in the list
@@ -1686,6 +1705,12 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
             let readings = client.check_probe(name)?;
             print_readings(&readings)?;
         }
+        ProbesCmd::Add { name, file } => save_probe(client, name, file, true)?,
+        ProbesCmd::Update { name, file } => save_probe(client, name, file, false)?,
+        ProbesCmd::Remove { name } => {
+            client.delete_probe(name.clone())?;
+            out!("Deleted {name}: its script is kept, hidden, beside your probes.");
+        }
         ProbesCmd::History { name, value, days } => {
             let since = ygg_core::health::now_unix().saturating_sub(days.saturating_mul(86_400));
             let points = client.probe_history(name.clone(), value.clone(), since)?;
@@ -1697,6 +1722,24 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Creates or updates a probe from `file` or standard input; refused with the check's problems.
+fn save_probe(client: &mut Client, name: String, file: Option<PathBuf>, create: bool) -> Result<()> {
+    let text = match &file {
+        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+        None if std::io::stdin().is_terminal() => bail!("give the probe's file, or pipe it in"),
+        None => std::io::read_to_string(std::io::stdin())?,
+    };
+    let problems = client.save_probe(name.clone(), text, create)?;
+    if !problems.is_empty() {
+        for p in &problems {
+            eprintln!("{p}");
+        }
+        bail!("not saved: it doesn't pass the check");
+    }
+    out!("{} {name}: it passes the check.", if create { "Created" } else { "Saved" });
     Ok(())
 }
 

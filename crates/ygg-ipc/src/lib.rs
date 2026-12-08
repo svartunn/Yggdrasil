@@ -412,6 +412,14 @@ pub enum Request {
     ProbeHistory { id: String, value: String, since: u64 },
     /// Where one of your probes runs.
     SetProbeSchedule { id: String, schedule: ygg_core::probe::ProbeSchedule },
+    /// A new probe, saved only if it passes the check (its header, its syntax).
+    CreateProbe { id: String, text: String },
+    /// One of your probes, changed: saved only if it passes the check, the
+    /// version before kept beside it.
+    SaveProbe { id: String, text: String },
+    /// One of your probes, deleted (kept hidden beside the others), with where
+    /// it ran, its readings and its history.
+    DeleteProbe { id: String },
     PlaybookDirs,
     SetPlaybookDirs { dirs: Vec<std::path::PathBuf> },
     /// The app status page: service, database, Ansible, file permissions.
@@ -617,6 +625,9 @@ impl Request {
             | Request::ExportSeed
             | Request::SetPlaybookDirs { .. }
             | Request::SetProbeSchedule { .. }
+            | Request::CreateProbe { .. }
+            | Request::SaveProbe { .. }
+            | Request::DeleteProbe { .. }
             | Request::SaveSchedule { .. }
             | Request::DeleteSchedule { .. }
             | Request::SavePlaybook { .. }
@@ -686,6 +697,8 @@ pub enum Response {
     Probe(Option<Box<ProbeDetail>>),
     Readings(Vec<ygg_core::probe::Reading>),
     ProbeHistory(Vec<ygg_core::probe::Point>),
+    /// A probe saved (`problems` empty) or not, with what the check found.
+    ProbeSaved { problems: Vec<String> },
     PlaybookDirs(Vec<std::path::PathBuf>),
     AppStatus(Box<AppStatus>),
     Schedules(Vec<ScheduleView>),
@@ -1108,6 +1121,22 @@ impl Client {
     pub fn probe_history(&mut self, id: String, value: String, since: u64) -> Result<Vec<ygg_core::probe::Point>> {
         match self.call(Request::ProbeHistory { id, value, since })? {
             Response::ProbeHistory(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Creates (`create`) or saves a probe; the check's problems, empty when it was saved.
+    pub fn save_probe(&mut self, id: String, text: String, create: bool) -> Result<Vec<String>> {
+        let req = if create { Request::CreateProbe { id, text } } else { Request::SaveProbe { id, text } };
+        match self.call(req)? {
+            Response::ProbeSaved { problems } => Ok(problems),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn delete_probe(&mut self, id: String) -> Result<()> {
+        match self.call(Request::DeleteProbe { id })? {
+            Response::Done => Ok(()),
             other => Err(unexpected(other)),
         }
     }

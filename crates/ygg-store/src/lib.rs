@@ -245,6 +245,16 @@ impl Store {
         Ok(())
     }
 
+    /// Everything kept about a probe: its readings and its history.
+    pub fn forget_probe(&self, probe: &str) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        tx.open_table(PROBE_READINGS)?.retain(|(p, _), _| p != probe)?;
+        tx.open_table(PROBE_HISTORY)?.retain(|(p, _, _), _| p != probe)?;
+        tx.open_table(PROBE_HOURLY)?.retain(|(p, _, _), _| p != probe)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A probe's history: numbers from before `before` become one sum per host
     /// per hour, and hours before `hourly_before` go (ADR 0004's spans).
     pub fn roll_up_probe_history(&self, probe: &str, before: u64, hourly_before: u64) -> Result<()> {

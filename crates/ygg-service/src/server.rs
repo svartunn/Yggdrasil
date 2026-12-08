@@ -433,6 +433,12 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
             Request::Probes => Response::Probes(crate::probes::list(state).await?),
             Request::Probe { id } => Response::Probe(crate::probes::show(state, &id).await?.map(Box::new)),
             Request::CheckProbe { id } => Response::Readings(crate::probes::check(state, &id).await?),
+            Request::CreateProbe { id, text } => Response::ProbeSaved { problems: crate::probes::save(state, &id, &text, true).await? },
+            Request::SaveProbe { id, text } => Response::ProbeSaved { problems: crate::probes::save(state, &id, &text, false).await? },
+            Request::DeleteProbe { id } => {
+                crate::probes::delete(state, &id).await?;
+                Response::Done
+            }
             Request::ProbeHistory { id, value, since } => Response::ProbeHistory(crate::probes::history(state, &id, &value, since).await?),
             Request::SetProbeSchedule { id, schedule } => {
                 crate::probes::set_schedule(state, &id, schedule).await?;
@@ -1184,6 +1190,70 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0], (hour(40), 15.0), "the old hour, averaged");
         assert_eq!(got[1].1, 30.0, "today's reading, as it was");
+    }
+
+    fn saved(r: Option<Response>) -> Vec<String> {
+        match r {
+            Some(Response::ProbeSaved { problems }) => problems,
+            other => panic!("expected a save, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn admins_write_edit_and_delete_their_probes() {
+        let (_tmp, socket, state) = service().await;
+        std::fs::create_dir_all(&state.paths.probes).unwrap();
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let mut c = Conn::open(&socket).await;
+        let good = probe_file("Uptime", "Seconds since boot.", "echo '{\"up\": 1}'\n");
+        let create = |text: &str| Request::CreateProbe { id: "uptime".into(), text: text.into() };
+
+        assert_eq!(saved(c.ask(create(&good)).await), Vec::<String>::new());
+        assert!(probe_list(c.ask(Request::Probes).await).iter().any(|p| p.id == "uptime" && p.problem.is_none()));
+        assert!(refused(c.ask(create(&good)).await).contains("already"), "never over one of that name");
+
+        // A broken edit isn't saved; the working version stays.
+        let broken = probe_file("Uptime", "Seconds since boot.", "if then fi\n");
+        let problems = saved(c.ask(Request::SaveProbe { id: "uptime".into(), text: broken }).await);
+        assert!(problems.iter().any(|p| p.contains("syntax")), "{problems:?}");
+        assert_eq!(std::fs::read_to_string(state.paths.probes.join("uptime.sh")).unwrap(), good);
+
+        // A good one is, and the version before is kept beside it.
+        let better = probe_file("Uptime", "Seconds since boot, rounded.", "echo '{\"up\": 2}'\n");
+        assert!(saved(c.ask(Request::SaveProbe { id: "uptime".into(), text: better.clone() }).await).is_empty());
+        assert_eq!(std::fs::read_to_string(state.paths.probes.join("uptime.sh")).unwrap(), better);
+        assert_eq!(std::fs::read_to_string(state.paths.probes.join(".uptime.sh.previous")).unwrap(), good);
+
+        // Deleting it forgets where it ran, its readings and its history; a hidden copy stays.
+        let schedule = ygg_core::probe::ProbeSchedule { hosts: ["192.0.2.10".parse().unwrap()].into(), ..Default::default() };
+        assert!(matches!(c.ask(Request::SetProbeSchedule { id: "uptime".into(), schedule }).await, Some(Response::Done)));
+        readings(c.ask(Request::CheckProbe { id: "uptime".into() }).await);
+        assert!(matches!(c.ask(Request::DeleteProbe { id: "uptime".into() }).await, Some(Response::Done)));
+        assert!(!probe_list(c.ask(Request::Probes).await).iter().any(|p| p.id == "uptime"));
+        assert!(state.paths.probes.join(".uptime.sh.deleted").exists());
+        assert!(state.store.readings("uptime").unwrap().is_empty());
+        assert!(state.store.probe_history("uptime", "up", 0).unwrap().is_empty());
+        let schedules: std::collections::BTreeMap<String, ygg_core::probe::ProbeSchedule> =
+            state.store.setting(ygg_core::probe::SCHEDULES_SETTING).unwrap().unwrap_or_default();
+        assert!(!schedules.contains_key("uptime"));
+    }
+
+    #[tokio::test]
+    async fn only_admins_write_probes_and_built_ins_stay_as_they_are() {
+        let (_tmp, socket, state) = service().await;
+        std::fs::create_dir_all(&state.paths.probes).unwrap();
+        let good = probe_file("Uptime", "Seconds since boot.", "echo '{}'\n");
+        for key in [VIEWER_KEY, OPERATOR_KEY] {
+            let (mut c, _) = Conn::device(&socket, key).await;
+            refused(c.ask(Request::CreateProbe { id: "uptime".into(), text: good.clone() }).await);
+            refused(c.ask(Request::DeleteProbe { id: "health".into() }).await);
+        }
+        let mut c = Conn::open(&socket).await;
+        assert!(refused(c.ask(Request::SaveProbe { id: "health".into(), text: good.clone() }).await).contains("built in"));
+        assert!(refused(c.ask(Request::DeleteProbe { id: "abom".into() }).await).contains("built in"));
+        for bad in ["../escape", "Disk Temp", ".hidden", "health", ""] {
+            assert!(c.ask(Request::CreateProbe { id: bad.into(), text: good.clone() }).await.is_some_and(|r| matches!(r, Response::Error(_))), "{bad:?}");
+        }
     }
 
     #[tokio::test]

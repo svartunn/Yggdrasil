@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use rune::{El, ScrollSpec, col, row, text};
 use rune::TextEdit;
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Select, SelectAppearance, Switch, Table, TableColumn, TextArea, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Select, SelectAppearance, Switch, Table, TableColumn, TextArea, TextInput};
 use ygg_core::health::{now_unix, short_duration};
 use ygg_core::run::{RunKind, RunOptions};
 use ygg_core::schedule::{SystemJob, describe};
@@ -346,6 +346,8 @@ pub fn view(s: &State, k: &Kit) -> PageView {
     let mut overlays = Vec::new();
     editor(s, k, &mut overlays);
     delete_dialog(s, k, &mut overlays);
+    probe_editor(s, k, &mut overlays);
+    probe_delete_dialog(s, k, &mut overlays);
     let actions = s.can_admin().then(|| {
         Button::new("New playbook…")
             .on_press(|s: &mut State| {
@@ -408,7 +410,19 @@ pub fn view(s: &State, k: &Kit) -> PageView {
 /// The Probes section: every short script Yggdrasil streams to hosts over SSH
 /// (ADR 0011), laid out like the built-in jobs on the Schedules page.
 fn probes_section(s: &State, k: &Kit) -> El {
-    let mut list = col().key("probes").w_full().gap(10.0).child(text("Probes").font(crate::theme::heading()).color(k.c.text_base));
+    let mut heading = row().w_full().gap(8.0).center_y().child(text("Probes").font(crate::theme::heading()).color(k.c.text_base));
+    if s.can_admin() {
+        heading = heading.child(
+            IconButton::new(&crate::hosts::PLUS)
+                .variant(IconButtonVariant::Ghost)
+                .label("New probe")
+                .help("New probe")
+                .on_press(|s: &mut State| s.probe_editor = Some(ProbeEditor::create()))
+                .build(k)
+                .key("probe-new"),
+        );
+    }
+    let mut list = col().key("probes").w_full().gap(10.0).child(heading);
     for p in &s.probes {
         list = list.child(probe_row(s, k, p));
     }
@@ -467,24 +481,40 @@ fn probe_row(s: &State, k: &Kit, p: &ProbeInfo) -> El {
         if let Some(Ok(probe)) = &s.probe_script {
             card = card.child(readings_list(s, k, probe));
         }
+        let mut actions = row().gap(8.0);
         // Check now: operators and admins, on a probe of theirs that can run.
         if p.source == ProbeSource::Yours && p.problem.is_none() && s.can_operate() {
             let id = p.id.clone();
             let checking = s.probe_checking.as_deref() == Some(p.id.as_str());
-            card = card.child(
-                row().child(
-                    Button::new(if checking { "Checking…" } else { "Check now" })
-                        .disabled(checking)
-                        .on_press(move |s: &mut State| {
-                            s.probe_checking = Some(id.clone());
-                            s.probe_check_error = None;
-                            s.send(Cmd::CheckProbe(id.clone()));
-                        })
-                        .build(k)
-                        .key("probe-check"),
-                ),
+            actions = actions.child(
+                Button::new(if checking { "Checking…" } else { "Check now" })
+                    .disabled(checking)
+                    .on_press(move |s: &mut State| {
+                        s.probe_checking = Some(id.clone());
+                        s.probe_check_error = None;
+                        s.send(Cmd::CheckProbe(id.clone()));
+                    })
+                    .build(k)
+                    .key("probe-check"),
             );
         }
+        // Edit and Delete: admins, on their own probes.
+        if p.source == ProbeSource::Yours && s.can_admin() {
+            if let Some(Ok(probe)) = &s.probe_script {
+                let (id, script) = (p.id.clone(), probe.script.clone());
+                actions = actions.child(
+                    Button::new("Edit")
+                        .on_press(move |s: &mut State| s.probe_editor = Some(ProbeEditor::edit(&id, &script)))
+                        .build(k)
+                        .key("probe-edit"),
+                );
+            }
+            let (id, name) = (p.id.clone(), p.name.clone());
+            actions = actions.child(crate::hosts::red_button(k, "Delete…", "probe-delete", false, true, move |s: &mut State| {
+                s.probe_delete = Some((id.clone(), name.clone()));
+            }));
+        }
+        card = card.child(actions);
         if let Some(e) = &s.probe_check_error {
             card = card.child(text(format!("Couldn't check it: {e}")).font(k.ty.ui).color(theme::color(theme::EMBER)).wrap().key("probe-check-error"));
         }
@@ -500,6 +530,164 @@ fn probe_row(s: &State, k: &Kit, p: &ProbeInfo) -> El {
         });
     }
     card
+}
+
+/// Writing or editing one of your probes.
+pub struct ProbeEditor {
+    /// The probe being edited; `None` for a new one, named in `name`.
+    pub id: Option<String>,
+    pub name: TextEdit,
+    pub text: TextEdit,
+    /// What the check found, when Save didn't save.
+    pub problems: Vec<String>,
+    pub saving: bool,
+    /// Which opening this is (`crate::opening`): keys the text's scroll area.
+    pub opened: u64,
+}
+
+/// What a new probe starts from: a header that passes the check, to fill in.
+const NEW_PROBE: &str = "#!/bin/sh
+# ---
+# yggdrasil_probe: 1
+# name: New probe
+# about: What it reports, in a sentence.
+# every: 15m
+# timeout: 20s
+# interpreter: sh
+# ---
+# Print one JSON object of named values, like {\"temp\": 31}. It runs as the
+# host's login; its host and name are in $YGG_HOST and $YGG_NAME.
+echo '{}'
+";
+
+impl ProbeEditor {
+    pub fn create() -> Self {
+        let mut name = TextEdit::new("");
+        name.focused = true;
+        ProbeEditor { id: None, name, text: TextEdit::new(NEW_PROBE), problems: Vec::new(), saving: false, opened: crate::opening() }
+    }
+
+    pub fn edit(id: &str, script: &str) -> Self {
+        ProbeEditor { id: Some(id.to_owned()), name: TextEdit::new(id), text: TextEdit::new(script), problems: Vec::new(), saving: false, opened: crate::opening() }
+    }
+}
+
+fn probe_editor(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(ed) = &s.probe_editor else { return };
+    let mut body = col().w_full().px(16.0).pb(16.0).gap(10.0);
+    if ed.id.is_none() {
+        body = body.child(labeled(
+            k,
+            "Name",
+            TextInput::new(&ed.name)
+                .label("Name")
+                .placeholder("Its file's name: lowercase letters, digits, - and _, like disk-temp")
+                .on_edit(|s: &mut State| match s.probe_editor.as_mut() {
+                    Some(e) => &mut e.name,
+                    None => &mut s.spare_edit,
+                })
+                .build(k)
+                .w_full()
+                .key("probe-editor-name"),
+        ));
+    }
+    body = body
+        .child(
+            TextArea::new(&ed.text)
+                .label("Probe")
+                .rows(22)
+                .max_height(520.0)
+                .on_edit(|s: &mut State| match s.probe_editor.as_mut() {
+                    Some(e) => &mut e.text,
+                    None => &mut s.spare_edit,
+                })
+                .on_change(|s: &mut State, _| {
+                    if let Some(e) = s.probe_editor.as_mut() {
+                        e.problems.clear();
+                    }
+                })
+                .build(k)
+                .w_full()
+                .key(format!("probe-editor-text-{}", ed.opened)),
+        )
+        .child(
+            text("Save checks its header and its syntax first, and saves only if both pass. The version before is kept.")
+                .font(k.ty.text_small)
+                .color(theme::muted())
+                .wrap(),
+        );
+    if !ed.problems.is_empty() {
+        let mut problems = col().key("probe-editor-problems").w_full().gap(4.0);
+        for problem in &ed.problems {
+            problems = problems.child(text(problem.clone()).font(k.ty.ui).color(theme::color(theme::EMBER)).wrap_anywhere());
+        }
+        body = body.child(problems);
+    }
+    let unnamed = ed.id.is_none() && ed.name.text.trim().is_empty();
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .pt(4.0)
+            .justify_end()
+            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.probe_editor = None).build(k).key("probe-editor-cancel"))
+            .child(
+                Button::new(if ed.saving { "Checking…" } else { "Save" })
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(ed.saving || unnamed)
+                    .on_press(|s: &mut State| {
+                        let Some(e) = s.probe_editor.as_mut() else { return };
+                        e.saving = true;
+                        e.problems.clear();
+                        let (id, create) = match &e.id {
+                            Some(id) => (id.clone(), false),
+                            None => (e.name.text.trim().to_owned(), true),
+                        };
+                        let text = e.text.text.clone();
+                        s.send(Cmd::SaveProbe { id, text, create });
+                    })
+                    .build(k)
+                    .key("probe-editor-save"),
+            ),
+    );
+    let title = match &ed.id {
+        Some(id) => format!("Edit {id}"),
+        None => "New probe".to_owned(),
+    };
+    Dialog::new("probe-editor", title).open(true).fit().width(720.0).on_close(|s: &mut State| s.probe_editor = None).child(body).build(k, layer);
+}
+
+fn probe_delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some((_, name)) = &s.probe_delete else { return };
+    let body = col()
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(
+            text("Its script is kept, hidden, beside your probes, so it can be restored. Where it runs, its readings and its history go.")
+                .font(k.ty.ui)
+                .color(theme::muted())
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .pt(4.0)
+                .justify_end()
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.probe_delete = None).build(k).key("probe-delete-cancel"))
+                .child(crate::hosts::red_button(k, "Delete probe", "probe-delete-confirm", false, true, |s: &mut State| {
+                    if let Some((id, _)) = s.probe_delete.take() {
+                        if s.probe_open.as_deref() == Some(id.as_str()) {
+                            s.probe_open = None;
+                            s.probe_script = None;
+                        }
+                        s.send(Cmd::DeleteProbe(id));
+                    }
+                })),
+        );
+    Dialog::new("probe-delete", format!("Delete {name}?")).open(true).fit().width(460.0).on_close(|s: &mut State| s.probe_delete = None).child(body).build(k, layer);
 }
 
 /// Each host's latest reading: its values, or why it failed.

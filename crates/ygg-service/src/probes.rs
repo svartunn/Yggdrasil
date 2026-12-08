@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -521,4 +521,88 @@ fn prelude(interpreter: &str, settings: &[(&str, String)]) -> String {
     } else {
         settings.iter().map(|(k, v)| format!("YGG_{}='{}'\n", k.to_ascii_uppercase(), v.replace('\'', "'\\''"))).collect()
     }
+}
+
+/// The most a probe file may hold, saved from the window or the command line.
+const MAX_EDIT: usize = 256 * 1024;
+
+/// Creates (`create`) or saves one of your probes, once its text passes the
+/// check: its header, then its syntax. Answers the check's problems; nothing
+/// is saved while there are any. Saving keeps the version before as a hidden
+/// `.<file>.previous`, and is atomic: a crash leaves the old file or the new.
+pub async fn save(state: &State, id: &str, text: &str, create: bool) -> Result<Vec<String>> {
+    if let Some(b) = BUILT_IN.iter().find(|b| b.info.id == id) {
+        bail!("the {} is built in: it can be read, not changed", b.info.name.to_lowercase());
+    }
+    ensure!(
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') && !id.starts_with(['-', '_']),
+        "a probe's name is lowercase letters, digits, - and _ (like disk-temp), not {id:?}"
+    );
+    ensure!(text.len() <= MAX_EDIT, "too big to save here");
+    let (dir, id, text) = (state.paths.probes.clone(), id.to_owned(), text.to_owned());
+    tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        std::fs::create_dir_all(&dir)?;
+        let existing: Vec<PathBuf> = ["sh", "py"].iter().map(|ext| dir.join(format!("{id}.{ext}"))).filter(|p| p.exists()).collect();
+        if create && !existing.is_empty() {
+            bail!("there's already a probe called {id}");
+        }
+        if !create && existing.is_empty() {
+            bail!("there's no probe called {id}: create it instead");
+        }
+        let Some(interpreter) = header_interpreter(&text) else {
+            return Ok(vec!["no header naming its interpreter: start the file with its header between two `# ---` lines, with `interpreter: sh` or `interpreter: python3`".into()]);
+        };
+        let file = format!("{id}.{}", if interpreter == "python3" { "py" } else { "sh" });
+        let target = dir.join(&file);
+        if let Err(problem) = header(&text, interpreter).and_then(|_| syntax(&target, &text, interpreter)) {
+            return Ok(vec![problem]);
+        }
+        for old in &existing {
+            let name = old.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            std::fs::copy(old, dir.join(format!(".{name}.previous")))?;
+        }
+        let tmp = dir.join(format!(".{file}.saving"));
+        std::fs::write(&tmp, &text)?;
+        std::fs::rename(&tmp, &target)?;
+        // A new interpreter: the other script goes (its copy kept as the version before).
+        for old in existing.iter().filter(|old| **old != target) {
+            std::fs::remove_file(old)?;
+        }
+        Ok(Vec::new())
+    })
+    .await?
+}
+
+/// Deletes one of your probes, keeping its file as a hidden `.<file>.deleted`,
+/// and forgets where it ran, its readings and its history.
+pub async fn delete(state: &State, id: &str) -> Result<()> {
+    yours(state, id).await?;
+    let (dir, store, id) = (state.paths.probes.clone(), state.store.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for ext in ["sh", "py"] {
+            let file = format!("{id}.{ext}");
+            if dir.join(&file).exists() {
+                std::fs::rename(dir.join(&file), dir.join(format!(".{file}.deleted")))?;
+            }
+        }
+        let mut all = schedules(&store)?;
+        if all.remove(&id).is_some() {
+            store.put_setting(SCHEDULES_SETTING, &all)?;
+        }
+        store.forget_probe(&id)?;
+        Ok(())
+    })
+    .await?
+}
+
+/// The interpreter a header names, read without checking the rest of it.
+fn header_interpreter(text: &str) -> Option<&'static str> {
+    text.lines()
+        .take_while(|l| l.starts_with('#'))
+        .filter_map(|l| l.trim_start_matches('#').trim().strip_prefix("interpreter:"))
+        .find_map(|v| match v.trim() {
+            "sh" => Some("sh"),
+            "python3" => Some("python3"),
+            _ => None,
+        })
 }

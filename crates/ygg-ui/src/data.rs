@@ -60,6 +60,9 @@ pub enum Cmd {
     CheckProbe(String),
     /// Where one of your probes runs.
     SaveProbeSchedule(String, ygg_core::probe::ProbeSchedule),
+    /// Create (`create`) or save one of your probes, if it passes the check.
+    SaveProbe { id: String, text: String, create: bool },
+    DeleteProbe(String),
     DeletePlaybook(PathBuf),
     /// Change a built-in job's timing.
     SaveSystemSchedule(ygg_core::schedule::SystemJob, ygg_core::schedule::SystemTiming),
@@ -112,6 +115,8 @@ pub enum Msg {
     ProbeOpened(Result<ygg_ipc::ProbeDetail, String>),
     /// A Check now's readings, or why it didn't run.
     ProbeChecked(String, Result<Vec<ygg_core::probe::Reading>, String>),
+    /// A probe saved (no problems) or not (what the check found), or why it couldn't be.
+    ProbeSaved(Result<Vec<String>, String>),
     /// A new playbook: its file, or what the check found (nothing was saved).
     PlaybookCreated(Result<PathBuf, Vec<String>>),
     PlaybookDeleted(PathBuf),
@@ -400,6 +405,20 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
                 let result = Client::open(&sock).and_then(|mut c| c.check_probe(id.clone())).map_err(|e| e.to_string());
                 tx.send(Msg::ProbeChecked(id, result));
             });
+        }
+        Cmd::SaveProbe { id, text, create } => {
+            let result = Client::open(target).and_then(|mut c| c.save_probe(id, text, create)).map_err(|e| e.to_string());
+            let saved = matches!(&result, Ok(problems) if problems.is_empty());
+            out.send(Msg::ProbeSaved(result));
+            if saved {
+                refresh(target, out);
+            }
+        }
+        Cmd::DeleteProbe(id) => {
+            if let Err(e) = Client::open(target).and_then(|mut c| c.delete_probe(id.clone())) {
+                out.send(Msg::Error(format!("couldn't delete {id}: {e}")));
+            }
+            refresh(target, out);
         }
         Cmd::SaveProbeSchedule(id, schedule) => {
             if let Err(e) = Client::open(target).and_then(|mut c| c.set_probe_schedule(id.clone(), schedule)) {
