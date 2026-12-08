@@ -31,7 +31,7 @@ pub enum Peer {
 }
 
 impl Peer {
-    fn allows(&self, access: Access) -> bool {
+    pub(crate) fn allows(&self, access: Access) -> bool {
         match self {
             Peer::Local => true,
             Peer::Device { role, .. } => role_allows(*role, access),
@@ -46,7 +46,7 @@ impl Peer {
     }
 
     /// Why a request was turned down, in words.
-    fn refusal(&self, access: Access) -> String {
+    pub(crate) fn refusal(&self, access: Access) -> String {
         let Peer::Device { name, role } = self else { return "not allowed".into() };
         match access {
             Access::ServerOnly => "that can only be done on the server itself".into(),
@@ -403,7 +403,7 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
             Request::Health => Response::Health(blocking(state, |s| Ok(s.health_all()?)).await?),
             Request::HealthCheck { ip, ips } => Response::Health(health::run(state, &ip.into_iter().chain(ips).collect::<Vec<_>>()).await?),
             Request::HealthReport { ip, report } => Response::Health(vec![health::record(state, ip, report).await?]),
-            Request::StartRun(start) => Response::RunStarted(runner::start_as(state, start, None, peer.device().map(str::to_owned)).await?),
+            Request::StartRun(start) => Response::RunStarted(runner::start_as(state, start, None, peer).await?),
             Request::FollowRun { .. } => unreachable!("handled in connection()"),
             Request::CancelRun { id } => {
                 let live = state
@@ -1462,6 +1462,65 @@ mod tests {
         let line = &page.charts[0];
         assert_eq!((line.value.as_str(), line.days, line.ip, line.step), ("players.online", 7, ip, 3600), "hourly over 7 days, as the probe runs every 15m");
         assert_eq!(line.points, [(hour - 3 * 3600, 3.0), (hour - 3600, 5.0)], "each hour's average, and nothing for the hour that failed");
+    }
+
+    #[tokio::test]
+    async fn an_extensions_playbooks_run_for_the_roles_its_actions_name() {
+        use ygg_core::run::{RunKind, RunOptions};
+        use ygg_ipc::StartRun;
+        let (tmp, socket, state) = service().await;
+        let mut host = Host::new("192.0.2.10".parse().unwrap());
+        host.groups.insert("lan".into());
+        state.store.put_host(&host).unwrap();
+        let src = tmp.path().join("incoming/game");
+        extension_folder(&src, "game", "");
+        std::fs::copy(src.join("playbooks/say.yaml"), src.join("playbooks/console.yaml")).unwrap();
+        let manifest = std::fs::read_to_string(src.join("extension.yaml")).unwrap();
+        std::fs::write(src.join("extension.yaml"), manifest.replace("actions:\n", "actions:\n  - { label: Console, playbook: console.yaml, role: admin }\n")).unwrap();
+        let mut c = Conn::open(&socket).await;
+        assert_eq!(checked(c.ask(Request::AddExtension { folder: src.clone() }).await).1, Vec::<String>::new());
+
+        // Say is for operators and Console for admins, however the path names it;
+        // a playbook of no extension is any operator's.
+        let (root, playbooks) = (state.paths.extensions.clone(), state.paths.extensions.join("game/playbooks"));
+        let access = |path: PathBuf| crate::extensions::run_access(&root, &path).unwrap();
+        assert_eq!(access(playbooks.join("say.yaml")), Access::Operate);
+        assert_eq!(access(playbooks.join("console.yaml")), Access::Admin);
+        assert_eq!(access(playbooks.join("../playbooks/./console.yaml")), Access::Admin);
+        assert_eq!(access(src.join("playbooks/console.yaml")), Access::Operate);
+        let start = |path: PathBuf| {
+            let options = RunOptions { limit: Some("192.0.2.10".into()), ..Default::default() };
+            Request::StartRun(StartRun { kind: RunKind::Playbook { path }, options, ssh_password: None, become_password: None, retry_of: None })
+        };
+        let (mut operator, _) = Conn::device(&socket, OPERATOR_KEY).await;
+        for path in [playbooks.join("console.yaml"), playbooks.join("../playbooks/./console.yaml")] {
+            assert!(refused(operator.ask(start(path)).await).contains("needs an admin device"));
+        }
+
+        // An admin can put it in a schedule.
+        let schedule = Schedule {
+            id: 0,
+            name: "Nightly console".into(),
+            description: String::new(),
+            cron: "0 4 * * *".into(),
+            enabled: true,
+            steps: vec![playbooks.join("console.yaml")],
+            hosts: Default::default(),
+            groups: ["lan".into()].into(),
+            last_fired: None,
+            last_runs: vec![],
+            last_status: None,
+            last_skipped: vec![],
+        };
+        assert!(matches!(c.ask(Request::SaveSchedule { schedule }).await, Some(Response::ScheduleSaved(_))));
+
+        // Nothing of an extension that doesn't load runs, whoever asks: not
+        // its playbooks once it breaks, nor the copy its removal keeps.
+        let file = root.join("game/extension.yaml");
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("name: Test game", "name: ''")).unwrap();
+        assert!(refused(c.ask(start(playbooks.join("say.yaml"))).await).contains("isn't a playbook of an extension that loads"));
+        assert!(matches!(c.ask(Request::RemoveExtension { id: "game".into() }).await, Some(Response::Done)));
+        assert!(refused(c.ask(start(root.join(".game.removed/playbooks/say.yaml"))).await).contains("isn't a playbook of an extension that loads"));
     }
 
     #[tokio::test]

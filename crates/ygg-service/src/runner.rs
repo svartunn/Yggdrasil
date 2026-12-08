@@ -26,6 +26,7 @@ use ygg_ipc::StartRun;
 
 use crate::State;
 use crate::events::{Parsed, Parser, classify_unreachable};
+use crate::server::Peer;
 
 const FLUSH_EVERY: Duration = Duration::from_secs(2);
 const SSH_PASSWORD_ENV: &str = "YGG_SSH_PASSWORD";
@@ -107,9 +108,17 @@ impl Live {
 /// If Ansible can't be started, the run is recorded as `Error` and the id is
 /// still returned, so the caller sees why when it follows the run. The record
 /// keeps the schedule or the device that started it (neither: someone on the
-/// server itself).
-pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u64>, started_by: Option<String>) -> Result<RunId> {
+/// server itself). An extension's playbook needs the role its actions name.
+pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u64>, by: &Peer) -> Result<RunId> {
     validate(&req)?;
+    if let RunKind::Playbook { path } = &req.kind {
+        let (root, path) = (state.paths.extensions.clone(), path.clone());
+        let access = tokio::task::spawn_blocking(move || crate::extensions::run_access(&root, &path)).await??;
+        if !by.allows(access) {
+            bail!(by.refusal(access));
+        }
+    }
+    let started_by = by.device().map(str::to_owned);
     // The record keeps what was asked for; Ansible gets names turned into IPs.
     let (asked_kind, asked_options) = (req.kind.clone(), req.options.clone());
     let left_out = leave_out_unmonitored(state, &mut req).await?;

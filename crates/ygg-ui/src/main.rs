@@ -156,6 +156,9 @@ pub struct State {
     pub extension_host_open: bool,
     /// An extension's Settings, while open.
     pub extension_settings: Option<extensions::SettingsForm>,
+    /// The extension action whose run form is open: its label and its
+    /// playbook (the form itself is `form`, as on the Playbooks page).
+    pub extension_action: Option<(String, std::path::PathBuf)>,
     /// The probe whose script is open, and the script once it's here.
     pub probe_open: Option<String>,
     pub probe_script: Option<Result<ygg_ipc::ProbeDetail, String>>,
@@ -1148,6 +1151,7 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         extension_host: None,
         extension_host_open: false,
         extension_settings: None,
+        extension_action: None,
         probe_open: None,
         probe_script: None,
         probe_hosts_form: None,
@@ -1729,7 +1733,8 @@ fn fixture(s: &mut State) {
 /// A made-up extension and its page (the extension scene): on media, 3 of 20
 /// players and the server falling behind; on vps, its tick probe failing.
 fn fixture_extension(s: &mut State, now: u64) {
-    use ygg_core::extension::{Column, ExtensionSettings, Manifest, Setting, Tile, Widget};
+    use ygg_core::device::Role;
+    use ygg_core::extension::{Action, Column, ExtensionSettings, Manifest, Setting, Tile, Widget};
     let info = ygg_ipc::ExtensionInfo {
         id: "game".into(),
         name: "Game server".into(),
@@ -1774,8 +1779,36 @@ fn fixture_extension(s: &mut State, now: u64) {
             Widget::Chart { label: "Players online".into(), value: "players.online".into(), days: 7 },
             Widget::Details { probe: "players".into(), values: vec!["names".into(), "version".into()] },
         ],
-        actions: vec![],
+        actions: vec![
+            Action { label: "Say".into(), playbook: "say.yaml".into(), role: Role::Operator },
+            Action { label: "Kick".into(), playbook: "kick.yaml".into(), role: Role::Operator },
+            Action { label: "Console".into(), playbook: "console.yaml".into(), role: Role::Admin },
+        ],
     };
+    // Its playbooks, each with its run form.
+    for (file, title, field, label, help) in [
+        ("say.yaml", "Say something", "message", "Message", "What everyone on the server reads, from the server."),
+        ("kick.yaml", "Kick a player", "player", "Player", "Their name, as the player list shows it."),
+        ("console.yaml", "Run a console command", "command", "Command", "Any command, as an admin types it in the server's console."),
+    ] {
+        s.playbooks.push(PlaybookInfo {
+            path: format!("/var/lib/ratatoskr/extensions/game/playbooks/{file}").into(),
+            title: Some(title.into()),
+            fields: vec![ygg_ipc::PlaybookField {
+                name: field.into(),
+                label: label.into(),
+                help: help.into(),
+                kind: String::new(),
+                required: true,
+                choices: vec![],
+                show_if: None,
+            }],
+            asks_password: false,
+            vars_help: vec![],
+            builtin: true,
+            extension: Some(info.name.clone()),
+        });
+    }
     let (media, vps): (IpAddr, IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap());
     let reading = |probe: &str, ip: IpAddr, values: Option<serde_json::Value>, error: Option<&str>| ygg_core::probe::Reading {
         probe: format!("game/{probe}"),
@@ -2086,6 +2119,10 @@ fn scene_extension(s: &mut State) {
     extensions::open(s, &id);
     // `YGG_SNAP_HOST=<ip>` shows another of its hosts.
     s.extension_host = std::env::var("YGG_SNAP_HOST").ok().and_then(|ip| ip.parse().ok());
+    // `YGG_SNAP_DIALOG=action` opens its first action's run form.
+    if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("action") {
+        extensions::open_action(s, 0);
+    }
     // `YGG_SNAP_DIALOG=settings` opens its Settings, with what they'd suggest.
     if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("settings") {
         extensions::open_settings(s);
@@ -2550,6 +2587,73 @@ mod tests {
         click(&mut rt, "nav-ext-game");
         assert!(rt.state.page == Page::Extension && rt.state.extension_open.as_deref() == Some("game"));
         assert!(texts(&rt).iter().any(|t| t == "Test game"), "its name is the page's title");
+    }
+
+    #[test]
+    fn an_extensions_actions_open_their_playbooks_run_forms_for_the_roles_they_name() {
+        use ygg_core::device::Role;
+        use ygg_core::extension::Action;
+        let field = |name: &str, label: &str| ygg_ipc::PlaybookField {
+            name: name.into(),
+            label: label.into(),
+            help: String::new(),
+            kind: String::new(),
+            required: true,
+            choices: vec![],
+            show_if: None,
+        };
+        let playbook = |file: &str, title: &str, fields| PlaybookInfo {
+            path: format!("/ext/game/playbooks/{file}").into(),
+            title: Some(title.into()),
+            fields,
+            asks_password: false,
+            vars_help: vec![],
+            builtin: true,
+            extension: Some("Test game".into()),
+        };
+        let with_actions = |role| {
+            let (mut s, rx) = game_state(role);
+            s.extension_pages[0].manifest.actions = vec![
+                Action { label: "Say".into(), playbook: "say.yaml".into(), role: Role::Operator },
+                Action { label: "Console".into(), playbook: "console.yaml".into(), role: Role::Admin },
+            ];
+            s.playbooks = vec![playbook("say.yaml", "Say something", vec![field("message", "Message")]), playbook("console.yaml", "Console", vec![field("command", "Command")])];
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            (rt, rx)
+        };
+        // Viewers get no buttons, operators those for operators, admins all.
+        for (role, say, console) in [(Role::Viewer, false, false), (Role::Operator, true, false), (Role::Admin, true, true)] {
+            let (rt, _rx) = with_actions(role);
+            assert_eq!((rt.find("extension-action-0").is_some(), rt.find("extension-action-1").is_some()), (say, console), "{role:?}");
+        }
+
+        // A button opens its playbook's run form, for the host the page shows.
+        let (mut rt, rx) = with_actions(Role::Operator);
+        click(&mut rt, "extension-action-0");
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Say"), "titled by the action");
+        assert_eq!(rt.state.form.limit.text, "192.0.2.10");
+        click(&mut rt, "ext-action-run");
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Message is needed to run this."), "{:?}", texts(&rt));
+        type_into(&mut rt, "field-message", "hello");
+        click(&mut rt, "ext-action-run");
+        settle(&mut rt);
+        let start = rx.try_iter().find_map(|c| if let Cmd::Start(start) = c { Some(start) } else { None }).expect("a run");
+        assert!(matches!(&start.kind, RunKind::Playbook { path } if path == std::path::Path::new("/ext/game/playbooks/say.yaml")), "{:?}", start.kind);
+        assert_eq!((start.options.limit.as_deref(), start.options.extra_vars.as_slice()), (Some("192.0.2.10"), [r#"{"message":"hello"}"#.to_owned()].as_slice()));
+        assert!(rt.state.extension_action.is_none(), "the form closes once the run is asked for");
+
+        // Its playbooks can be picked in a schedule.
+        rt.update(|s, _| {
+            s.me.1 = Role::Admin;
+            s.page = Page::Schedules;
+        });
+        settle(&mut rt);
+        click(&mut rt, "new-schedule");
+        settle(&mut rt);
+        assert!(rt.find("step-say").is_some() && rt.find("step-console").is_some());
     }
 
     #[test]

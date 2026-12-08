@@ -1,26 +1,28 @@
 //! An extension's page (ADR 0010), drawn from its manifest: the latest
 //! readings of its probes from one of its hosts, as tiles, details, notices
-//! and tables, and their history as charts. Admins also get Settings: its
+//! and tables, and their history as charts; and its actions, buttons that open
+//! their playbooks' run forms for that host. Admins also get Settings: its
 //! hosts and its settings' values, with suggestions from its probes and from
 //! scans. Everything a host sent is shown as plain text.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::path::Path;
 
 use rune::{El, Icon, ScrollSpec, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, Kit, RadioGroup, RadioItem, Select, SelectAppearance, TextInput};
 use serde_json::Value;
 use ygg_core::Host;
-use ygg_core::extension::{Column, ExtensionSettings, Setting, Tile, Widget, chart_step, split};
+use ygg_core::extension::{Action, Column, ExtensionSettings, Setting, Tile, Widget, chart_step, split};
 use ygg_core::health::{long_duration, now_unix};
 use ygg_core::probe::Reading;
-use ygg_ipc::{ExtensionInfo, ExtensionPage, Suggestions};
+use ygg_ipc::{ExtensionInfo, ExtensionPage, PlaybookInfo, Suggestions};
 
 use crate::data::Cmd;
 use crate::hosts::short_name;
 use crate::overview::{Line, line_chart};
-use crate::{Page, PageView, State, banner, field, section, theme};
+use crate::{Page, PageView, RunForm, State, banner, field, section, theme};
 
 /// For an extension without an icon of its own: a puzzle piece.
 pub static PLAIN: Icon = Icon {
@@ -209,6 +211,9 @@ pub fn view(s: &State, k: &Kit) -> PageView {
         return PageView { main: scrolled(body), actions, inspector: None, overlays };
     };
     body = body.child(host_line(s, k, &hosts, host, &mut overlays));
+    if let Some(buttons) = action_buttons(s, k, page) {
+        body = body.child(buttons);
+    }
     // Why a reading failed comes first: the figures below it say "Failed".
     for r in mine.iter().filter(|r| r.error.is_some()) {
         let ago = long_duration(now_unix().saturating_sub(r.at));
@@ -257,6 +262,43 @@ fn host_line(s: &State, k: &Kit, hosts: &[&Host], host: &Host, overlays: &mut Ve
             })
             .build(k, overlays),
     )
+}
+
+/// The playbook an action runs: its file in the extension's `playbooks` folder.
+fn action_playbook<'a>(s: &'a State, page: &ExtensionPage, a: &Action) -> Option<&'a PlaybookInfo> {
+    let tail = Path::new(&page.info.id).join("playbooks").join(&a.playbook);
+    s.playbooks.iter().find(|p| p.extension.is_some() && p.path.ends_with(&tail))
+}
+
+/// Its actions this window's role may use: a button each, which opens its
+/// playbook's run form for the host shown.
+fn action_buttons(s: &State, k: &Kit, page: &ExtensionPage) -> Option<El> {
+    let mut out = row().key("extension-actions").w_full().gap(8.0).flex_wrap();
+    let mut any = false;
+    for (i, a) in page.manifest.actions.iter().enumerate().filter(|(_, a)| s.me.1 >= a.role && action_playbook(s, page, a).is_some()) {
+        out = out.child(
+            Button::new(a.label.clone())
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| open_action(s, i))
+                .build(k)
+                .key(format!("extension-action-{i}")),
+        );
+        any = true;
+    }
+    any.then_some(out)
+}
+
+/// Opens the run form of the open page's action `i`, empty but for the host:
+/// the one the page shows.
+pub fn open_action(s: &mut State, i: usize) {
+    let Some(page) = open_page(s) else { return };
+    let hosts = page_hosts(s, page);
+    let (Some(host), Some(a)) = (shown_host(s, &hosts), page.manifest.actions.get(i)) else { return };
+    let Some(p) = action_playbook(s, page, a) else { return };
+    let (limit, label, path, asks) = (host.ip.to_string(), a.label.clone(), p.path.clone(), p.asks_password);
+    s.form = RunForm { limit: TextEdit::new(limit), ask_pass: asks, ..RunForm::default() };
+    s.extension_action = Some((label, path));
 }
 
 /// One part of the page, as it stands on one host; `None` when it shows nothing.
@@ -474,6 +516,53 @@ fn save(s: &mut State) {
 }
 
 pub fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    action_dialog(s, k, layer);
+    settings_dialog(s, k, layer);
+}
+
+/// An action's run form: its playbook's, as on the Playbooks page.
+fn action_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some((label, path)) = &s.extension_action else { return };
+    let Some(p) = s.playbooks.iter().find(|p| &p.path == path) else { return };
+    // Its lists open above the dialog.
+    let mut lists = Vec::new();
+    let form = crate::playbooks::fields(col().w_full().gap(14.0), s, k, p, &mut lists);
+    let path = path.clone();
+    let buttons = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| s.extension_action = None)
+                .build(k)
+                .key("ext-action-cancel"),
+        )
+        .child(
+            Button::new("Run")
+                .variant(ButtonVariant::Contrast)
+                .on_press(move |s: &mut State| {
+                    crate::playbooks::run(s, path.clone());
+                    if s.form.error.is_none() {
+                        s.extension_action = None;
+                    }
+                })
+                .build(k)
+                .key("ext-action-run"),
+        );
+    let body = col()
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(14.0)
+        .child(col().key("ext-action-fields").w_full().max_h(480.0).scroll(ScrollSpec { stick_bottom: false }).child(form))
+        .child(buttons);
+    Dialog::new("ext-action", label.clone()).open(true).fit().width(560.0).on_close(|s: &mut State| s.extension_action = None).child(body).build(k, layer);
+    layer.extend(lists);
+}
+
+fn settings_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(f) = &s.extension_settings else { return };
     let suggested = f.suggestions.as_ref().and_then(|r| r.as_ref().ok());
     let mut scroll = col()

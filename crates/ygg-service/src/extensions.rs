@@ -22,7 +22,7 @@ use ygg_core::device::Role;
 use ygg_core::extension::{CHART_DAYS, ExtensionSettings, FORMAT, MANIFEST, Manifest, SETTINGS_SETTING, Widget, chart_lines, chart_step, split, valid_name};
 use ygg_core::health::now_unix;
 use ygg_core::probe::SCHEDULES_SETTING;
-use ygg_ipc::{ChartLine, ExtensionInfo, ExtensionPage, HostSuggestion, PlaybookInfo, ProbeDetail, ProbeSource, Suggestions, ValueSuggestion};
+use ygg_ipc::{Access, ChartLine, ExtensionInfo, ExtensionPage, HostSuggestion, PlaybookInfo, ProbeDetail, ProbeSource, Suggestions, ValueSuggestion};
 use ygg_store::Store;
 
 use crate::{State, playbooks, probes};
@@ -65,6 +65,24 @@ pub fn playbooks(root: &Path) -> Vec<PlaybookInfo> {
 /// The playbooks folders of the extensions that load: their playbooks can be read.
 pub fn playbook_dirs(root: &Path) -> Vec<PathBuf> {
     all(root).into_iter().filter(|e| e.info.problem.is_none()).map(|e| root.join(&e.info.id).join("playbooks")).collect()
+}
+
+/// Who may run a playbook: an extension's needs the least role of the actions
+/// that run it (an operator's when none does), and one in the extensions
+/// folder that isn't a playbook of an extension that loads isn't run at all.
+/// Anything else is any playbook's.
+pub fn run_access(root: &Path, path: &Path) -> Result<Access> {
+    let (Ok(inside), Ok(path)) = (root.canonicalize(), path.canonicalize()) else { return Ok(Access::Operate) };
+    let Some(id) = path.strip_prefix(&inside).ok().and_then(|p| p.components().next()).and_then(|c| c.as_os_str().to_str()) else {
+        return Ok(Access::Operate);
+    };
+    let extension = find(root, id).filter(|e| e.playbooks.iter().any(|p| p.path.canonicalize().is_ok_and(|p| p == path)));
+    let Some(Extension { manifest: Some(manifest), .. }) = extension else {
+        bail!("{} isn't a playbook of an extension that loads: `yggdrasil extensions` lists them", path.display());
+    };
+    let file = path.file_name().and_then(|f| f.to_str());
+    let least = manifest.actions.iter().filter(|a| Some(a.playbook.as_str()) == file).map(|a| a.role).min().unwrap_or(Role::Operator);
+    Ok(if least == Role::Admin { Access::Admin } else { Access::Operate })
 }
 
 /// The extension with this id, when it loads.

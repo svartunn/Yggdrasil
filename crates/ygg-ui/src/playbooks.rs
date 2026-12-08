@@ -808,7 +808,6 @@ fn form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(p) = selected(s) else {
         return card.child(text("Pick a playbook to run it.").font(k.ty.ui).color(theme::muted()));
     };
-    let f = &s.form;
     // A viewer sees which playbook it is, and nothing to run it with.
     if !s.can_operate() {
         return card
@@ -844,8 +843,15 @@ fn form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             );
         }
     }
+    fields(card.child(head), s, k, p, layer)
+}
+
+/// The run form for `p` (on the Playbooks page, and an extension's action):
+/// where it runs, its own fields, extra variables, the switches and the
+/// passwords asked for, and why Run didn't start.
+pub fn fields(card: El, s: &State, k: &Kit, p: &PlaybookInfo, layer: &mut Vec<El>) -> El {
+    let f = &s.form;
     let mut card = card
-        .child(head)
         .child(labeled(
             k,
             "Limit to",
@@ -1014,7 +1020,7 @@ fn form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     card
 }
 
-fn run(s: &mut State, path: std::path::PathBuf) {
+pub fn run(s: &mut State, path: std::path::PathBuf) {
     // The playbook's own fields, as one JSON `-e` (so values need no quoting).
     // Hidden ones (their `show_if` isn't met) are neither checked nor sent.
     let fields = s.playbooks.iter().find(|p| p.path == path).map(|p| p.fields.clone()).unwrap_or_default();

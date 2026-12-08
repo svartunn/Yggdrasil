@@ -134,7 +134,14 @@ yggdrasil extensions                                 # every extension, loaded o
   edited or deleted: change the extension and add it again.
 - **Its playbooks** are listed on the Playbooks page, read-only, their file name
   followed by the extension's name (`say.yaml (Minecraft extension)`). They run
-  like any other playbook.
+  like any other playbook: on Runs with their logs, and in schedules (admins
+  make those).
+- **Its actions**, buttons on its page for those whose role allows them. Each
+  opens its playbook's run form (the playbook's own `yggdrasil_form`, as on the
+  Playbooks page) for the host the page shows, and starts an ordinary run. The
+  service holds every run of that playbook to the action's role, wherever it's
+  started from (the Playbooks page, a retry), so an admin's action stays an
+  admin's. Nothing of an extension that doesn't load runs, for anyone.
 
 ## Its hosts and settings
 

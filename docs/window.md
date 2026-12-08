@@ -316,6 +316,11 @@ Every value a host sent is shown as plain text: a list as its items ("alex,
 robin, sam", or "None"), true and false as Yes and No, numbers to two decimals
 at most. With no hosts yet, the page says to pick them in Settings.
 
+**Its actions** are buttons under the host line, each shown only to the roles
+its manifest allows. One opens its playbook's run form in a dialog titled by
+the action ("Say"), the same form as on the Playbooks page, with Limit to set to
+the host the page shows; Run starts an ordinary run and opens it on Runs.
+
 **Settings** (admins) sets its hosts and its settings' values
 (`SetExtensionSettings`): the groups and hosts its probes read, as on the
 Schedules page, those whose latest scan found a port its manifest lists marked

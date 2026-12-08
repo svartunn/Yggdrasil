@@ -134,7 +134,7 @@ async fn fire_inner(state: &Arc<State>, id: ScheduleId) -> Result<()> {
             become_password: None,
             retry_of: None,
         };
-        let run_id = runner::start_as(state, start, Some(id), None).await?;
+        let run_id = runner::start_as(state, start, Some(id), &crate::server::Peer::Local).await?;
         record.last_runs.push(run_id);
         save(state, &record).await?;
 
