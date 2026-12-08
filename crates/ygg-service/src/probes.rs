@@ -31,6 +31,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use ygg_core::Host;
 use ygg_core::health::{classify_ssh_error, now_unix, short_duration};
+use ygg_core::history::{KEEP_HOURLY_SECS, KEEP_SECS};
 use ygg_core::probe::{EVERY_RANGE, LastRound, MAX_OUTPUT, ProbeSchedule, Reading, SCHEDULES_SETTING, parse_duration};
 use ygg_core::schedule::SystemJob;
 use ygg_ipc::{ProbeDetail, ProbeInfo, ProbeSource};
@@ -425,8 +426,21 @@ async fn round(state: &Arc<State>, probe: ProbeDetail, targets: Vec<Host>) -> Re
     }
     readings.sort_by_key(|r| r.ip);
     let (store, kept) = (state.store.clone(), readings.clone());
-    tokio::task::spawn_blocking(move || store.replace_readings(&id, &kept)).await??;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        store.replace_readings(&id, &kept)?;
+        // History as health keeps it: every reading 30 days, then hourly for a year.
+        let now = now_unix();
+        store.roll_up_probe_history(&id, now.saturating_sub(KEEP_SECS), now.saturating_sub(KEEP_HOURLY_SECS))?;
+        Ok(())
+    })
+    .await??;
     Ok(readings)
+}
+
+/// One of a probe's values on its hosts since `since`.
+pub async fn history(state: &State, id: &str, value: &str, since: u64) -> Result<Vec<ygg_core::probe::Point>> {
+    let (store, id, value) = (state.store.clone(), id.to_owned(), value.to_owned());
+    Ok(tokio::task::spawn_blocking(move || store.probe_history(&id, &value, since)).await??)
 }
 
 /// One of your probes (not a built-in), or why not.

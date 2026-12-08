@@ -5,6 +5,7 @@
 //! redb allows one process to open the file at a time; once the service exists,
 //! it owns the database and everything else talks to the service.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -15,7 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use ygg_core::abom::{Abom, AbomSummary};
 use ygg_core::health::HostHealth;
-use ygg_core::probe::Reading;
+use ygg_core::probe::{Point, Reading, Sum};
 use ygg_core::run::{RunEvent, RunId, RunRecord, RunStatus};
 use ygg_core::schedule::{Schedule, ScheduleId};
 use ygg_core::{Group, Host};
@@ -50,6 +51,10 @@ const VULNS: TableDefinition<&str, &[u8]> = TableDefinition::new("vulns");
 const OSV: TableDefinition<&str, &[u8]> = TableDefinition::new("osv");
 /// (probe, ip) → `Reading` JSON: each probe's latest reading from each of its hosts.
 const PROBE_READINGS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("probe_readings");
+/// (probe, at, ip) → `{name: number}`: every reading's numbers, kept 30 days.
+const PROBE_HISTORY: TableDefinition<(&str, u64, &str), &[u8]> = TableDefinition::new("probe_history");
+/// (probe, hour start, ip) → `{name: Sum}`: older readings, one per host per hour, kept a year.
+const PROBE_HOURLY: TableDefinition<(&str, u64, &str), &[u8]> = TableDefinition::new("probe_hourly");
 
 /// Bump when stored data needs migrating; `open` runs migrations up to this.
 /// Kept under `schema` in `meta`. (Builds before the first release numbered it
@@ -137,8 +142,10 @@ impl Store {
             tx.open_table(OSV)?;
             tx.open_table(HEALTH_HISTORY)?;
             tx.open_table(HEALTH_HOURLY)?;
-            // v2: probes' readings.
+            // v2: probes' readings and their history.
             tx.open_table(PROBE_READINGS)?;
+            tx.open_table(PROBE_HISTORY)?;
+            tx.open_table(PROBE_HOURLY)?;
             meta.remove("schema_version")?;
             meta.insert("schema", SCHEMA_VERSION)?;
         }
@@ -205,6 +212,8 @@ impl Store {
         tx.open_table(HEALTH_HISTORY)?.retain(|(_, k), _| k != key.as_str())?;
         tx.open_table(HEALTH_HOURLY)?.retain(|(_, k), _| k != key.as_str())?;
         tx.open_table(PROBE_READINGS)?.retain(|(_, k), _| k != key.as_str())?;
+        tx.open_table(PROBE_HISTORY)?.retain(|(_, _, k), _| k != key.as_str())?;
+        tx.open_table(PROBE_HOURLY)?.retain(|(_, _, k), _| k != key.as_str())?;
         tx.commit()?;
         self.delete(ABOM, &ip.to_string())?;
         self.delete(VULNS, &ip.to_string())?;
@@ -213,20 +222,89 @@ impl Store {
 
     // ---- probes ----
 
-    /// A probe's round: its readings take the place of every earlier one, so
-    /// hosts it no longer runs on drop out.
+    /// A probe's round: its readings take the place of every earlier one (so
+    /// hosts it no longer runs on drop out), and their numbers join its history.
     pub fn replace_readings(&self, probe: &str, readings: &[Reading]) -> Result<()> {
         let tx = self.db.begin_write()?;
         {
-            let mut t = tx.open_table(PROBE_READINGS)?;
-            t.retain(|(p, _), _| p != probe)?;
+            let mut latest = tx.open_table(PROBE_READINGS)?;
+            let mut history = tx.open_table(PROBE_HISTORY)?;
+            latest.retain(|(p, _), _| p != probe)?;
             for r in readings {
+                let ip = r.ip.to_string();
                 let bytes = serde_json::to_vec(r).expect("domain types always serialize");
-                t.insert((probe, r.ip.to_string().as_str()), bytes.as_slice())?;
+                latest.insert((probe, ip.as_str()), bytes.as_slice())?;
+                let numbers = r.values.as_ref().map(ygg_core::probe::numbers).unwrap_or_default();
+                if !numbers.is_empty() {
+                    let bytes = serde_json::to_vec(&numbers).expect("numbers always serialize");
+                    history.insert((probe, r.at, ip.as_str()), bytes.as_slice())?;
+                }
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// A probe's history: numbers from before `before` become one sum per host
+    /// per hour, and hours before `hourly_before` go (ADR 0004's spans).
+    pub fn roll_up_probe_history(&self, probe: &str, before: u64, hourly_before: u64) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut raw = tx.open_table(PROBE_HISTORY)?;
+            let mut hours: BTreeMap<(u64, String), BTreeMap<String, Sum>> = Default::default();
+            for row in raw.range((probe, 0, "")..(probe, before, ""))? {
+                let (k, v) = row?;
+                let (_, at, ip) = k.value();
+                let Ok(numbers) = serde_json::from_slice::<BTreeMap<String, f64>>(v.value()) else { continue };
+                let hour = hours.entry((at / 3600 * 3600, ip.to_owned())).or_default();
+                for (name, n) in numbers {
+                    let s = hour.entry(name).or_default();
+                    s.sum += n;
+                    s.count += 1;
+                }
+            }
+            let mut hourly = tx.open_table(PROBE_HOURLY)?;
+            for ((at, ip), sums) in hours {
+                let key = (probe, at, ip.as_str());
+                let mut merged: BTreeMap<String, Sum> = hourly.get(key)?.and_then(|v| serde_json::from_slice(v.value()).ok()).unwrap_or_default();
+                for (name, s) in sums {
+                    let m = merged.entry(name).or_default();
+                    m.sum += s.sum;
+                    m.count += s.count;
+                }
+                let bytes = serde_json::to_vec(&merged).expect("sums always serialize");
+                hourly.insert(key, bytes.as_slice())?;
+            }
+            raw.retain_in((probe, 0, "")..(probe, before, ""), |_, _| false)?;
+            hourly.retain_in((probe, 0, "")..(probe, hourly_before, ""), |_, _| false)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One of a probe's values since `since`, by time: hourly averages for the
+    /// older part, then each reading's number.
+    pub fn probe_history(&self, probe: &str, value: &str, since: u64) -> Result<Vec<Point>> {
+        let tx = self.db.begin_read()?;
+        let mut points = Vec::new();
+        for row in tx.open_table(PROBE_HOURLY)?.range((probe, since / 3600 * 3600, "")..=(probe, u64::MAX, "\u{10FFFF}"))? {
+            let (k, v) = row?;
+            let (_, at, ip) = k.value();
+            let sums: BTreeMap<String, Sum> = decode(PROBE_HOURLY.name(), ip, v.value())?;
+            if let (Some(s), Ok(ip)) = (sums.get(value).filter(|s| s.count > 0), ip.parse()) {
+                points.push(Point { at, ip, value: s.sum / f64::from(s.count) });
+            }
+        }
+        for row in tx.open_table(PROBE_HISTORY)?.range((probe, since, "")..=(probe, u64::MAX, "\u{10FFFF}"))? {
+            let (k, v) = row?;
+            let (_, at, ip) = k.value();
+            let numbers: BTreeMap<String, f64> = decode(PROBE_HISTORY.name(), ip, v.value())?;
+            if let (Some(n), Ok(ip)) = (numbers.get(value), ip.parse()) {
+                points.push(Point { at, ip, value: *n });
+            }
+        }
+        points.sort_by_key(|p| (p.at, p.ip));
+        Ok(points)
     }
 
     /// A probe's latest reading from each host, by host.

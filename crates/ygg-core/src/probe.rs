@@ -1,6 +1,6 @@
 //! Probes (ADR 0011): what one reports, and where it runs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -86,4 +86,27 @@ pub struct Reading {
     /// Why it didn't answer, when it didn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// The numbers in a reading's values, which are all its history keeps:
+/// top-level JSON numbers only (text, lists and nested objects stay in the
+/// latest reading).
+pub fn numbers(values: &serde_json::Map<String, serde_json::Value>) -> BTreeMap<String, f64> {
+    values.iter().filter_map(|(name, v)| v.as_f64().map(|n| (name.clone(), n))).collect()
+}
+
+/// One value on one host over one hour, summed so it can be averaged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sum {
+    pub sum: f64,
+    pub count: u32,
+}
+
+/// A point on a value's history: one reading's number, or (past 30 days) an
+/// hour's average, at the start of the hour.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub at: u64,
+    pub ip: IpAddr,
+    pub value: f64,
 }

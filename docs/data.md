@@ -17,7 +17,9 @@ One redb file; values are JSON.
 | `abom` | IP | Latest `Abom` per host: system, packages, ports, SSH, firewall, kernels, certificates, Docker | ABOM scanner |
 | `vulns` | IP | Latest `HostVulns` per host (and `::` for Yggdrasil) | vulnerability check |
 | `osv` | OSV id | OSV.dev records already fetched | vulnerability check |
-| `probe_readings` | (probe, IP) | Each probe's latest `Reading` from each of its hosts: when, how long it took, and its values or why it failed | a probe's round (Check now) |
+| `probe_readings` | (probe, IP) | Each probe's latest `Reading` from each of its hosts: when, how long it took, and its values or why it failed | a probe's round |
+| `probe_history` | (probe, at, IP) | Every reading's numbers (`{name: number}`), kept 30 days | a probe's round, alongside `probe_readings` |
+| `probe_hourly` | (probe, hour start, IP) | Older numbers, one `{name: {sum, count}}` per host per hour, kept a year | rolled up after each of the probe's rounds |
 | `settings` | name | Playbook folders, setup defaults, built-in job timings, **accepted risks** (`accepted_risks`), etc. | CLI `playbook dirs`, `setup`, `accept`; Schedules page |
 | `meta` | name | Schema version, id counters | store |
 
@@ -258,8 +260,8 @@ Sums and counts, not averages, so two parts of one hour add up exactly. 13 hosts
 24 hours × 365 days ≈ 114,000 rows.
 
 **`meta`**, key = name → number: `schema` (2), `next_run_id`,
-`next_schedule_id`. Schema 2 added `probe_readings`; opening a schema 1
-database adds it. Builds before the first release numbered the schema 1–8
+`next_schedule_id`. Schema 2 added `probe_readings`, `probe_history` and
+`probe_hourly`; opening a schema 1 database adds them. Builds before the first release numbered the schema 1–8
 under `schema_version`; those databases only ever had fewer tables, so opening
 one adds what's missing and makes it the current schema.
 
@@ -269,7 +271,12 @@ one adds what's missing and makes it the current schema.
 answered, and `error` why not when it didn't (it exited with a code, took longer
 than its time limit, printed something other than one JSON object, or more than
 64 KB). A round replaces every earlier reading of that probe, so hosts it no
-longer runs on drop out; removing a host removes its readings.
+longer runs on drop out; removing a host removes its readings and their
+history. History keeps only a reading's top-level numbers (text, lists and
+nested objects stay in the latest reading), as health history does: every one
+for 30 days, then one sum and count per host per hour for a year
+([ADR 0004](adr/0004-health-history-retention.md)), so an hour's average is its
+sum over its count.
 
 **What playbooks send in** (JSON on stdin; the service fills in the time):
 

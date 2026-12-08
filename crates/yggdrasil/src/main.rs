@@ -207,7 +207,8 @@ enum Command {
     #[command(after_help = "Examples:\n  \
         yggdrasil probes                 every probe: the built-ins, then yours\n  \
         yggdrasil probes show health     the health check's script\n  \
-        yggdrasil probes check disk-temp run it on its hosts now")]
+        yggdrasil probes check disk-temp run it on its hosts now\n  \
+        yggdrasil probes history disk-temp sda --days 30")]
     Probes {
         #[command(subcommand)]
         cmd: Option<ProbesCmd>,
@@ -640,6 +641,16 @@ enum ProbesCmd {
     Check {
         /// Its name in the list
         name: String,
+    },
+    /// One of a probe's numbers over time, on each of its hosts
+    History {
+        /// Its name in the list
+        name: String,
+        /// The value: one of the names in what it prints (`temp` in `{"temp": 31}`)
+        value: String,
+        /// How many days back
+        #[arg(long, default_value_t = 7)]
+        days: u64,
     },
 }
 
@@ -1674,6 +1685,16 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
         ProbesCmd::Check { name } => {
             let readings = client.check_probe(name)?;
             print_readings(&readings)?;
+        }
+        ProbesCmd::History { name, value, days } => {
+            let since = ygg_core::health::now_unix().saturating_sub(days.saturating_mul(86_400));
+            let points = client.probe_history(name.clone(), value.clone(), since)?;
+            if points.is_empty() {
+                out!("No {value} from {name} in the last {days} days.");
+            }
+            for p in &points {
+                out!("{}  {:<15}  {}", ygg_core::schedule::local_time(p.at), p.ip, p.value);
+            }
         }
     }
     Ok(())

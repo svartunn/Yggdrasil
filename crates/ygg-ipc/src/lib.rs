@@ -408,6 +408,8 @@ pub enum Request {
     Probe { id: String },
     /// Run one of your probes on its hosts now; answered with the readings.
     CheckProbe { id: String },
+    /// One of a probe's values on its hosts since `since` (Unix seconds).
+    ProbeHistory { id: String, value: String, since: u64 },
     /// Where one of your probes runs.
     SetProbeSchedule { id: String, schedule: ygg_core::probe::ProbeSchedule },
     PlaybookDirs,
@@ -578,6 +580,7 @@ impl Request {
             | Request::Playbooks
             | Request::Probes
             | Request::Probe { .. }
+            | Request::ProbeHistory { .. }
             | Request::PlaybookDirs
             | Request::AppStatus
             | Request::Schedules
@@ -682,6 +685,7 @@ pub enum Response {
     Probes(Vec<ProbeInfo>),
     Probe(Option<Box<ProbeDetail>>),
     Readings(Vec<ygg_core::probe::Reading>),
+    ProbeHistory(Vec<ygg_core::probe::Point>),
     PlaybookDirs(Vec<std::path::PathBuf>),
     AppStatus(Box<AppStatus>),
     Schedules(Vec<ScheduleView>),
@@ -1097,6 +1101,13 @@ impl Client {
     pub fn check_probe(&mut self, id: String) -> Result<Vec<ygg_core::probe::Reading>> {
         match self.call(Request::CheckProbe { id })? {
             Response::Readings(r) => Ok(r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn probe_history(&mut self, id: String, value: String, since: u64) -> Result<Vec<ygg_core::probe::Point>> {
+        match self.call(Request::ProbeHistory { id, value, since })? {
+            Response::ProbeHistory(p) => Ok(p),
             other => Err(unexpected(other)),
         }
     }

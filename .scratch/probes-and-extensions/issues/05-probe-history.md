@@ -6,10 +6,14 @@ Part of the probes and extensions spec (`../spec.md`).
 
 **Blocked by:** 04 (Probes on their own schedule)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Numbers from readings are kept; strings, lists and nested objects aren't.
-- [ ] Readings older than 30 days are rolled into hourly summaries, kept for a year.
-- [ ] The history request and the command line return a value's history over a span.
-- [ ] The data reference describes the history.
-- [ ] Tests at seam 1, including the roll-up.
+- [x] Numbers from readings are kept; strings, lists and nested objects aren't.
+- [x] Readings older than 30 days are rolled into hourly summaries, kept for a year.
+- [x] The history request and the command line return a value's history over a span.
+- [x] The data reference describes the history.
+- [x] Tests at seam 1, including the roll-up.
+
+## Comments
+
+- 2026-12-07: Done on branch `probes-and-extensions`. History lives in `probe_history` (every reading's top-level numbers, 30 days) and `probe_hourly` (a sum and count per value per host per hour, a year), both keyed by the probe first, so each probe's history is one range. They joined schema 2, since no schema 2 database was ever released. A probe's history is rolled up after each of its rounds. `ProbeHistory {id, value, since}` and `yggdrasil probes history <name> <value> [--days]`.

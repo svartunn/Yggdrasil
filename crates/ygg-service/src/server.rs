@@ -433,6 +433,7 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
             Request::Probes => Response::Probes(crate::probes::list(state).await?),
             Request::Probe { id } => Response::Probe(crate::probes::show(state, &id).await?.map(Box::new)),
             Request::CheckProbe { id } => Response::Readings(crate::probes::check(state, &id).await?),
+            Request::ProbeHistory { id, value, since } => Response::ProbeHistory(crate::probes::history(state, &id, &value, since).await?),
             Request::SetProbeSchedule { id, schedule } => {
                 crate::probes::set_schedule(state, &id, schedule).await?;
                 Response::Done
@@ -1133,6 +1134,56 @@ mod tests {
         let list = probe_list(c.ask(Request::Probes).await);
         let up = list.iter().find(|p| p.id == "up").unwrap();
         assert_eq!(up.last_round.map(|r| (r.answered, r.of)), Some((1, 1)));
+    }
+
+    fn history(r: Option<Response>) -> Vec<ygg_core::probe::Point> {
+        match r {
+            Some(Response::ProbeHistory(points)) => points,
+            other => panic!("expected history, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_readings_numbers_become_history() {
+        let (_tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let mut c = Conn::open(&socket).await;
+        let body = "echo '{\"temp\": 31.5, \"model\": \"WD\", \"disks\": [1, 2], \"smart\": {\"ok\": 1}}'\n";
+        probe_on(&mut c, &state, "disk.sh", &probe_file("Disk", "Its temperature.", body), &["192.0.2.10"]).await;
+        readings(c.ask(Request::CheckProbe { id: "disk".into() }).await);
+        let ask = |value: &str| Request::ProbeHistory { id: "disk".into(), value: value.into(), since: 0 };
+        let temp = history(c.ask(ask("temp")).await);
+        assert_eq!(temp.iter().map(|p| (p.ip.to_string(), p.value)).collect::<Vec<_>>(), [("192.0.2.10".to_owned(), 31.5)]);
+        for kept_whole_only in ["model", "disks", "smart"] {
+            assert!(history(c.ask(ask(kept_whole_only)).await).is_empty(), "{kept_whole_only} isn't a number");
+        }
+        // Every role may look.
+        let (mut viewer, _) = Conn::device(&socket, VIEWER_KEY).await;
+        assert_eq!(history(viewer.ask(ask("temp")).await).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn old_readings_become_hourly_averages_then_go() {
+        use ygg_core::probe::Reading;
+        let (_tmp, socket, state) = service().await;
+        let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        state.store.put_host(&Host::new(ip)).unwrap();
+        let mut c = Conn::open(&socket).await;
+        probe_on(&mut c, &state, "load.sh", &probe_file("Load", "A number.", "echo '{\"n\": 30}'\n"), &["192.0.2.10"]).await;
+        let now = ygg_core::health::now_unix();
+        let hour = |days_ago: u64| (now - days_ago * 86_400) / 3600 * 3600;
+        let at = |t: u64, n: f64| Reading { probe: "load".into(), ip, at: t, took_ms: 1, values: Some(serde_json::json!({"n": n}).as_object().unwrap().clone()), error: None };
+        // Two in one hour 40 days ago, one 400 days ago: older than a year.
+        for r in [at(hour(400) + 60, 1.0), at(hour(40) + 60, 10.0), at(hour(40) + 120, 20.0)] {
+            state.store.replace_readings("load", &[r]).unwrap();
+        }
+        // A round now rolls up what's past 30 days and drops what's past a year.
+        readings(c.ask(Request::CheckProbe { id: "load".into() }).await);
+        let points = history(c.ask(Request::ProbeHistory { id: "load".into(), value: "n".into(), since: 0 }).await);
+        let got: Vec<(u64, f64)> = points.iter().map(|p| (p.at, p.value)).collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], (hour(40), 15.0), "the old hour, averaged");
+        assert_eq!(got[1].1, 30.0, "today's reading, as it was");
     }
 
     #[tokio::test]
