@@ -6,11 +6,15 @@ Part of the probes and extensions spec (`../spec.md`).
 
 **Blocked by:** 03 (Check now: a probe runs and reports)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Only admins can set the interval and on/off; the row and Schedules show them.
-- [ ] Probes run at their interval with nobody pressing Check now; off means no rounds.
-- [ ] A test shows a probe hanging past its time limit doesn't delay a health round, and a failing health round doesn't stop a probe's round.
-- [ ] A round never overlaps the same probe's previous round.
-- [ ] The row shows how many hosts answered in the last round, and when.
-- [ ] Tests at seams 1 and 2; the docs for the Schedules page are updated.
+- [x] Only admins can set the interval and on/off; the row and Schedules show them.
+- [x] Probes run at their interval with nobody pressing Check now; off means no rounds.
+- [x] A test shows a probe hanging past its time limit doesn't delay a health round, and a failing health round doesn't stop a probe's round.
+- [x] A round never overlaps the same probe's previous round.
+- [x] The row shows how many hosts answered in the last round, and when.
+- [x] Tests at seams 1 and 2; the docs for the Schedules page are updated.
+
+## Comments
+
+- 2026-12-07: Done on branch `probes-and-extensions`. The scheduler looks for due probes every 15 seconds; a probe is due when it has never run or its last reading came in at least its interval ago, so a "1m" probe runs every 60 to 75 seconds. A probe's schedule gained `every_secs` (none: its header's suggestion) and `off` (only Check now runs it). The last round shown on a row comes from its stored readings, so nothing new is kept. The isolation test holds the health round's lock while probes run, then runs a health round while a probe hangs.

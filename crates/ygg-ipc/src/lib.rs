@@ -241,6 +241,9 @@ pub struct ProbeInfo {
     /// Where it runs (yours; a built-in runs on every host, with its job).
     #[serde(default)]
     pub schedule: ygg_core::probe::ProbeSchedule,
+    /// How its last round went (yours; `None` before its first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_round: Option<ygg_core::probe::LastRound>,
     /// Why it can't be used (no header, a syntax error); `None` when it can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,

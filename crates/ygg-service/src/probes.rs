@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use ygg_core::Host;
 use ygg_core::health::{classify_ssh_error, now_unix, short_duration};
-use ygg_core::probe::{MAX_OUTPUT, ProbeSchedule, Reading, SCHEDULES_SETTING};
+use ygg_core::probe::{EVERY_RANGE, LastRound, MAX_OUTPUT, ProbeSchedule, Reading, SCHEDULES_SETTING, parse_duration};
 use ygg_core::schedule::SystemJob;
 use ygg_ipc::{ProbeDetail, ProbeInfo, ProbeSource};
 use ygg_store::Store;
@@ -41,6 +41,9 @@ use crate::reach::{Reach, Stopped};
 
 /// Hosts a round reads at once.
 const PARALLEL: usize = 8;
+
+/// How often the scheduler looks for probes that are due.
+const TICK: Duration = Duration::from_secs(15);
 
 /// The probe format this service reads (`yggdrasil_probe:`).
 pub const FORMAT: u32 = 1;
@@ -72,6 +75,7 @@ fn built_in() -> Vec<ProbeDetail> {
             interpreter: "sh".into(),
             problem: None,
             schedule: ProbeSchedule::default(),
+            last_round: None,
         },
         script: script.into(),
         readings: Vec::new(),
@@ -146,6 +150,7 @@ fn load(path: &Path, id: &str, interpreter: &str) -> ProbeDetail {
         interpreter: interpreter.into(),
         problem: None,
         schedule: ProbeSchedule::default(),
+        last_round: None,
     };
     let checked = header(&script, interpreter).and_then(|h| {
         info.name = h.name;
@@ -220,29 +225,16 @@ fn checked(raw: RawHeader, interpreter: &str) -> Result<Header, String> {
     if raw.name.trim().is_empty() {
         return Err("its header's name is empty".into());
     }
-    let every_secs = duration(&raw.every).filter(|s| (60..=86_400).contains(s)).ok_or_else(|| {
+    let every_secs = parse_duration(&raw.every).filter(|s| EVERY_RANGE.contains(s)).ok_or_else(|| {
         format!("its header's `every: {}` isn't a time between 1m and 24h (like 30s, 15m or 1h)", raw.every)
     })?;
-    let timeout_secs = duration(&raw.timeout).filter(|s| (1..=600).contains(s)).ok_or_else(|| {
+    let timeout_secs = parse_duration(&raw.timeout).filter(|s| (1..=600).contains(s)).ok_or_else(|| {
         format!("its header's `timeout: {}` isn't a time between 1s and 10m (like 20s)", raw.timeout)
     })?;
     if timeout_secs > every_secs {
         return Err(format!("its header's timeout ({}) is longer than how often it runs ({})", raw.timeout, raw.every));
     }
     Ok(Header { name: raw.name.trim().into(), about: raw.about.trim().into(), every_secs, timeout_secs })
-}
-
-/// `30s`, `15m`, `1h`: in seconds.
-fn duration(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
-    let n: u64 = number.parse().ok()?;
-    match unit {
-        "s" => Some(n),
-        "m" => n.checked_mul(60),
-        "h" => n.checked_mul(3600),
-        _ => None,
-    }
 }
 
 /// Syntax checks already done, by file and content: the list is asked for every
@@ -303,6 +295,9 @@ pub async fn list(state: &State) -> Result<Vec<ProbeInfo>> {
         let schedules = schedules(&store)?;
         for p in &mut list {
             p.schedule = schedules.get(&p.id).cloned().unwrap_or_default();
+            if p.source == ProbeSource::Yours {
+                p.last_round = LastRound::of(&store.readings(&p.id)?);
+            }
         }
         Ok(list)
     })
@@ -321,9 +316,17 @@ pub async fn show(state: &State, id: &str) -> Result<Option<ProbeDetail>> {
     .await?
 }
 
-/// Where one of your probes runs, from now on.
+/// Where and how often one of your probes runs, from now on.
 pub async fn set_schedule(state: &State, id: &str, schedule: ProbeSchedule) -> Result<()> {
     let probe = yours(state, id).await?;
+    if let Some(every) = schedule.every_secs {
+        if !EVERY_RANGE.contains(&every) {
+            bail!("how often it runs must be between 1 minute and 24 hours, not {}", short_duration(every));
+        }
+        if let Some(limit) = probe.info.timeout_secs.filter(|limit| *limit > every) {
+            bail!("it may take up to {} on a host, longer than every {}", short_duration(limit), short_duration(every));
+        }
+    }
     let (store, id) = (state.store.clone(), probe.info.id);
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut all = schedules(&store)?;
@@ -349,7 +352,62 @@ pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
     if targets.is_empty() {
         bail!("{} has no hosts yet: pick them on the Schedules page", info.name);
     }
-    let _round = Round::start(state, id).ok_or_else(|| anyhow!("a round of {} is already running", info.name))?;
+    round(state, probe, targets).await
+}
+
+/// The probes that are due at `now`, each in a round of its own: its hosts and
+/// timing set, it's on, it can run, and its last round was `every` ago (or it
+/// has never run). Answers each round's task without waiting for it.
+pub async fn tick(state: &Arc<State>, now: u64) -> Result<Vec<tokio::task::JoinHandle<()>>> {
+    let (dir, store) = (state.paths.probes.clone(), state.store.clone());
+    let due = tokio::task::spawn_blocking(move || -> Result<Vec<(ProbeDetail, Vec<Host>)>> {
+        let (schedules, hosts) = (schedules(&store)?, store.hosts()?);
+        let mut due = Vec::new();
+        for probe in files(&dir) {
+            let Some(schedule) = schedules.get(&probe.info.id).filter(|s| !s.off) else { continue };
+            let targets: Vec<Host> = schedule.members(&hosts).into_iter().cloned().collect();
+            if probe.info.problem.is_some() || targets.is_empty() {
+                continue;
+            }
+            let every = schedule.every_secs.or(probe.info.every_secs).unwrap_or(*EVERY_RANGE.start());
+            let last = store.readings(&probe.info.id)?.iter().map(|r| r.at).max();
+            if last.is_none_or(|t| now.saturating_sub(t) >= every) {
+                due.push((probe, targets));
+            }
+        }
+        Ok(due)
+    })
+    .await??;
+    Ok(due
+        .into_iter()
+        .map(|(probe, targets)| {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let id = probe.info.id.clone();
+                if let Err(e) = round(&state, probe, targets).await {
+                    tracing::debug!("probe {id}: {e:#}");
+                }
+            })
+        })
+        .collect())
+}
+
+/// The probe scheduler: on its own, apart from the health checks, so neither
+/// waits on the other.
+pub async fn run(state: Arc<State>) {
+    loop {
+        if let Err(e) = tick(&state, now_unix()).await {
+            tracing::warn!("looking for probes that are due: {e:#}");
+        }
+        tokio::time::sleep(TICK).await;
+    }
+}
+
+/// One round of a probe on `targets`: each at once (a few at a time), its
+/// readings taking the place of the earlier ones. Never two of one probe together.
+async fn round(state: &Arc<State>, probe: ProbeDetail, targets: Vec<Host>) -> Result<Vec<Reading>> {
+    let id = probe.info.id.clone();
+    let _round = Round::start(state, &id).ok_or_else(|| anyhow!("a round of {} is already running", probe.info.name))?;
 
     let limit = Arc::new(Semaphore::new(PARALLEL));
     let probe = Arc::new(probe);
@@ -366,7 +424,7 @@ pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
         readings.push(r?);
     }
     readings.sort_by_key(|r| r.ip);
-    let (store, id, kept) = (state.store.clone(), id.to_owned(), readings.clone());
+    let (store, kept) = (state.store.clone(), readings.clone());
     tokio::task::spawn_blocking(move || store.replace_readings(&id, &kept)).await??;
     Ok(readings)
 }

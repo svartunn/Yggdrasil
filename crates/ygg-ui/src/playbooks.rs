@@ -427,6 +427,13 @@ fn probe_row(s: &State, k: &Kit, p: &ProbeInfo) -> El {
     if p.on_runs {
         about = about.child(text("Recorded on Runs, with its log.").font(k.ty.ui).color(theme::muted()).key(format!("probe-{}-runs", p.id)));
     }
+    if p.source == ProbeSource::Yours {
+        let last = match p.last_round {
+            Some(r) => format!("{} of {} answered, {} ago.", r.answered, crate::theme::count(r.of as usize, "host", "hosts"), short_duration(now_unix().saturating_sub(r.at))),
+            None => "No rounds yet.".to_owned(),
+        };
+        about = about.child(text(last).font(k.ty.ui).color(theme::muted()).key(format!("probe-{}-last", p.id)));
+    }
     if let Some(problem) = &p.problem {
         about = about.child(
             text(format!("Can't run: {problem}"))
@@ -561,24 +568,12 @@ fn timing(s: &State, p: &ProbeInfo) -> String {
                 SystemJob::Vulns => format!("Built in, with the vulnerability check. {when}."),
             }
         }
-        (ProbeSource::Yours, None) => match p.every_secs {
-            Some(secs) => format!("Yours. Its header suggests every {}.", every(secs)),
-            None => "Yours.".into(),
-        },
+        (ProbeSource::Yours, None) if p.schedule.hosts.is_empty() && p.schedule.groups.is_empty() => {
+            "Yours. No hosts yet, so it doesn't run: pick them on the Schedules page.".into()
+        }
+        (ProbeSource::Yours, None) => format!("Yours. {}", crate::schedules::probe_timing(p)),
         (ProbeSource::BuiltIn, None) => "Built in.".into(),
     }
-}
-
-/// 900 → "15 minutes", 3600 → "hour", 90 → "90 seconds".
-fn every(secs: u64) -> String {
-    let (n, unit) = if secs.is_multiple_of(3600) {
-        (secs / 3600, "hour")
-    } else if secs.is_multiple_of(60) {
-        (secs / 60, "minute")
-    } else {
-        (secs, "second")
-    };
-    if n == 1 { unit.to_owned() } else { format!("{n} {unit}s") }
 }
 
 /// The playbook picked in the table.

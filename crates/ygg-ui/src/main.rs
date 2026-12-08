@@ -1622,6 +1622,7 @@ fn fixture(s: &mut State) {
         interpreter: "sh".into(),
         problem: None,
         schedule: Default::default(),
+        last_round: None,
     };
     s.probes = vec![
         probe("health", "Health check", "Whether each host answers, and its disks, memory, load and login.", ygg_ipc::ProbeSource::BuiltIn, Some(ygg_core::schedule::SystemJob::Health), None),
@@ -2133,6 +2134,7 @@ mod tests {
             interpreter: "sh".into(),
             problem: problem.map(Into::into),
             schedule: Default::default(),
+            last_round: None,
         }
     }
 
@@ -2211,6 +2213,54 @@ mod tests {
             assert_eq!(schedule.groups.into_iter().collect::<Vec<_>>(), ["lan"]);
             assert_eq!(schedule.hosts.into_iter().map(|ip| ip.to_string()).collect::<Vec<_>>(), ["192.0.2.11"]);
         }
+    }
+
+    #[test]
+    fn admins_set_how_often_a_probe_runs_and_turn_it_off() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Schedules;
+        s.me = (Some("laptop".into()), ygg_core::device::Role::Admin);
+        s.hosts = vec![Host::new("192.0.2.10".parse().unwrap())];
+        let mut probe = probe_info("disk-temp", ygg_ipc::ProbeSource::Yours, None, None);
+        probe.schedule.hosts.insert("192.0.2.10".parse().unwrap());
+        s.probes = vec![probe];
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let saved = |rx: &mpsc::Receiver<Cmd>| rx.try_iter().find_map(|c| if let Cmd::SaveProbeSchedule(_, schedule) = c { Some(schedule) } else { None });
+
+        click(&mut rt, "probe-onoff-disk-temp");
+        assert!(saved(&rx).is_some_and(|s| s.off && s.hosts.len() == 1), "the switch turns it off and keeps its hosts");
+
+        click(&mut rt, "probe-hosts-disk-temp");
+        settle(&mut rt);
+        rt.update(|s, _| s.probe_hosts_form.as_mut().unwrap().every = TextEdit::new("30s"));
+        settle(&mut rt);
+        assert!(rt.find("probe-every-error").is_some(), "30 seconds is too often");
+        click(&mut rt, "probe-hosts-save");
+        assert!(saved(&rx).is_none(), "nothing saved while it's wrong");
+        rt.update(|s, _| s.probe_hosts_form.as_mut().unwrap().every = TextEdit::new("5m"));
+        settle(&mut rt);
+        click(&mut rt, "probe-hosts-save");
+        assert_eq!(saved(&rx).map(|s| s.every_secs), Some(Some(300)));
+    }
+
+    #[test]
+    fn a_probes_row_says_how_its_last_round_went() {
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.page = Page::Playbooks;
+        let mut probe = probe_info("disk-temp", ygg_ipc::ProbeSource::Yours, None, None);
+        probe.last_round = Some(ygg_core::probe::LastRound { at: 1, answered: 12, of: 13 });
+        s.probes = vec![probe, probe_info("new", ygg_ipc::ProbeSource::Yours, None, None)];
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("probe-disk-temp-last").is_some());
+        assert!(rt.find("probe-new-last").is_some(), "\"No rounds yet\" for one that hasn't run");
     }
 
     #[test]

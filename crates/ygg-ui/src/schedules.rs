@@ -10,7 +10,7 @@ use rune::{El, ScrollSpec, TextEdit, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Switch, Table, TableColumn, TextInput};
 use ygg_core::health::{now_unix, short_duration};
 use ygg_core::schedule::{Schedule, ScheduleId, SystemJob, SystemTiming, describe, local_time, members, next_fire, unattended};
-use ygg_core::probe::ProbeSchedule;
+use ygg_core::probe::{EVERY_RANGE, ProbeSchedule, parse_duration};
 use ygg_ipc::{ProbeInfo, ProbeSource, ScheduleView};
 
 use crate::data::Cmd;
@@ -322,12 +322,71 @@ pub fn view(s: &State, k: &Kit) -> PageView {
     page
 }
 
-/// Picking where one of your probes runs.
+/// Picking where and how often one of your probes runs.
+#[derive(Clone)]
 pub struct ProbeHostsForm {
     pub id: String,
     pub name: String,
     pub hosts: BTreeSet<IpAddr>,
     pub groups: BTreeSet<String>,
+    /// How often, as typed (`5m`); empty: as its header suggests.
+    pub every: TextEdit,
+    pub off: bool,
+    /// What its header suggests, and the longest it may take on a host.
+    pub suggested: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+impl ProbeHostsForm {
+    fn of(p: &ProbeInfo) -> Self {
+        let s = &p.schedule;
+        ProbeHostsForm {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            hosts: s.hosts.clone(),
+            groups: s.groups.clone(),
+            every: TextEdit::new(s.every_secs.map(short_duration).unwrap_or_default()),
+            off: s.off,
+            suggested: p.every_secs,
+            limit: p.timeout_secs,
+        }
+    }
+
+    /// How often it'll run (`None`: as its header suggests), or what's wrong with what was typed.
+    fn every_secs(&self) -> Result<Option<u64>, String> {
+        let typed = self.every.text.trim();
+        if typed.is_empty() {
+            return Ok(None);
+        }
+        let secs = parse_duration(typed).filter(|s| EVERY_RANGE.contains(s)).ok_or("Between 1m and 24h, like 5m or 1h.")?;
+        match self.limit {
+            Some(limit) if limit > secs => Err(format!("It may take up to {} on a host, so at least that.", short_duration(limit))),
+            _ => Ok(Some(secs)),
+        }
+    }
+}
+
+/// 900 → "15 minutes", 3600 → "hour", 90 → "90 seconds".
+pub fn every_words(secs: u64) -> String {
+    let (n, unit) = if secs.is_multiple_of(3600) {
+        (secs / 3600, "hour")
+    } else if secs.is_multiple_of(60) {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    if n == 1 { unit.to_owned() } else { format!("{n} {unit}s") }
+}
+
+/// How often one of your probes runs, in words: "Every 15 minutes." or "Off."
+pub fn probe_timing(p: &ProbeInfo) -> String {
+    if p.schedule.off {
+        return "Off: it runs only with Check now.".into();
+    }
+    match p.schedule.every_secs.or(p.every_secs) {
+        Some(secs) => format!("Every {}.", every_words(secs)),
+        None => String::new(),
+    }
 }
 
 /// Where each of your probes runs (ADR 0011); admins pick its hosts. Built-in
@@ -354,18 +413,26 @@ fn probes_section(s: &State, k: &Kit) -> Option<El> {
                     .shrink()
                     .gap(3.0)
                     .child(text(p.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(text(probe_timing(p)).font(k.ty.ui).color(if p.schedule.off { theme::muted() } else { k.c.text_base }))
                     .child(text(where_it_runs(s, &p.schedule)).font(k.ty.ui).color(if none { theme::muted() } else { k.c.text_base }).wrap()),
             );
         if s.can_admin() {
-            let (id, name, schedule) = (p.id.clone(), p.name.clone(), p.schedule.clone());
-            r = r.child(
-                Button::new("Hosts…")
-                    .on_press(move |s: &mut State| {
-                        s.probe_hosts_form = Some(ProbeHostsForm { id: id.clone(), name: name.clone(), hosts: schedule.hosts.clone(), groups: schedule.groups.clone() });
-                    })
-                    .build(k)
-                    .key(format!("probe-hosts-{}", p.id)),
-            );
+            let (id, flip) = (p.id.clone(), ProbeSchedule { off: !p.schedule.off, ..p.schedule.clone() });
+            let form = ProbeHostsForm::of(p);
+            r = r
+                .child(
+                    Switch::new(!p.schedule.off)
+                        .label(if p.schedule.off { "Off" } else { "On" })
+                        .on_toggle(move |s: &mut State| s.send(Cmd::SaveProbeSchedule(id.clone(), flip.clone())))
+                        .build(k)
+                        .key(format!("probe-onoff-{}", p.id)),
+                )
+                .child(
+                    Button::new("Change…")
+                        .on_press(move |s: &mut State| s.probe_hosts_form = Some(form.clone()))
+                        .build(k)
+                        .key(format!("probe-hosts-{}", p.id)),
+                );
         }
         list = list.child(r);
     }
@@ -386,6 +453,17 @@ fn where_it_runs(s: &State, schedule: &ProbeSchedule) -> String {
 fn probe_hosts_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(f) = &s.probe_hosts_form else { return };
     let heading = |t: &str| text(t.to_owned()).font(k.ty.ui_medium).color(k.c.text_base);
+    let every = f.every_secs();
+    let mut how_often = col().w_full().gap(4.0).child(heading("How often")).child(
+        TextInput::new(&f.every)
+            .placeholder(f.suggested.map_or_else(|| "Like 15m".to_owned(), |s| format!("{} (its header's suggestion)", short_duration(s))))
+            .on_edit(|s: &mut State| &mut s.probe_hosts_form.as_mut().expect("the dialog is open").every)
+            .build(k)
+            .key("probe-every"),
+    );
+    if let Err(why) = &every {
+        how_often = how_often.child(text(why.clone()).font(k.ty.text_xsmall).color(theme::color(theme::EMBER)).key("probe-every-error"));
+    }
     let mut groups_list = col().w_full().gap(6.0).child(heading("Groups"));
     let groups: BTreeSet<String> = s.hosts.iter().flat_map(|h| h.groups.iter().cloned()).collect();
     if groups.is_empty() {
@@ -427,6 +505,7 @@ fn probe_hosts_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let body = col()
         .w_full()
         .gap(16.0)
+        .child(how_often)
         .child(
             col()
                 .w_full()
@@ -446,16 +525,19 @@ fn probe_hosts_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(
                     Button::new("Save")
                         .variant(ButtonVariant::Contrast)
+                        .disabled(every.is_err())
                         .on_press(|s: &mut State| {
-                            if let Some(f) = s.probe_hosts_form.take() {
-                                s.send(Cmd::SaveProbeSchedule(f.id, ProbeSchedule { hosts: f.hosts, groups: f.groups }));
+                            if let Some(f) = s.probe_hosts_form.take()
+                                && let Ok(every_secs) = f.every_secs()
+                            {
+                                s.send(Cmd::SaveProbeSchedule(f.id, ProbeSchedule { hosts: f.hosts, groups: f.groups, every_secs, off: f.off }));
                             }
                         })
                         .build(k)
                         .key("probe-hosts-save"),
                 ),
         );
-    Dialog::new("probe-hosts", format!("Where {} runs", f.name))
+    Dialog::new("probe-hosts", format!("When and where {} runs", f.name))
         .open(true)
         .fit()
         .width(460.0)

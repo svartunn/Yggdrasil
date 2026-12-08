@@ -13,14 +13,54 @@ pub const SCHEDULES_SETTING: &str = "probe_schedules";
 /// The most a probe may print for one reading.
 pub const MAX_OUTPUT: usize = 64 * 1024;
 
-/// Where a probe runs: these hosts plus every member of these groups. A new
-/// probe has none, since nothing is assumed.
+/// Where and how often a probe runs: these hosts plus every member of these
+/// groups. A new probe has none, since nothing is assumed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeSchedule {
     #[serde(default)]
     pub hosts: BTreeSet<IpAddr>,
     #[serde(default)]
     pub groups: BTreeSet<String>,
+    /// How often it runs, in seconds; `None`: as its header suggests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
+    /// Turned off: it doesn't run on its own (Check now still does).
+    #[serde(default)]
+    pub off: bool,
+}
+
+/// How often a probe may run: between 1 minute and 24 hours.
+pub const EVERY_RANGE: std::ops::RangeInclusive<u64> = 60..=86_400;
+
+/// `30s`, `15m`, `1h`: in seconds.
+pub fn parse_duration(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = number.parse().ok()?;
+    match unit.trim() {
+        "s" => Some(n),
+        "m" => n.checked_mul(60),
+        "h" => n.checked_mul(3600),
+        _ => None,
+    }
+}
+
+/// How a probe's last round went: when, and how many of its hosts answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastRound {
+    /// When its last reading came in (Unix seconds).
+    pub at: u64,
+    pub answered: u32,
+    pub of: u32,
+}
+
+impl LastRound {
+    /// From a probe's latest readings, which are its last round's.
+    pub fn of(readings: &[Reading]) -> Option<LastRound> {
+        let at = readings.iter().map(|r| r.at).max()?;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Some(LastRound { at, answered: count(readings.iter().filter(|r| r.values.is_some()).count()), of: count(readings.len()) })
+    }
 }
 
 impl ProbeSchedule {

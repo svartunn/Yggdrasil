@@ -1093,6 +1093,91 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "stopped at once, not left to run for its 30 seconds");
     }
 
+    /// Runs the probe scheduler once as if it were `now`, and waits for the rounds it starts.
+    async fn tick(state: &Arc<State>, now: u64) -> usize {
+        let rounds = crate::probes::tick(state, now).await.unwrap();
+        let n = rounds.len();
+        for r in rounds {
+            r.await.unwrap();
+        }
+        n
+    }
+
+    #[tokio::test]
+    async fn probes_run_on_their_own_schedule() {
+        let (_tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let mut c = Conn::open(&socket).await;
+        probe_on(&mut c, &state, "up.sh", &probe_file("Up", "It answers.", "echo '{\"up\": 1}'\n"), &["192.0.2.10"]).await;
+        probe_on(&mut c, &state, "lonely.sh", &probe_file("Lonely", "No hosts.", "echo '{}'\n"), &[]).await;
+
+        let now = ygg_core::health::now_unix();
+        assert_eq!(tick(&state, now).await, 1, "a probe with hosts that has never run is due; one with none never is");
+        assert_eq!(state.store.readings("up").unwrap().len(), 1);
+        assert_eq!(tick(&state, now + 60).await, 0, "not again before its 15 minutes");
+        assert_eq!(tick(&state, now + 15 * 60 + 5).await, 1, "due again after them");
+
+        // How often, set: every 5 minutes.
+        let mut schedule = ygg_core::probe::ProbeSchedule { hosts: ["192.0.2.10".parse().unwrap()].into(), every_secs: Some(300), ..Default::default() };
+        assert!(matches!(c.ask(Request::SetProbeSchedule { id: "up".into(), schedule: schedule.clone() }).await, Some(Response::Done)));
+        let last = state.store.readings("up").unwrap()[0].at;
+        assert_eq!(tick(&state, last + 299).await, 0);
+        assert_eq!(tick(&state, last + 301).await, 1);
+
+        // Off: it doesn't run on its own.
+        schedule.off = true;
+        assert!(matches!(c.ask(Request::SetProbeSchedule { id: "up".into(), schedule }).await, Some(Response::Done)));
+        assert_eq!(tick(&state, now + 86_400).await, 0);
+
+        // Each row says how its last round went.
+        let list = probe_list(c.ask(Request::Probes).await);
+        let up = list.iter().find(|p| p.id == "up").unwrap();
+        assert_eq!(up.last_round.map(|r| (r.answered, r.of)), Some((1, 1)));
+    }
+
+    #[tokio::test]
+    async fn how_often_a_probe_runs_is_checked() {
+        let (_tmp, socket, state) = service().await;
+        let mut c = Conn::open(&socket).await;
+        probe_on(&mut c, &state, "up.sh", &probe_file("Up", "It answers.", "echo '{}'\n"), &[]).await;
+        for every in [30, 2 * 86_400] {
+            let schedule = ygg_core::probe::ProbeSchedule { every_secs: Some(every), ..Default::default() };
+            assert!(refused(c.ask(Request::SetProbeSchedule { id: "up".into(), schedule }).await).contains("between"), "{every}s");
+        }
+        // Its time limit (20s here) must fit: not every 10 seconds... and 1 minute is fine.
+        let schedule = ygg_core::probe::ProbeSchedule { every_secs: Some(60), ..Default::default() };
+        assert!(matches!(c.ask(Request::SetProbeSchedule { id: "up".into(), schedule }).await, Some(Response::Done)));
+    }
+
+    #[tokio::test]
+    async fn probes_and_health_checks_never_wait_on_each_other() {
+        let (_tmp, socket, state) = service().await;
+        let ip = "127.0.0.1";
+        state.store.put_host(&Host::new(ip.parse().unwrap())).unwrap();
+        let mut c = Conn::open(&socket).await;
+        probe_on(&mut c, &state, "stuck.sh", &timed_probe_file("Stuck", "It hangs.", "30s", "sleep 20\n"), &[ip]).await;
+        probe_on(&mut c, &state, "up.sh", &probe_file("Up", "It answers.", "echo '{}'\n"), &[ip]).await;
+
+        // A health round that never ends doesn't hold up a probe's round...
+        let guard = state.health_lock.lock().await;
+        let now = ygg_core::health::now_unix();
+        let rounds = crate::probes::tick(&state, now).await.unwrap();
+        assert_eq!(rounds.len(), 2);
+        let started = std::time::Instant::now();
+        while state.store.readings("up").unwrap().is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "a probe waited for the health round");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        drop(guard);
+
+        // ...and a probe stuck past its time doesn't hold up a health round.
+        assert!(state.probe_rounds.lock().unwrap().contains("stuck"), "it's still running");
+        let started = std::time::Instant::now();
+        crate::health::run(&state, &[ip.parse().unwrap()]).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "the health round waited for a probe");
+        assert!(state.probe_rounds.lock().unwrap().contains("stuck"), "the probe was left to its own time limit");
+    }
+
     #[tokio::test]
     async fn operators_check_probes_and_only_admins_pick_their_hosts() {
         let (_tmp, socket, state) = service().await;

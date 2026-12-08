@@ -159,6 +159,7 @@ async fn main() -> Result<()> {
     info!(socket = %socket.display(), db = %state.paths.database.display(), "yggdrasild {} started", env!("CARGO_PKG_VERSION"));
     tokio::spawn(status::refresh_ansible(state.clone()));
     tokio::spawn(schedules::run(state.clone()));
+    tokio::spawn(probes::run(state.clone()));
 
     // The built-in jobs, at the times set on the Schedules page.
     for job in ygg_core::schedule::SystemJob::ALL {

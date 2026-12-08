@@ -119,8 +119,9 @@ first (their timing is their job's; the ABOM scan is recorded on Runs), then
 your probe files from the probes folder, with what their header suggests. A
 file with no header, a bad one or a syntax error says why it can't run. Every
 role sees them; a row opens each host's latest reading (its values, or why it
-failed) and its script (`Probes`, `Probe`). On your own probes, operators and
-admins get **Check now**: a round on its hosts at once, not a run
+failed) and its script (`Probes`, `Probe`). Your own probes also say how their
+last round went: "12 of 13 hosts answered, 2m ago.", or "No rounds yet.". On
+them, operators and admins get **Check now**: a round on its hosts at once, not a run
 (`CheckProbe`). Where your probes run is set on the Schedules page.
 
 | Part | Shows | From |
@@ -210,10 +211,14 @@ picked.
 timing in words, next and last time, an on/off switch and **Change** (a cron
 field with a live reading and a few presets). Changes apply at once; no restart.
 
-**Probes** (below Built in, when you have probes of your own): where each runs,
-"On the lan group, nas (192.0.2.10)", or that it has no hosts yet and so doesn't
-run. Admins pick its groups and hosts with **Hosts…**, as in the schedule form;
-a new probe has none (`SetProbeSchedule`).
+**Probes** (below Built in, when you have probes of your own): how often each
+runs, "Every 15 minutes." (its header's suggestion until changed), and where:
+"On the lan group, nas (192.0.2.10).", or that it has no hosts yet and so doesn't
+run. Admins get an on/off switch (off, it runs only with Check now) and
+**Change…**: how often (`5m`, `1h`; between a minute and 24 hours, and no
+shorter than its time limit, checked as you type), then its groups and hosts as
+in the schedule form; a new probe has none (`SetProbeSchedule`). Each probe runs
+on its own, apart from the health checks: neither ever waits for the other.
 
 | Job | Default | Does |
 |---|---|---|
