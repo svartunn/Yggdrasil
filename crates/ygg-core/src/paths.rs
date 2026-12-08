@@ -22,11 +22,13 @@ pub struct Paths {
     pub database: PathBuf,
     /// Unix socket the service listens on.
     pub socket: PathBuf,
+    /// Your probes: one script file each (ADR 0011).
+    pub probes: PathBuf,
 }
 
 impl Paths {
     /// Resolves paths from `YGG_TREEROOT`, `YGG_SAPLINGS`, `YGG_DATABASE`,
-    /// `YGG_SOCKET`, falling back to the defaults.
+    /// `YGG_SOCKET` and `YGG_PROBES`, falling back to the defaults.
     pub fn from_env() -> Result<Self, String> {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
@@ -45,6 +47,7 @@ impl Paths {
             database: env::var_os("YGG_DATABASE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_home.join("yggdrasil/yggdrasil.redb")),
+            probes: env::var_os("YGG_PROBES").map(PathBuf::from).unwrap_or_else(|| data_home.join("yggdrasil/probes")),
             socket: match env::var_os("YGG_SOCKET") {
                 Some(p) => PathBuf::from(p),
                 None => env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("yggdrasil.sock")).ok_or_else(|| {

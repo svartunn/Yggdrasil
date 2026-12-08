@@ -430,6 +430,14 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                     .await?,
                 )
             }
+            Request::Probes => {
+                let dir = state.paths.probes.clone();
+                Response::Probes(tokio::task::spawn_blocking(move || crate::probes::catalogue(&dir)).await?)
+            }
+            Request::Probe { id } => {
+                let dir = state.paths.probes.clone();
+                Response::Probe(tokio::task::spawn_blocking(move || crate::probes::detail(&dir, &id)).await?.map(Box::new))
+            }
             Request::PlaybookDirs => Response::PlaybookDirs(playbook_dirs(state).await?),
             Request::ReadPlaybook { path } => {
                 let dirs = playbooks::all(&playbook_dirs(state).await?);
@@ -914,6 +922,7 @@ mod tests {
                 saplings: tmp.path().join("saplings"),
                 database: tmp.path().join("db.redb"),
                 socket: socket.clone(),
+                probes: tmp.path().join("probes"),
             },
             started_at: 0,
             last_health_round: Default::default(),
@@ -977,6 +986,82 @@ mod tests {
             Some(Response::Error(e)) => e,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    /// A probe file: its header, then `body`.
+    fn probe_file(name: &str, about: &str, body: &str) -> String {
+        format!("#!/bin/sh\n# ---\n# yggdrasil_probe: 1\n# name: {name}\n# about: {about}\n# every: 15m\n# timeout: 20s\n# interpreter: sh\n# ---\n{body}")
+    }
+
+    fn probe_list(r: Option<Response>) -> Vec<ygg_ipc::ProbeInfo> {
+        match r {
+            Some(Response::Probes(list)) => list,
+            other => panic!("expected the probe list, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn probes_are_the_built_ins_then_your_probe_files() {
+        let (_tmp, socket, state) = service().await;
+        let dir = &state.paths.probes;
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("disk-temp.sh"), probe_file("Disk temperature", "Each drive's temperature.", "echo '{\"sda\": 31}'\n")).unwrap();
+        std::fs::write(dir.join("no-header.sh"), "echo '{}'\n").unwrap();
+        std::fs::write(dir.join("broken.sh"), probe_file("Broken", "It doesn't parse.", "if then fi\n")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a probe").unwrap();
+        std::fs::write(dir.join(".disk-temp.sh.previous"), "an older version").unwrap();
+
+        // Every role may look.
+        let (mut c, _) = Conn::device(&socket, VIEWER_KEY).await;
+        let list = probe_list(c.ask(Request::Probes).await);
+        let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["health", "abom", "broken", "disk-temp", "no-header"]);
+        let (health, abom) = (&list[0], &list[1]);
+        assert_eq!((health.source, health.job, health.on_runs), (ygg_ipc::ProbeSource::BuiltIn, Some(ygg_core::schedule::SystemJob::Health), false));
+        assert_eq!((abom.source, abom.job, abom.on_runs), (ygg_ipc::ProbeSource::BuiltIn, Some(ygg_core::schedule::SystemJob::Vulns), true), "the ABOM scan is recorded on Runs");
+        let disk = &list[3];
+        assert_eq!(
+            (disk.source, disk.name.as_str(), disk.about.as_str(), disk.every_secs, disk.timeout_secs, disk.problem.as_deref()),
+            (ygg_ipc::ProbeSource::Yours, "Disk temperature", "Each drive's temperature.", Some(900), Some(20), None)
+        );
+        assert!(list[4].problem.as_deref().is_some_and(|p| p.contains("header")), "{:?}", list[4].problem);
+        assert!(list[2].problem.as_deref().is_some_and(|p| p.contains("syntax")), "{:?}", list[2].problem);
+    }
+
+    #[tokio::test]
+    async fn probe_files_are_read_again_when_they_change() {
+        let (_tmp, socket, state) = service().await;
+        let dir = &state.paths.probes;
+        std::fs::create_dir_all(dir).unwrap();
+        let mut c = Conn::open(&socket).await;
+        assert_eq!(probe_list(c.ask(Request::Probes).await).len(), 2, "the built-ins only");
+
+        std::fs::write(dir.join("uptime.sh"), probe_file("Uptime", "Seconds since boot.", "echo '{}'\n")).unwrap();
+        let list = probe_list(c.ask(Request::Probes).await);
+        assert_eq!((list.len(), list[2].problem.as_deref()), (3, None));
+
+        // A broken edit shows as broken at once.
+        std::fs::write(dir.join("uptime.sh"), probe_file("Uptime", "Seconds since boot.", "if then fi\n")).unwrap();
+        assert!(probe_list(c.ask(Request::Probes).await)[2].problem.is_some());
+
+        std::fs::remove_file(dir.join("uptime.sh")).unwrap();
+        assert_eq!(probe_list(c.ask(Request::Probes).await).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_probe_shows_its_script() {
+        let (_tmp, socket, state) = service().await;
+        std::fs::create_dir_all(&state.paths.probes).unwrap();
+        let text = probe_file("Uptime", "Seconds since boot.", "cut -d. -f1 /proc/uptime\n");
+        std::fs::write(state.paths.probes.join("uptime.sh"), &text).unwrap();
+        let (mut c, _) = Conn::device(&socket, VIEWER_KEY).await;
+        let script = |r: Option<Response>| match r {
+            Some(Response::Probe(Some(p))) => p.script,
+            other => panic!("expected a probe, got {other:?}"),
+        };
+        assert_eq!(script(c.ask(Request::Probe { id: "uptime".into() }).await), text);
+        assert_eq!(script(c.ask(Request::Probe { id: "health".into() }).await), ygg_core::health::PROBE);
+        assert!(matches!(c.ask(Request::Probe { id: "nothing-here".into() }).await, Some(Response::Probe(None))));
     }
 
     #[tokio::test]

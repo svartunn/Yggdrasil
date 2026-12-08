@@ -112,6 +112,14 @@ ABOM scans are runs too: "ABOM scan", "ABOM init scan", "ABOM scan after docker-
 
 ## Playbooks
 
+**Probes**, at the top: every short script Yggdrasil streams to hosts over SSH
+([ADR 0011](adr/0011-probes-are-scripts-streamed-over-ssh.md)), laid out like
+"Built in" on the Schedules page. The built-in health check and ABOM scan come
+first (their timing is their job's; the ABOM scan is recorded on Runs), then
+your probe files from the probes folder, with what their header suggests. A
+file with no header, a bad one or a syntax error says why it can't run. Every
+role sees them; a row opens its script (`Probes`, `Probe`).
+
 | Part | Shows | From |
 |---|---|---|
 | Table | Every playbook in the playbook folders: its title, and its file name (the folders are on the Status page) | `Playbooks` |

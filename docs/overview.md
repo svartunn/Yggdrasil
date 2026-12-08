@@ -91,7 +91,7 @@ Three rules shape everything:
 | `ygg-core` | Shared types and rules; no I/O | `Host` (+ host patterns), `device` (roles, device keys, the `authorized_keys` line), `accept` (accepted risks), `health` (`HostHealth`, statuses), `run` (`RunKind`, `RunRecord`, `RunEvent`), `schedule` (cron, the *unattended* rule), `abom` (scan data, **findings** rules), `docker` (containers, projects, action validation), `paths`, the **build ID** |
 | `ygg-store` | The redb database | One method per thing stored; migrations; tightens the file to 0600 on open |
 | `ygg-ipc` | The protocol | `Request` / `Response`, `Request::access` (who may send what), `PROTOCOL_VERSION`, the blocking `Client` over a socket or `ssh` (`transport`: `Target`, saved `Servers`), `Password` (redacts itself, wipes its memory) |
-| `ygg-service` | `yggdrasild` | `server` (connections, the role check, requests), `devices` (the device list, `authorized_keys`, key paths), `health`, `runner` + `events` (Ansible), `schedules`, `abom`, `playbooks` (finding, checking, editing, creating and deleting them), `status` |
+| `ygg-service` | `yggdrasild` | `server` (connections, the role check, requests), `devices` (the device list, `authorized_keys`, key paths), `health`, `runner` + `events` (Ansible), `schedules`, `abom`, `playbooks` (finding, checking, editing, creating and deleting them), `probes` (their list: the built-ins, then the probe files, headers read and syntax checked), `reach` (running a script on a host over SSH, or here in tests), `status` |
 | `ygg-inventory` | Hosts in and out | Seed YAML import; turning hosts into Ansible inventory JSON |
 | `ygg-secrets` | Encrypted secrets | age encryption, the heartwood key, strict file-permission checks |
 | `yggdrasil` | The CLI and `yggdrasil-inventory` | Pretty printing of runs (`runs.rs`), the bridge and the `servers`/`devices` commands (`remote.rs`) |
@@ -121,6 +121,7 @@ As installed from the packages ([Remote access](remote-access.md#setting-up-the-
 | `/var/lib/ratatoskr/.treeroot/heartwood.key` | The master key (age identity, 0600, folder 0700), once `yggdrasil-admin init` made it | `init` writes; `secret` reads |
 | `/var/lib/ratatoskr/saplings/<name>.age` | Encrypted secrets (0600, folder 0700) | `yggdrasil secret` |
 | `/usr/share/yggdrasil/playbooks`, `/var/lib/ratatoskr/playbooks` | Yggdrasil's own playbooks (read only), and yours (until you pick other folders) | service lists, runs, edits and creates them |
+| `/var/lib/ratatoskr/probes` | Your probes: one `.sh` or `.py` script each, with its header (`YGG_PROBES`) | service lists them |
 | `/var/lib/ratatoskr/.ssh/` | Yggdrasil's own key, `known_hosts` (the host keys it trusts) and `authorized_keys` (one line per device, allowed only to run the bridge) | the service |
 
 **On a device** (`yggdrasil-cli`, plus `yggdrasil-gui` for the window):

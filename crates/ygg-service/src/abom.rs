@@ -35,7 +35,7 @@ const PARALLEL: usize = 8;
 /// Certificates: the host opens a TLS connection to each of its own listening
 /// TCP ports (all at once, 3 seconds each) and reports what it was handed.
 /// Each result is printed as one short line, so parallel jobs can't interleave.
-const SCRIPT: &str = r#"
+pub(crate) const SCRIPT: &str = r#"
 echo "@@system"
 uname -r; uname -m; hostname; id -u
 echo "@@virt"

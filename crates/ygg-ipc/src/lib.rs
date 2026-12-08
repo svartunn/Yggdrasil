@@ -30,7 +30,7 @@ pub use transport::{LOCAL, Servers, SshServer, Target, allow_passphrase_prompts,
 use transport::TimedRead;
 
 /// Bump on any incompatible change to [`Request`] or [`Response`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// A password typed at a prompt, on its way to Ansible. Never stored: it
 /// redacts itself in `Debug` and wipes its memory when dropped.
@@ -203,6 +203,53 @@ pub struct PlaybookInfo {
     pub builtin: bool,
 }
 
+/// Where a probe comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeSource {
+    /// Part of Yggdrasil: readable, never edited.
+    BuiltIn,
+    /// A file in the server's probes folder.
+    Yours,
+}
+
+/// A probe in the list (ADR 0011): a short script the service streams to hosts
+/// over SSH. Its script comes with `Request::Probe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeInfo {
+    /// Its name in the list: a built-in's (`health`, `abom`), or its file's
+    /// name without the extension.
+    pub id: String,
+    pub name: String,
+    /// What it's for, in a sentence.
+    pub about: String,
+    pub source: ProbeSource,
+    /// A built-in's job: its timing is that job's, set on the Schedules page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<ygg_core::schedule::SystemJob>,
+    /// Its rounds are recorded as runs (the ABOM scan).
+    #[serde(default)]
+    pub on_runs: bool,
+    /// How often its header suggests it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
+    /// How long it may take on one host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// What runs the script on the host: `sh` or `python3`.
+    pub interpreter: String,
+    /// Why it can't be used (no header, a syntax error); `None` when it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// A probe and its script.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeDetail {
+    pub info: ProbeInfo,
+    pub script: String,
+}
+
 /// A variable a playbook reads that has no field of its own: `-e name=value`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VarHelp {
@@ -346,6 +393,10 @@ pub enum Request {
     Run { id: RunId },
     /// Playbooks found in the playbook directories.
     Playbooks,
+    /// Every probe: the built-ins, then the files in the probes folder.
+    Probes,
+    /// One probe and its script (`None`: there's no probe by that name).
+    Probe { id: String },
     PlaybookDirs,
     SetPlaybookDirs { dirs: Vec<std::path::PathBuf> },
     /// The app status page: service, database, Ansible, file permissions.
@@ -512,6 +563,8 @@ impl Request {
             | Request::Run { .. }
             | Request::FollowRun { .. }
             | Request::Playbooks
+            | Request::Probes
+            | Request::Probe { .. }
             | Request::PlaybookDirs
             | Request::AppStatus
             | Request::Schedules
@@ -611,6 +664,8 @@ pub enum Response {
     Runs(Vec<RunRecord>),
     Run(Option<RunRecord>),
     Playbooks(Vec<PlaybookInfo>),
+    Probes(Vec<ProbeInfo>),
+    Probe(Option<Box<ProbeDetail>>),
     PlaybookDirs(Vec<std::path::PathBuf>),
     AppStatus(Box<AppStatus>),
     Schedules(Vec<ScheduleView>),
@@ -1005,6 +1060,20 @@ impl Client {
     pub fn playbooks(&mut self) -> Result<Vec<PlaybookInfo>> {
         match self.call(Request::Playbooks)? {
             Response::Playbooks(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn probes(&mut self) -> Result<Vec<ProbeInfo>> {
+        match self.call(Request::Probes)? {
+            Response::Probes(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn probe(&mut self, id: String) -> Result<Option<ProbeDetail>> {
+        match self.call(Request::Probe { id })? {
+            Response::Probe(p) => Ok(p.map(|p| *p)),
             other => Err(unexpected(other)),
         }
     }

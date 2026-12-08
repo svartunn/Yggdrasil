@@ -393,7 +393,7 @@ mod tests {
     }
 
     fn paths_in(dir: &Path) -> ygg_core::paths::Paths {
-        ygg_core::paths::Paths { treeroot: dir.join(".treeroot"), saplings: dir.join("saplings"), database: dir.join("db.redb"), socket: dir.join("ygg.sock") }
+        ygg_core::paths::Paths { treeroot: dir.join(".treeroot"), saplings: dir.join("saplings"), database: dir.join("db.redb"), socket: dir.join("ygg.sock"), probes: dir.join("probes") }
     }
 
     #[test]

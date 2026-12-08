@@ -62,6 +62,7 @@ the socket directly and may send anything.
 | `CancelRun {id}` | Stop a run | Cancel, CLI `runs cancel` |
 | `Runs {limit}`, `Run {id}` | Run records | Runs page, CLI `runs` |
 | `Playbooks` | Playbooks found, with their titles and run-form fields | Playbooks page, schedule form |
+| `Probes` / `Probe {id}` | Every probe: the built-ins (health check, ABOM scan), then the files in the probes folder, each with what its header says and anything wrong with it / one probe and its script ([ADR 0011](adr/0011-probes-are-scripts-streamed-over-ssh.md)) | Playbooks page's Probes section, CLI `probes` |
 | `ReadPlaybook {path}` / `SavePlaybook {path, text, force}` | A playbook's text / check it and save it (`force` saves even if the check fails); only `.yaml`/`.yml` files directly in a playbook folder | Playbooks page Edit |
 | `CreatePlaybook {name, text}` | Create a playbook in the first of your playbook folders, its file named from `name` ("Restart Plex server" → `restart-plex-server.yaml`), only if `text` passes the same check (no forcing); never over a playbook of that name in any folder. Answered with `PlaybookCreated {path?, problems}` | Playbooks page New playbook…, `yggdrasil playbook add` |
 | `DeletePlaybook {path}` | Delete one of your playbooks, keeping it as a hidden `.<name>.deleted` beside it; refused for Yggdrasil's own and for one a schedule runs | Playbooks page Delete…, `yggdrasil playbook remove` |

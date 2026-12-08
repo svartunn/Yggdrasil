@@ -14,6 +14,7 @@ mod fleet;
 mod health;
 mod hostkeys;
 mod playbooks;
+mod probes;
 mod reach;
 mod runner;
 mod schedules;

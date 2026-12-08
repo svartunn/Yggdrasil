@@ -54,6 +54,8 @@ pub enum Cmd {
     SavePlaybook { path: PathBuf, text: String, force: bool },
     /// Check a new playbook and create it if it passes.
     CreatePlaybook { name: String, text: String },
+    /// A probe's script, for its row on the Playbooks page.
+    OpenProbe(String),
     DeletePlaybook(PathBuf),
     /// Change a built-in job's timing.
     SaveSystemSchedule(ygg_core::schedule::SystemJob, ygg_core::schedule::SystemTiming),
@@ -102,6 +104,8 @@ pub enum Msg {
     /// The editor's save: saved or not, and what the check found.
     PlaybookSaved { saved: bool, problems: Vec<String> },
     PlaybookEditFailed(String),
+    /// A probe's script, or why it couldn't be read.
+    ProbeOpened(Result<ygg_ipc::ProbeDetail, String>),
     /// A new playbook: its file, or what the check found (nothing was saved).
     PlaybookCreated(Result<PathBuf, Vec<String>>),
     PlaybookDeleted(PathBuf),
@@ -142,6 +146,7 @@ pub struct Snapshot {
     pub health: Vec<HostHealth>,
     pub runs: Vec<RunRecord>,
     pub playbooks: Vec<PlaybookInfo>,
+    pub probes: Vec<ygg_ipc::ProbeInfo>,
     /// Yggdrasil's own status page.
     pub status: Option<AppStatus>,
     pub schedules: Vec<ScheduleView>,
@@ -382,6 +387,11 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
             Ok(text) => out.send(Msg::PlaybookOpened(path, text)),
             Err(e) => out.send(Msg::PlaybookEditFailed(format!("couldn't open it: {e}"))),
         },
+        Cmd::OpenProbe(id) => out.send(Msg::ProbeOpened(match Client::open(target).and_then(|mut c| c.probe(id)) {
+            Ok(Some(probe)) => Ok(probe),
+            Ok(None) => Err("It isn't there any more.".into()),
+            Err(e) => Err(format!("Couldn't read it: {e}")),
+        })),
         Cmd::SavePlaybook { path, text, force } => {
             // The syntax check takes a few seconds: not on this thread.
             let (sock, tx) = (target.clone(), out.clone());
@@ -507,6 +517,7 @@ pub fn fetch(target: &Target) -> Result<Snapshot, ygg_ipc::Error> {
         health: c.health()?,
         runs: c.runs(RUNS_SHOWN)?,
         playbooks: c.playbooks()?,
+        probes: c.probes()?,
         status: Some(c.app_status()?),
         schedules: c.schedules()?,
         abom: {

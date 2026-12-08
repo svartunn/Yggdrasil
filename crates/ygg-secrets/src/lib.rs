@@ -257,6 +257,7 @@ mod tests {
             saplings: root.join("saplings"),
             database: root.join("db.redb"),
             socket: root.join("ygg.sock"),
+            probes: root.join("probes"),
         }
     }
 

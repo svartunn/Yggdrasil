@@ -178,7 +178,8 @@ server must be the same build: update them together.
 - Yggdrasil's own playbooks in `/usr/share/yggdrasil/playbooks`: always listed,
   read only, updated with the package. Your own go in
   `/var/lib/ratatoskr/playbooks` (made for you, and your playbook folder until
-  you pick others), where the window can edit them.
+  you pick others), where the window can edit them. Your probes go in
+  `/var/lib/ratatoskr/probes` (made for you too).
 - The service as a systemd **system** service (`yggdrasild.service`) running as
   that account, with `UMask=0077`, `NoNewPrivileges`, `ProtectSystem=strict`,
   `ProtectHome`, `PrivateTmp`, no capabilities, and write access only to its own

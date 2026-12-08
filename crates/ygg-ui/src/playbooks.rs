@@ -6,7 +6,8 @@ use rune::{El, ScrollSpec, col, row, text};
 use rune::TextEdit;
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Select, SelectAppearance, Switch, Table, TableColumn, TextArea, TextInput};
 use ygg_core::run::{RunKind, RunOptions};
-use ygg_ipc::{Password, PlaybookInfo, StartRun};
+use ygg_core::schedule::{SystemJob, describe};
+use ygg_ipc::{Password, PlaybookInfo, ProbeInfo, ProbeSource, StartRun};
 
 use crate::data::Cmd;
 use crate::{PageView, State, rows, theme};
@@ -354,7 +355,7 @@ pub fn view(s: &State, k: &Kit) -> PageView {
             .key("playbook-new")
     });
     if s.playbooks.is_empty() && s.loaded {
-        let main = col().w_full().gap(8.0).child(
+        let main = col().w_full().gap(18.0).child(probes_section(s, k)).child(
             text(if s.can_admin() {
                 "No playbooks yet. Create one with New playbook…, or add a folder of them with: yggdrasil playbook dirs add <path>"
             } else {
@@ -370,6 +371,7 @@ pub fn view(s: &State, k: &Kit) -> PageView {
         .grow(1.0)
         .min_h(0.0)
         .gap(12.0)
+        .child(probes_section(s, k))
         .child(crate::search_box(k, &s.playbooks_search, "Search playbooks by name", "playbooks-search", |s| &mut s.playbooks_search, State::refilter))
         .child(match &s.playbook_notice {
             Some(n) => text(n.clone()).font(k.ty.ui).color(theme::color(theme::MINT)).wrap().key("playbook-notice"),
@@ -400,6 +402,117 @@ pub fn view(s: &State, k: &Kit) -> PageView {
         );
     }
     PageView { main, actions, inspector: Some(inspector), overlays }
+}
+
+/// The Probes section: every short script Yggdrasil streams to hosts over SSH
+/// (ADR 0011), laid out like the built-in jobs on the Schedules page.
+fn probes_section(s: &State, k: &Kit) -> El {
+    let mut list = col().key("probes").w_full().gap(10.0).child(text("Probes").font(crate::theme::heading()).color(k.c.text_base));
+    for p in &s.probes {
+        list = list.child(probe_row(s, k, p));
+    }
+    list
+}
+
+fn probe_row(s: &State, k: &Kit, p: &ProbeInfo) -> El {
+    let open = s.probe_open.as_deref() == Some(p.id.as_str());
+    let mut about = col()
+        .grow(1.0)
+        .shrink()
+        .gap(3.0)
+        .child(text(p.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(text(p.about.clone()).font(k.ty.text_xsmall).color(theme::muted()).wrap())
+        .child(text(timing(s, p)).font(k.ty.ui).color(k.c.text_base).wrap());
+    if p.on_runs {
+        about = about.child(text("Recorded on Runs, with its log.").font(k.ty.ui).color(theme::muted()).key(format!("probe-{}-runs", p.id)));
+    }
+    if let Some(problem) = &p.problem {
+        about = about.child(
+            text(format!("Can't run: {problem}"))
+                .font(k.ty.ui)
+                .color(theme::color(theme::EMBER))
+                .wrap()
+                .key(format!("probe-{}-problem", p.id)),
+        );
+    }
+    let id = p.id.clone();
+    let header = row()
+        .key(format!("probe-{}", p.id))
+        .role("button")
+        .label(p.name.clone())
+        .focusable(true)
+        .w_full()
+        .gap(16.0)
+        .center_y()
+        .on_press(move |s: &mut State| toggle_probe(s, &id))
+        .child(about)
+        .child(text(if open { "Hide script" } else { "Show script" }).font(k.ty.ui).color(theme::muted()));
+    let mut card = col()
+        .w_full()
+        .gap(10.0)
+        .padding(14.0)
+        .radius(k.radius.md)
+        // An outline on the page, like the Schedules page's built-in jobs.
+        .border(1.0, theme::color(theme::LINE))
+        .child(k.interactive(header));
+    if open {
+        card = card.child(match &s.probe_script {
+            Some(Ok(probe)) => col()
+                .key("probe-script")
+                .w_full()
+                .max_h(320.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(text(probe.script.clone()).font(k.ty.mono).color(k.c.text_base).wrap_anywhere()),
+            Some(Err(e)) => text(e.clone()).font(k.ty.ui).color(theme::color(theme::EMBER)).wrap(),
+            None => text("Reading it…").font(k.ty.ui).color(theme::muted()),
+        });
+    }
+    card
+}
+
+/// Opens a probe's script, or closes it when it's the one open.
+fn toggle_probe(s: &mut State, id: &str) {
+    s.probe_script = None;
+    if s.probe_open.as_deref() == Some(id) {
+        s.probe_open = None;
+    } else {
+        s.probe_open = Some(id.to_owned());
+        s.send(Cmd::OpenProbe(id.to_owned()));
+    }
+}
+
+/// Where a probe comes from and how often it runs: a built-in runs with its
+/// job, at the job's timing; yours, as its header suggests.
+fn timing(s: &State, p: &ProbeInfo) -> String {
+    match (p.source, p.job) {
+        (_, Some(job)) => {
+            let when = s.system_schedules.iter().find(|v| v.job == job).map_or_else(
+                || "Its timing is on the Schedules page".to_owned(),
+                |v| if v.timing.enabled { describe(&v.timing.cron).unwrap_or_else(|_| v.timing.cron.clone()) } else { "Off".into() },
+            );
+            match job {
+                SystemJob::Health => format!("Built in. {when}."),
+                SystemJob::Vulns => format!("Built in, with the vulnerability check. {when}."),
+            }
+        }
+        (ProbeSource::Yours, None) => match p.every_secs {
+            Some(secs) => format!("Yours. Its header suggests every {}.", every(secs)),
+            None => "Yours.".into(),
+        },
+        (ProbeSource::BuiltIn, None) => "Built in.".into(),
+    }
+}
+
+/// 900 → "15 minutes", 3600 → "hour", 90 → "90 seconds".
+fn every(secs: u64) -> String {
+    let (n, unit) = if secs.is_multiple_of(3600) {
+        (secs / 3600, "hour")
+    } else if secs.is_multiple_of(60) {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    if n == 1 { unit.to_owned() } else { format!("{n} {unit}s") }
 }
 
 /// The playbook picked in the table.

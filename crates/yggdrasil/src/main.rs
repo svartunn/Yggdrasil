@@ -203,6 +203,14 @@ enum Command {
     /// List playbooks and manage the directories they're found in
     #[command(subcommand)]
     Playbook(PlaybookCmd),
+    /// List probes (short scripts the service streams to hosts over SSH), or show one's script
+    #[command(after_help = "Examples:\n  \
+        yggdrasil probes                 every probe: the built-ins, then yours\n  \
+        yggdrasil probes show health     the health check's script")]
+    Probes {
+        #[command(subcommand)]
+        cmd: Option<ProbesCmd>,
+    },
     /// List scheduled tasks, or run one now (create and edit them in the window)
     #[command(after_help = "Examples:\n  \
         yggdrasil schedules           list them, with their next time\n  \
@@ -619,6 +627,17 @@ enum RunsCmd {
 }
 
 #[derive(Subcommand)]
+enum ProbesCmd {
+    /// Every probe: the built-ins, then the files in the server's probes folder
+    List,
+    /// One probe: what it's for, how often it runs, and its script
+    Show {
+        /// Its name in the list: `health`, `abom`, or a probe file's name without its extension
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum PlaybookCmd {
     /// Playbooks found in your playbook directories
     List,
@@ -985,6 +1004,7 @@ fn run() -> Result<()> {
             }
         }
         Command::Playbook(cmd) => playbook(&mut connect()?, cmd)?,
+        Command::Probes { cmd } => probes(&mut connect()?, cmd.unwrap_or(ProbesCmd::List))?,
         Command::Abom { cmd } => {
             // Set by the service when a playbook runs this (bootstrap's init scan):
             // a callback, so it goes to the service on this server.
@@ -1593,6 +1613,53 @@ fn show_run(client: &mut Client, id: u64) -> Result<()> {
         }
     }
     out!("\nFull output: yggdrasil runs log {id}");
+    Ok(())
+}
+
+fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
+    match cmd {
+        ProbesCmd::List => {
+            let list = client.probes()?;
+            let width = list.iter().map(|p| p.id.len()).max().unwrap_or(0);
+            for p in &list {
+                let source = match p.source {
+                    ygg_ipc::ProbeSource::BuiltIn => "built in",
+                    ygg_ipc::ProbeSource::Yours => "yours",
+                };
+                let problem = p.problem.as_deref().map_or_else(String::new, |e| format!("  (can't run: {e})"));
+                out!("{:<width$}  {source:<8}  {}{problem}", p.id, p.name);
+            }
+        }
+        ProbesCmd::Show { name } => {
+            let Some(probe) = client.probe(name.clone())? else {
+                bail!("there's no probe called {name}: `yggdrasil probes` lists them");
+            };
+            let p = &probe.info;
+            out!("{} ({})", p.name, p.id);
+            if !p.about.is_empty() {
+                out!("{}", p.about);
+            }
+            match (p.job, p.every_secs) {
+                (Some(job), _) => out!(
+                    "Built in: runs with the {}, at their timing on the Schedules page{}.",
+                    job.label().to_lowercase(),
+                    if p.on_runs { ", and is recorded on Runs" } else { "" }
+                ),
+                (None, Some(every)) => out!(
+                    "Its header suggests running it every {} with {}, for at most {} on each host.",
+                    ygg_core::health::short_duration(every),
+                    p.interpreter,
+                    ygg_core::health::short_duration(p.timeout_secs.unwrap_or_default())
+                ),
+                (None, None) => {}
+            }
+            if let Some(problem) = &p.problem {
+                out!("Can't run: {problem}");
+            }
+            out!("");
+            out!("{}", probe.script.trim_end());
+        }
+    }
     Ok(())
 }
 

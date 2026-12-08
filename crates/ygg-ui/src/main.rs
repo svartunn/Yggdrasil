@@ -138,6 +138,11 @@ pub struct State {
     pub retry_become: TextEdit,
 
     pub playbooks: Vec<PlaybookInfo>,
+    /// Every probe, for the Probes section of the Playbooks page.
+    pub probes: Vec<ygg_ipc::ProbeInfo>,
+    /// The probe whose script is open, and the script once it's here.
+    pub probe_open: Option<String>,
+    pub probe_script: Option<Result<ygg_ipc::ProbeDetail, String>>,
     pub playbooks_table: TableState,
 
     pub schedules: Vec<ygg_ipc::ScheduleView>,
@@ -686,6 +691,7 @@ impl State {
                 // Keep a live run's record from the event stream if it's newer.
                 self.runs = snap.runs;
                 self.playbooks = snap.playbooks;
+                self.probes = snap.probes;
                 self.app_status = snap.status;
                 self.schedules = snap.schedules;
                 self.abom = snap.abom;
@@ -705,6 +711,13 @@ impl State {
                 // New runs since the search was asked: ask again.
                 if !self.runs_search.text.trim().is_empty() {
                     self.send(Cmd::SearchRuns(self.runs_search.text.trim().to_lowercase()));
+                }
+            }
+            Msg::ProbeOpened(script) => {
+                // Only for the row still open: an answer for one closed since is dropped.
+                let id = script.as_ref().map_or(self.probe_open.clone(), |p| Some(p.info.id.clone()));
+                if id.is_some() && id == self.probe_open {
+                    self.probe_script = Some(script);
                 }
             }
             Msg::PlaybookOpened(path, text) => {
@@ -1048,6 +1061,9 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         retry_ssh: TextEdit::new("").secure(),
         retry_become: TextEdit::new("").secure(),
         playbooks: Vec::new(),
+        probes: Vec::new(),
+        probe_open: None,
+        probe_script: None,
         playbooks_table: TableState::new(),
         schedules: Vec::new(),
         schedules_table: TableState::new(),
@@ -1569,6 +1585,24 @@ fn fixture(s: &mut State) {
         pb("/usr/share/yggdrasil/playbooks/check-for-updates.yaml", "Check for updates", true),
         pb("/var/lib/ratatoskr/playbooks/restart-plex-server.yaml", "Restart Plex server", false),
     ];
+    // The built-in probes, then one of the user's.
+    let probe = |id: &str, name: &str, about: &str, source, job, every_secs| ygg_ipc::ProbeInfo {
+        id: id.into(),
+        name: name.into(),
+        about: about.into(),
+        source,
+        job,
+        on_runs: id == "abom",
+        every_secs,
+        timeout_secs: every_secs.map(|_| 20),
+        interpreter: "sh".into(),
+        problem: None,
+    };
+    s.probes = vec![
+        probe("health", "Health check", "Whether each host answers, and its disks, memory, load and login.", ygg_ipc::ProbeSource::BuiltIn, Some(ygg_core::schedule::SystemJob::Health), None),
+        probe("abom", "ABOM scan", "Each host's system, packages, ports, SSH settings, firewall, certificates and Docker.", ygg_ipc::ProbeSource::BuiltIn, Some(ygg_core::schedule::SystemJob::Vulns), None),
+        probe("disk-temp", "Disk temperature", "Each drive's temperature, from smartctl.", ygg_ipc::ProbeSource::Yours, None, Some(900)),
+    ];
     // One partial run, for the Runs page and its Retry dialog.
     let recap = |failed, unreachable| ygg_core::run::HostRecap { ok: 4, failed, unreachable, ..Default::default() };
     s.runs = vec![RunRecord {
@@ -2058,6 +2092,61 @@ mod tests {
         click(&mut rt, "built-in-health-on");
         let saved = rx.try_iter().find_map(|c| if let Cmd::SaveSystemSchedule(j, t) = c { Some((j, t)) } else { None });
         assert_eq!(saved, Some((SystemJob::Health, SystemTiming { enabled: false, cron: "*/5 * * * *".into() })));
+    }
+
+    fn probe_info(id: &str, source: ygg_ipc::ProbeSource, job: Option<ygg_core::schedule::SystemJob>, problem: Option<&str>) -> ygg_ipc::ProbeInfo {
+        let yours = source == ygg_ipc::ProbeSource::Yours;
+        ygg_ipc::ProbeInfo {
+            id: id.into(),
+            name: id.into(),
+            about: "What it's for.".into(),
+            source,
+            job,
+            on_runs: id == "abom",
+            every_secs: yours.then_some(900),
+            timeout_secs: yours.then_some(20),
+            interpreter: "sh".into(),
+            problem: problem.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn every_role_sees_the_probes_and_can_read_a_script() {
+        use ygg_core::schedule::SystemJob;
+        use ygg_ipc::ProbeSource::{BuiltIn, Yours};
+        for role in [ygg_core::device::Role::Viewer, ygg_core::device::Role::Operator, ygg_core::device::Role::Admin] {
+            let (tx, rx) = mpsc::channel();
+            let mut s = init();
+            s.error = None;
+            s.loaded = true;
+            s.cmd = Some(tx);
+            s.page = Page::Playbooks;
+            s.me = (Some("laptop".into()), role);
+            s.probes = vec![
+                probe_info("health", BuiltIn, Some(SystemJob::Health), None),
+                probe_info("abom", BuiltIn, Some(SystemJob::Vulns), None),
+                probe_info("broken", Yours, None, Some("syntax error: unexpected `then`")),
+                probe_info("disk-temp", Yours, None, None),
+            ];
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            for key in ["probes", "probe-health", "probe-abom", "probe-abom-runs", "probe-disk-temp", "probe-broken", "probe-broken-problem"] {
+                assert!(rt.find(key).is_some(), "{role:?}: no {key}");
+            }
+            assert!(rt.find("probe-disk-temp-problem").is_none(), "a working probe has no problem line");
+
+            click(&mut rt, "probe-health");
+            assert!(rx.try_iter().any(|c| matches!(c, Cmd::OpenProbe(ref id) if id == "health")), "opening a probe asks for its script");
+            rt.update(|s, _| {
+                let info = s.probes[0].clone();
+                s.apply(Msg::ProbeOpened(Ok(ygg_ipc::ProbeDetail { info, script: "cat /proc/uptime".into() })));
+            });
+            settle(&mut rt);
+            assert!(rt.find("probe-script").is_some(), "{role:?}: the script shows");
+            click(&mut rt, "probe-health");
+            settle(&mut rt);
+            assert!(rt.find("probe-script").is_none(), "opening it again closes it");
+        }
     }
 
     #[test]
@@ -3236,6 +3325,7 @@ mod tests {
             health: vec![],
             runs: vec![],
             playbooks: vec![],
+            probes: vec![],
             status: None,
             schedules: vec![],
             abom: vec![],

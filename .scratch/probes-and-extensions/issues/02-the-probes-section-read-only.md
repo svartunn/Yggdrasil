@@ -6,11 +6,15 @@ Part of the probes and extensions spec (`../spec.md`).
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Every role sees the section; the health check shows its script, and the ABOM scan says it's recorded on Runs.
-- [ ] A probe file with a good header shows its name, purpose and suggested interval; a bad header, or a script failing `sh -n` or Python compilation, shows as broken with the reason.
-- [ ] Adding, changing or removing a probe file shows without restarting the service.
-- [ ] The server package makes the probes folder, private to the service account.
-- [ ] The protocol version goes to 2, and the protocol reference lists the new requests.
-- [ ] Tests: the catalogue through the service's requests (seam 1), the section's rows in the window's state tests (seam 2).
+- [x] Every role sees the section; the health check shows its script, and the ABOM scan says it's recorded on Runs.
+- [x] A probe file with a good header shows its name, purpose and suggested interval; a bad header, or a script failing `sh -n` or Python compilation, shows as broken with the reason.
+- [x] Adding, changing or removing a probe file shows without restarting the service.
+- [x] The server package makes the probes folder, private to the service account.
+- [x] The protocol version goes to 2, and the protocol reference lists the new requests.
+- [x] Tests: the catalogue through the service's requests (seam 1), the section's rows in the window's state tests (seam 2).
+
+## Comments
+
+- 2026-12-07: Done on branch `probes-and-extensions`. The probes folder is `YGG_PROBES` (`/var/lib/ratatoskr/probes` on a packaged server). Syntax checks are cached by file and content, since the list is asked for every few seconds. The window's made-up snapshot data includes probes; the built-ins' timing reads "on the Schedules page" when the window has no schedule timings yet.
