@@ -408,24 +408,23 @@ pub struct Line<'a> {
 }
 
 /// A measure over time: a line between quiet lines at the bottom and top of
-/// the scale, its latest value beside the title. The scale runs from 0 to the
-/// next 10 above the peak (never past 100%), and says so under the line.
+/// the scale, its latest value beside the title. The scale runs from 0 (or the
+/// next 10 below the lowest point, when one is below 0) to the next 10 above
+/// the peak (never past 100%), and says so under the line.
 pub fn line_chart(k: &Kit, line: Line) -> El {
     let Line { key, title, points, span, step, unit, latest } = line;
     // Drawn a week of hours wide, whatever it covers: the marks keep their size.
     let (wide, start) = (168.0, now_unix().saturating_sub(span));
     let per_step = wide * step as f32 / span.max(1) as f32;
     let vals: Vec<(f32, f32)> = points.iter().map(|(at, v)| ((at.saturating_sub(start) / step.max(1)) as f32 * per_step, *v)).collect();
-    let peak = vals.iter().map(|(_, v)| *v).fold(0.0, f32::max);
-    let top = next_ten(peak);
-    let top = if unit == "%" { top.min(100.0) } else { top };
+    let (bottom, top) = bounds(vals.iter().map(|(_, v)| *v), unit);
 
     let mut shape = Shape::new()
         .view_box(wide, 100.0)
         .line([0.0, 99.5], [wide, 99.5], 1.0, rune::LineCap::Butt, theme::color(theme::LINE))
         // The top of the scale, like the baseline: a fainter line all but vanishes on the tile.
         .line([0.0, 4.0], [wide, 4.0], 1.0, rune::LineCap::Butt, theme::color(theme::LINE));
-    let points: Vec<[f32; 2]> = vals.iter().map(|(x, v)| [*x, 98.0 - v / top * 94.0]).collect();
+    let points: Vec<[f32; 2]> = vals.iter().map(|(x, v)| [*x, 98.0 - (v - bottom) / (top - bottom) * 94.0]).collect();
     // Steps apart (nothing was read between them): a faint thin join, so the
     // trend reads as one line without pretending the gap had data.
     let apart = 1.5 * per_step;
@@ -445,7 +444,7 @@ pub fn line_chart(k: &Kit, line: Line) -> El {
     if !run.is_empty() {
         shape = draw_run(shape, run, ink);
     }
-    let scale = format!("0 to {}{unit}", trim(top));
+    let scale = format!("{} to {}{unit}", trim(bottom), trim(top));
     let per = match step / HOUR {
         0 | 1 => "hourly".to_owned(),
         n => format!("every {n} hours"),
@@ -470,6 +469,14 @@ pub fn line_chart(k: &Kit, line: Line) -> El {
                 .child(el().grow(1.0))
                 .child(text("now").font(k.ty.text_xsmall).color(theme::muted())),
         )
+}
+
+/// A chart's scale for its values: from 0, or the next 10 below the lowest
+/// when it's below 0, to the next 10 above the peak (never past 100%).
+fn bounds(values: impl Iterator<Item = f32> + Clone, unit: &str) -> (f32, f32) {
+    let low = values.clone().fold(0.0, f32::min);
+    let top = next_ten(values.fold(0.0, f32::max));
+    (if low < 0.0 { -next_ten(-low) } else { 0.0 }, if unit == "%" { top.min(100.0) } else { top })
 }
 
 /// The next multiple of 10 above `x`, so the line stays below the top:
@@ -724,5 +731,10 @@ mod tests {
     fn scales_go_up_in_tens() {
         assert_eq!([0.0, 8.0, 13.0, 20.0, 92.4].map(next_ten), [10.0, 10.0, 20.0, 30.0, 100.0]);
         assert_eq!((trim(10.0), trim(2.5), trim(0.5)), ("10".to_owned(), "2.5".to_owned(), "0.5".to_owned()));
+        assert_eq!(bounds([3.0, 8.0].into_iter(), ""), (0.0, 10.0));
+        assert_eq!(bounds([92.4].into_iter(), "%"), (0.0, 100.0), "never past 100%");
+        assert_eq!(bounds([-63.0, 5.0].into_iter(), ""), (-70.0, 10.0), "below 0, the scale reaches down too");
+        assert_eq!(bounds(std::iter::empty(), ""), (0.0, 10.0), "nothing yet");
+        assert_eq!(trim(-70.0), "-70");
     }
 }

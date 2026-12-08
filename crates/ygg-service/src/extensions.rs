@@ -21,7 +21,6 @@ use ygg_core::Host;
 use ygg_core::device::Role;
 use ygg_core::extension::{CHART_DAYS, ExtensionSettings, FORMAT, MANIFEST, Manifest, SETTINGS_SETTING, Widget, chart_lines, chart_step, split, valid_name};
 use ygg_core::health::now_unix;
-use ygg_core::history::HOUR;
 use ygg_core::probe::SCHEDULES_SETTING;
 use ygg_ipc::{ChartLine, ExtensionInfo, ExtensionPage, HostSuggestion, PlaybookInfo, ProbeDetail, ProbeSource, Suggestions, ValueSuggestion};
 use ygg_store::Store;
@@ -522,7 +521,7 @@ pub async fn page(state: &State, id: &str) -> Result<Option<ExtensionPage>> {
             let probe = format!("{id}/{probe}");
             // Each step holds a reading of the probe, however often it runs.
             let every = probes.iter().find(|p| p.info.id == probe).and_then(|p| schedules.get(&probe).and_then(|s| s.every_secs).or(p.info.every_secs));
-            let step = chart_step(*days, every.unwrap_or(HOUR));
+            let step = chart_step(*days, every.unwrap_or_default());
             let points = store.probe_history(&probe, name, now.saturating_sub(u64::from(*days) * 86_400))?;
             charts.extend(chart_lines(&points, step).into_iter().map(|(ip, points)| ChartLine { value: value.clone(), days: *days, ip, step, points }));
         }
