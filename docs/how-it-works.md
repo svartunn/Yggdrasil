@@ -26,6 +26,7 @@ The diagrams are Mermaid; VS Code's Markdown preview and GitHub draw them.
 | [Health checks](workflows/health-checks.md) | The five-minute check of every host, and its history |
 | [Running a playbook](workflows/playbook-runs.md) | From Run to Ansible to the log, ad-hoc commands too |
 | [Schedules](workflows/schedules.md) | Playbooks on a timer, and the built-in jobs |
+| [Probes](workflows/probes.md) | Short scripts of your own, streamed to hosts over SSH on their own schedule |
 | [ABOM scans](workflows/abom-scans.md) | What's on each host: packages, ports, SSH, firewall, certificates |
 | [Vulnerability check](workflows/vulnerability-check.md) | Fedora advisories and OSV.dev against what's installed |
 | [Docker](workflows/docker.md) | Container actions, scheduled updates, read-only health |

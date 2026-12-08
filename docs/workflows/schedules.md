@@ -6,6 +6,7 @@ Part of [How Yggdrasil works](../how-it-works.md).
 minute (and whenever a schedule is saved), and fires every enabled schedule whose
 cron time has come. **Run now** fires one immediately. Times missed while the
 service was stopped are **not** caught up. A schedule never overlaps itself.
+Probes have their own scheduler, not this one: see [Probes](probes.md).
 
 ```mermaid
 flowchart TD

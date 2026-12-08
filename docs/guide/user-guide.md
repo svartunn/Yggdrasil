@@ -316,6 +316,32 @@ Yggdrasil's own playbooks can't be changed or deleted.
 
 ![New playbook: a name, the YAML, and a check before it's saved.](images/new-playbook.png)
 
+## Probes
+
+A probe is a short script of your own that Yggdrasil streams to hosts over SSH
+on its own schedule, leaving nothing behind: failed systemd units, a pool's
+health, a disk's temperature. It prints one JSON object of named values, and
+Yggdrasil keeps each host's latest reading and the numbers' history. The
+health check is the built-in one. Probes run apart from the health checks, so
+neither ever waits for the other.
+
+| Task | In the window | On the command line |
+|---|---|---|
+| See every probe | **Playbooks**: **Probes**, at the top | `yggdrasil probes` |
+| See one's readings and script | Its row | `yggdrasil probes show failed-units` |
+| Write one | **+** by **Probes** | `yggdrasil probes add failed-units failed-units.sh` |
+| Change or delete one | Its row: **Edit**, **Delete…** | `yggdrasil probes update` / `remove` |
+| Pick its hosts and how often it runs | **Schedules**: **Probes**, **Change…** | |
+| Run it now | Its row: **Check now** | `yggdrasil probes check failed-units` |
+| One of its numbers over time | | `yggdrasil probes history failed-units failed` |
+
+**Writing a probe.** It starts with a header (its name, what it's for, how often
+it runs, its time limit and its interpreter); a new one in the window starts
+from one that passes the check. Save checks the header and the script's syntax
+and saves only if both pass. It runs as the host's login, so keep it to reading:
+anything that changes a host belongs in a playbook. A new probe has no hosts
+until you pick them. [Probes](../workflows/probes.md) has the details.
+
 ## Runs
 
 Every playbook, command, scan and check is a **run**, with its full log.

@@ -6,8 +6,12 @@ Part of the probes and extensions spec (`../spec.md`).
 
 **Blocked by:** 04 (Probes on their own schedule), 06 (Writing your own probes)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The docs page covers writing, testing by hand, adding and scheduling a probe, with an example that uses documentation addresses and example names only.
-- [ ] The skill tells an agent how to write, check and test a probe, and when a playbook fits better.
-- [ ] The README and the user guide mention probes, and the user guide PDF is rebuilt.
+- [x] The docs page covers writing, testing by hand, adding and scheduling a probe, with an example that uses documentation addresses and example names only.
+- [x] The skill tells an agent how to write, check and test a probe, and when a playbook fits better.
+- [x] The README and the user guide mention probes, and the user guide PDF is rebuilt.
+
+## Comments
+
+- 2026-12-07: Done on branch `probes-and-extensions`: `docs/workflows/probes.md` (linked from How it works and the schedules doc), the `yggdrasil-probes` skill in `.claude/skills/`, a Probes section in the user guide (PDF rebuilt) and a line in the README. The guide's example (failed systemd units) was syntax-checked and run on a real machine: one JSON object.

@@ -37,6 +37,9 @@ against them.
   settings, firewall, certificates, Docker), checked against OSV.dev and Fedora's
   advisories; risks you accept stop alerting until they expire.
 - **Docker**: containers and Compose projects on every host, with newer images.
+- **Probes**: short scripts of your own (shell or Python) that Yggdrasil streams
+  to hosts over SSH on their own schedule, leaving nothing behind, with each
+  host's latest figures and their history.
 - **Schedules** for any of it, and secrets kept encrypted with age.
 
 ## Platform support
