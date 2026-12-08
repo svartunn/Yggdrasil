@@ -1068,6 +1068,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_python_probe_reads_its_settings() {
+        let (_tmp, socket, state) = service().await;
+        let odd = "it's \"quoted\" and $(not run)";
+        state.store.put_host(&named("192.0.2.10", odd)).unwrap();
+        let mut c = Conn::open(&socket).await;
+        let body = "import json\nprint(json.dumps({'host': YGG['host'], 'name': YGG['name']}))\n";
+        let text = probe_file("Who", "Its own host.", body).replace("interpreter: sh", "interpreter: python3").replace("#!/bin/sh", "#!/usr/bin/env python3");
+        probe_on(&mut c, &state, "who.py", &text, &["192.0.2.10"]).await;
+        let got = readings(c.ask(Request::CheckProbe { id: "who".into() }).await);
+        let values = got[0].values.as_ref().unwrap_or_else(|| panic!("it didn't answer: {:?}", got[0].error));
+        assert_eq!((values["host"].as_str(), values["name"].as_str()), (Some("192.0.2.10"), Some(odd)));
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_never_stops_printing_is_stopped_past_64_kb() {
+        let (_tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let mut c = Conn::open(&socket).await;
+        probe_on(&mut c, &state, "flood.sh", &timed_probe_file("Flood", "It never stops.", "30s", "yes\n"), &["192.0.2.10"]).await;
+        let started = std::time::Instant::now();
+        let got = readings(c.ask(Request::CheckProbe { id: "flood".into() }).await);
+        assert!(got[0].error.as_deref().is_some_and(|e| e.contains("64 KB")), "{:?}", got[0].error);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "stopped at once, not left to run for its 30 seconds");
+    }
+
+    #[tokio::test]
     async fn operators_check_probes_and_only_admins_pick_their_hosts() {
         let (_tmp, socket, state) = service().await;
         state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();

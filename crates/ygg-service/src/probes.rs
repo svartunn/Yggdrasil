@@ -414,18 +414,19 @@ async fn take_reading(reach: Reach, probe: &ProbeDetail, host: &Host) -> Reading
     let text = format!("{}{}", prelude(&info.interpreter, &settings), probe.script);
     let command = if info.interpreter == "python3" { "python3 -" } else { "sh -s" };
     let started = Instant::now();
-    let outcome = reach.stream(host, command, text.as_bytes(), Duration::from_secs(limit)).await;
+    // One byte past the most it may print is enough to know it printed too much.
+    let outcome = reach.stream(host, command, text.as_bytes(), Duration::from_secs(limit), MAX_OUTPUT + 1).await;
     let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let read = match outcome {
         Err(Stopped::TimedOut) => Err(format!("took longer than {}", short_duration(limit))),
         Err(Stopped::Io(e)) => Err(format!("running ssh: {e}")),
+        Ok(out) if out.cut_short || out.stdout.len() > MAX_OUTPUT => Err("printed more than 64 KB".to_owned()),
         Ok(out) if out.status.code() == Some(255) && reach == Reach::Ssh => Err(classify_ssh_error(&String::from_utf8_lossy(&out.stderr)).1),
         Ok(out) if !out.status.success() => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let why = stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).map(|l| format!(": {l}")).unwrap_or_default();
             Err(out.status.code().map_or_else(|| "was stopped by a signal".to_owned(), |code| format!("exited with {code}{why}")))
         }
-        Ok(out) if out.stdout.len() > MAX_OUTPUT => Err("printed more than 64 KB".to_owned()),
         Ok(out) => serde_json::from_slice::<serde_json::Map<String, Value>>(&out.stdout).map_err(|_| "didn't print one JSON object".to_owned()),
     };
     let (values, error) = match read {

@@ -3,10 +3,10 @@
 //! written on it (ADR 0011). Tests swap SSH for a stand-in that runs the same
 //! script on this machine.
 
-use std::process::{Output, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use ygg_core::Host;
 use ygg_core::paths::expand_tilde;
@@ -21,6 +21,19 @@ pub enum Reach {
     Local,
 }
 
+/// What's kept of what a script wrote to stderr (it only explains a failure).
+const STDERR_MOST: u64 = 64 * 1024;
+
+/// What came back from a script.
+#[derive(Debug)]
+pub struct Ran {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// It printed the most asked for, so it was stopped there.
+    pub cut_short: bool,
+}
+
 /// Why a script didn't run to its end.
 #[derive(Debug)]
 pub enum Stopped {
@@ -32,8 +45,10 @@ pub enum Stopped {
 
 impl Reach {
     /// Streams `script` on standard input into `interpreter` on `host`
-    /// (`sh -s`, `python3 -`), and waits for it at most `limit`.
-    pub async fn stream(self, host: &Host, interpreter: &str, script: &[u8], limit: Duration) -> Result<Output, Stopped> {
+    /// (`sh -s`, `python3 -`), and waits for it at most `limit`. Once it has
+    /// printed `most` bytes it's stopped, so a script stuck printing can't fill
+    /// the service's memory.
+    pub async fn stream(self, host: &Host, interpreter: &str, script: &[u8], limit: Duration, most: usize) -> Result<Ran, Stopped> {
         let mut cmd = match self {
             Reach::Ssh => ssh(host, interpreter),
             Reach::Local => {
@@ -49,10 +64,30 @@ impl Reach {
                 stdin.write_all(script).await?;
                 // Dropping it closes stdin, so the interpreter sees the end of the script.
             }
-            child.wait_with_output().await
+            let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) else {
+                unreachable!("both are piped");
+            };
+            let errors = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = (&mut err).take(STDERR_MOST).read_to_end(&mut buf).await;
+                // Past that it's only drained, so the script never waits on a full pipe.
+                let _ = tokio::io::copy(&mut err, &mut tokio::io::sink()).await;
+                buf
+            });
+            let mut stdout = Vec::new();
+            (&mut out).take(most as u64).read_to_end(&mut stdout).await?;
+            // Past the most it may print: the rest isn't read, and it's stopped.
+            drop(out);
+            let cut_short = stdout.len() >= most;
+            if cut_short {
+                let _ = child.start_kill();
+            }
+            let status = child.wait().await?;
+            let stderr = errors.await.unwrap_or_default();
+            Ok(Ran { status, stdout, stderr, cut_short })
         };
         match tokio::time::timeout(limit, run).await {
-            Ok(Ok(output)) => Ok(output),
+            Ok(Ok(ran)) => Ok(ran),
             Ok(Err(e)) => Err(Stopped::Io(e)),
             Err(_) => Err(Stopped::TimedOut),
         }

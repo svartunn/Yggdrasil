@@ -25,6 +25,9 @@ use ygg_core::run::{ABOM_SCAN_ACTION, HostRecap, Outcome, RunEvent, RunId, RunKi
 use crate::State;
 use crate::reach::{Reach, Stopped};
 
+/// The most a scan may print: far more than any host's packages and settings.
+const SCAN_MOST: usize = 64 * 1024 * 1024;
+
 /// dnf may refresh its metadata for the advisories, so allow for a slow mirror.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(240);
 const PARALLEL: usize = 8;
@@ -355,7 +358,7 @@ async fn scan_host(reach: Reach, host: &Host) -> Abom {
         running_kernel_package: None,
     };
 
-    let output = match reach.stream(host, "sh -s", SCRIPT.as_bytes(), SCAN_TIMEOUT).await {
+    let output = match reach.stream(host, "sh -s", SCRIPT.as_bytes(), SCAN_TIMEOUT, SCAN_MOST).await {
         Ok(output) => output,
         Err(Stopped::Io(e)) => {
             abom.error = Some(format!("running ssh: {e}"));
