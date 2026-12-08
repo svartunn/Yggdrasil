@@ -769,10 +769,11 @@ fn timing(s: &State, p: &ProbeInfo) -> String {
                 Some(name) => format!("From the {name} extension"),
                 None => "Yours".to_owned(),
             };
-            if p.schedule.hosts.is_empty() && p.schedule.groups.is_empty() {
-                format!("{whose}. No hosts yet, so it doesn't run: pick them on the Schedules page.")
-            } else {
-                format!("{whose}. {}", crate::schedules::probe_timing(p))
+            let none = p.schedule.hosts.is_empty() && p.schedule.groups.is_empty();
+            match &p.extension {
+                _ if p.settings_only || !none => format!("{whose}. {}", crate::schedules::probe_timing(p)),
+                Some(name) => format!("{whose}. No hosts yet, so it doesn't run: pick them in Settings on the {name} page."),
+                None => format!("{whose}. No hosts yet, so it doesn't run: pick them on the Schedules page."),
             }
         }
     }

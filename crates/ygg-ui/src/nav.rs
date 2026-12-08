@@ -265,16 +265,16 @@ pub fn hosts_needing_you(s: &State) -> usize {
 /// One page's row: its icon (with a status dot on it when collapsed), and its
 /// name, count and status when expanded. Collapsed, hovering it shows the name.
 fn nav_row(k: &Kit, s: &State, page: Page, label: &str, glyph: &'static Icon, detail: String, mark: Option<Color>) -> El {
-    let row = Entry { key: format!("nav-{label}"), label, glyph, detail, mark, selected: s.shown_page() == page };
-    nav_entry(k, s, row, move |s: &mut State| s.page = page)
+    let entry = Entry { key: format!("nav-{label}"), label, glyph, detail, mark, selected: s.shown_page() == page };
+    nav_entry(k, s, entry, move |s: &mut State| s.page = page)
 }
 
 /// An extension's row: its icon (or the plain one) and its name.
 fn extension_row(k: &Kit, s: &State, e: &ygg_ipc::ExtensionInfo) -> El {
     let selected = s.shown_page() == Page::Extension && s.extension_open.as_deref() == Some(e.id.as_str());
-    let row = Entry { key: format!("nav-ext-{}", e.id), label: &e.name, glyph: crate::extensions::glyph(e), detail: String::new(), mark: None, selected };
+    let entry = Entry { key: format!("nav-ext-{}", e.id), label: &e.name, glyph: crate::extensions::glyph(e), detail: String::new(), mark: None, selected };
     let id = e.id.clone();
-    nav_entry(k, s, row, move |s: &mut State| crate::extensions::open(s, &id))
+    nav_entry(k, s, entry, move |s: &mut State| crate::extensions::open(s, &id))
 }
 
 /// What a row in the rail shows.
@@ -289,6 +289,7 @@ struct Entry<'a> {
     selected: bool,
 }
 
+/// A row in the rail: `go` opens its page.
 fn nav_entry(k: &Kit, s: &State, entry: Entry, go: impl Fn(&mut State) + 'static) -> El {
     let Entry { key, label, glyph, detail, mark, selected } = entry;
     let (ink, tint) = if selected { (k.c.text_base, k.c.icon_base) } else { (k.c.text_muted, k.c.icon_muted) };

@@ -367,7 +367,7 @@ pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
     let targets: Vec<Host> = schedule.members(&hosts).into_iter().cloned().collect();
     if targets.is_empty() {
         match &info.extension {
-            Some(extension) => bail!("{} has no hosts yet: pick the {extension} extension's in Settings on its page", info.name),
+            Some(extension) => bail!("{} has no hosts yet: pick them in Settings on the {extension} page", info.name),
             None => bail!("{} has no hosts yet: pick them on the Schedules page", info.name),
         }
     }

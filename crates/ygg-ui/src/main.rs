@@ -2665,6 +2665,45 @@ mod tests {
     }
 
     #[test]
+    fn an_extensions_probe_stays_on_its_hosts_until_given_its_own() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Schedules;
+        s.me = (Some("laptop".into()), ygg_core::device::Role::Admin);
+        let mut nas = Host::new("192.0.2.10".parse().unwrap());
+        nas.name = Some("nas".into());
+        s.hosts = vec![nas];
+        // On the extension's hosts (the service fills them in), and one only its Settings runs.
+        let mut players = probe_info("game/players", ygg_ipc::ProbeSource::Extension, None, None);
+        players.extension = Some("Test game".into());
+        players.extension_hosts = true;
+        players.schedule.hosts.insert("192.0.2.10".parse().unwrap());
+        let mut find = probe_info("game/find", ygg_ipc::ProbeSource::Extension, None, None);
+        find.extension = Some("Test game".into());
+        find.settings_only = true;
+        s.probes = vec![players, find];
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "On the Test game extension's hosts: nas (192.0.2.10)."), "{t:?}");
+        assert!(t.iter().any(|t| t == "It runs only when Settings opens on the Test game page, to suggest values."), "{t:?}");
+        assert!(rt.find("probe-onoff-game/find").is_none() && rt.find("probe-hosts-game/find").is_none(), "nothing to set for it");
+
+        // Off keeps it on the extension's hosts, not on a copy of them.
+        click(&mut rt, "probe-onoff-game/players");
+        let saved = rx.try_iter().find_map(|c| if let Cmd::SaveProbeSchedule(_, schedule) = c { Some(schedule) } else { None });
+        assert!(saved.is_some_and(|s| s.off && s.hosts.is_empty() && s.groups.is_empty()));
+        // Its own hosts start empty, and the dialog says what that means.
+        click(&mut rt, "probe-hosts-game/players");
+        settle(&mut rt);
+        assert!(rt.state.probe_hosts_form.as_ref().is_some_and(|f| f.hosts.is_empty() && f.groups.is_empty()));
+        assert!(rt.find("probe-hosts-extension").is_some());
+    }
+
+    #[test]
     fn admins_set_how_often_a_probe_runs_and_turn_it_off() {
         let (tx, rx) = mpsc::channel();
         let mut s = init();

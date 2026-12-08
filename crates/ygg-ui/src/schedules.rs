@@ -327,6 +327,8 @@ pub fn view(s: &State, k: &Kit) -> PageView {
 pub struct ProbeHostsForm {
     pub id: String,
     pub name: String,
+    /// The extension it comes with, whose hosts it runs on while none are ticked.
+    pub extension: Option<String>,
     pub hosts: BTreeSet<IpAddr>,
     pub groups: BTreeSet<String>,
     /// How often, as typed (`5m`); empty: as its header suggests.
@@ -339,10 +341,11 @@ pub struct ProbeHostsForm {
 
 impl ProbeHostsForm {
     fn of(p: &ProbeInfo) -> Self {
-        let s = &p.schedule;
+        let s = own_schedule(p);
         ProbeHostsForm {
             id: p.id.clone(),
             name: p.name.clone(),
+            extension: p.extension.clone(),
             hosts: s.hosts.clone(),
             groups: s.groups.clone(),
             every: TextEdit::new(s.every_secs.map(short_duration).unwrap_or_default()),
@@ -378,8 +381,22 @@ pub fn every_words(secs: u64) -> String {
     if n == 1 { unit.to_owned() } else { format!("{n} {unit}s") }
 }
 
+/// A probe's own schedule: an extension's probe on the extension's hosts
+/// (having none of its own) keeps none, so it stays on them as they change.
+fn own_schedule(p: &ProbeInfo) -> ProbeSchedule {
+    let mut own = p.schedule.clone();
+    if p.extension_hosts {
+        own.hosts.clear();
+        own.groups.clear();
+    }
+    own
+}
+
 /// How often one of your probes runs, in words: "Every 15 minutes." or "Off."
 pub fn probe_timing(p: &ProbeInfo) -> String {
+    if p.settings_only {
+        return format!("It runs only when Settings opens on the {} page, to suggest values.", p.extension.as_deref().unwrap_or_default());
+    }
     if p.schedule.off {
         return "Off: it runs only with Check now.".into();
     }
@@ -399,6 +416,16 @@ fn probes_section(s: &State, k: &Kit) -> Option<El> {
     let mut list = col().key("probe-schedules").w_full().gap(10.0).child(text("Probes").font(crate::theme::heading()).color(k.c.text_base));
     for p in probes {
         let none = p.schedule.hosts.is_empty() && p.schedule.groups.is_empty();
+        let mut about = col()
+            .grow(1.0)
+            .shrink()
+            .gap(3.0)
+            .child(text(p.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(text(probe_timing(p)).font(k.ty.ui).color(if p.schedule.off || p.settings_only { theme::muted() } else { k.c.text_base }).wrap());
+        // One that only suggests settings has no hosts or timing to set.
+        if !p.settings_only {
+            about = about.child(text(where_it_runs(s, p)).font(k.ty.ui).color(if none { theme::muted() } else { k.c.text_base }).wrap());
+        }
         let mut r = row()
             .key(format!("probe-schedule-{}", p.id))
             .w_full()
@@ -407,17 +434,9 @@ fn probes_section(s: &State, k: &Kit) -> Option<El> {
             .radius(k.radius.md)
             .border(1.0, theme::color(theme::LINE))
             .center_y()
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .gap(3.0)
-                    .child(text(p.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
-                    .child(text(probe_timing(p)).font(k.ty.ui).color(if p.schedule.off { theme::muted() } else { k.c.text_base }))
-                    .child(text(where_it_runs(s, &p.schedule)).font(k.ty.ui).color(if none { theme::muted() } else { k.c.text_base }).wrap()),
-            );
-        if s.can_admin() {
-            let (id, flip) = (p.id.clone(), ProbeSchedule { off: !p.schedule.off, ..p.schedule.clone() });
+            .child(about);
+        if s.can_admin() && !p.settings_only {
+            let (id, flip) = (p.id.clone(), ProbeSchedule { off: !p.schedule.off, ..own_schedule(p) });
             let form = ProbeHostsForm::of(p);
             r = r
                 .child(
@@ -439,14 +458,24 @@ fn probes_section(s: &State, k: &Kit) -> Option<El> {
     Some(list)
 }
 
-/// "On the lan group, nas (192.0.2.10)." or that it has none.
-fn where_it_runs(s: &State, schedule: &ProbeSchedule) -> String {
+/// "On the lan group, nas (192.0.2.10)." or that it has none; for an
+/// extension's probe, whether those are the extension's hosts.
+fn where_it_runs(s: &State, p: &ProbeInfo) -> String {
+    let schedule = &p.schedule;
     if schedule.hosts.is_empty() && schedule.groups.is_empty() {
-        return "No hosts yet, so it doesn't run.".into();
+        return match &p.extension {
+            Some(name) => format!("No hosts yet, so it doesn't run: pick them in Settings on the {name} page."),
+            None => "No hosts yet, so it doesn't run.".into(),
+        };
     }
     let mut on: Vec<String> = schedule.groups.iter().map(|g| format!("the {g} group")).collect();
     on.extend(schedule.hosts.iter().map(|ip| s.hosts.iter().find(|h| h.ip == *ip).map_or_else(|| ip.to_string(), ToString::to_string)));
-    format!("On {}.", on.join(", "))
+    let on = on.join(", ");
+    match &p.extension {
+        Some(name) if p.extension_hosts => format!("On the {name} extension's hosts: {on}."),
+        Some(name) => format!("On {on}, instead of the {name} extension's hosts."),
+        None => format!("On {on}."),
+    }
 }
 
 /// Groups first, then (below a divider) single hosts, as in the schedule form.
@@ -465,6 +494,15 @@ fn probe_hosts_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         how_often = how_often.child(text(why.clone()).font(k.ty.text_xsmall).color(theme::color(theme::EMBER)).key("probe-every-error"));
     }
     let mut groups_list = col().w_full().gap(6.0).child(heading("Groups"));
+    if let Some(name) = &f.extension {
+        groups_list = groups_list.child(
+            text(format!("With none ticked, it runs on the {name} extension's hosts."))
+                .font(k.ty.text_xsmall)
+                .color(theme::muted())
+                .wrap()
+                .key("probe-hosts-extension"),
+        );
+    }
     let groups: BTreeSet<String> = s.hosts.iter().flat_map(|h| h.groups.iter().cloned()).collect();
     if groups.is_empty() {
         groups_list = groups_list.child(text("No groups yet.").font(k.ty.ui).color(theme::muted()));
@@ -504,6 +542,8 @@ fn probe_hosts_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     }
     let body = col()
         .w_full()
+        .px(16.0)
+        .pb(16.0)
         .gap(16.0)
         .child(how_often)
         .child(

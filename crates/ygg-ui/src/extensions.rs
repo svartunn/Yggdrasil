@@ -412,144 +412,25 @@ fn save(s: &mut State) {
 
 pub fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(f) = &s.extension_settings else { return };
-    let heading = |t: &str| text(t.to_owned()).font(k.ty.ui_medium).color(k.c.text_base);
-    let note = |t: String| text(t).font(k.ty.text_xsmall).color(theme::muted()).wrap();
     let suggested = f.suggestions.as_ref().and_then(|r| r.as_ref().ok());
-
-    // Its hosts, as on the Schedules page: groups, then hosts, the ones its
-    // scans point at marked.
-    let mut groups_part = col().w_full().gap(6.0).child(heading("Groups"));
-    let groups: BTreeSet<String> = s.hosts.iter().flat_map(|h| h.groups.iter().cloned()).collect();
-    if groups.is_empty() {
-        groups_part = groups_part.child(text("No groups yet.").font(k.ty.ui).color(theme::muted()));
-    }
-    for g in groups {
-        let (name, size) = (g.clone(), s.hosts.iter().filter(|h| h.groups.contains(&g)).count());
-        groups_part = groups_part.child(
-            Checkbox::new(f.groups.contains(&g))
-                .label(format!("{g} ({})", theme::count(size, "host", "hosts")))
-                .on_toggle(move |s: &mut State| {
-                    if let Some(f) = s.extension_settings.as_mut()
-                        && !f.groups.remove(&name)
-                    {
-                        f.groups.insert(name.clone());
-                    }
-                })
-                .build(k)
-                .key(format!("ext-group-{g}")),
-        );
-    }
-    let mut hosts_part = col().w_full().gap(6.0).child(heading("Hosts"));
-    for h in &s.hosts {
-        let ip = h.ip;
-        let mut tick = Checkbox::new(f.hosts.contains(&ip)).label(h.to_string()).on_toggle(move |s: &mut State| {
-            if let Some(f) = s.extension_settings.as_mut()
-                && !f.hosts.remove(&ip)
-            {
-                f.hosts.insert(ip);
-            }
-        });
-        if let Some(why) = suggested.and_then(|sg| sg.hosts.iter().find(|x| x.ip == ip)) {
-            tick = tick.description(format!("Suggested: {}", why.why));
-        }
-        hosts_part = hosts_part.child(tick.build(k).key(format!("ext-host-{ip}")));
-    }
-    if s.hosts.is_empty() {
-        hosts_part = hosts_part.child(text("No hosts yet: add them on the Hosts page.").font(k.ty.ui).color(theme::muted()));
-    }
-
-    // Its settings, each with what its probes read on its hosts.
-    let mut fields = col().w_full().gap(14.0);
-    for x in &f.settings {
-        let label = if x.required { x.label.clone() } else { format!("{} (optional)", x.label) };
-        let current = f.values.get(&x.name).map_or("", |e| e.text.as_str());
-        let mut block = col().w_full().gap(4.0);
-        if x.choices.is_empty() {
-            let (name, empty) = (x.name.clone(), TextEdit::new(""));
-            block = block.child(text(label).font(k.ty.ui).color(theme::muted())).child(
-                TextInput::new(f.values.get(&x.name).unwrap_or(&empty))
-                    .label(x.label.clone())
-                    .on_edit(move |s: &mut State| value_edit(s, &name))
-                    .build(k)
-                    .w_full()
-                    .key(format!("ext-setting-{}", x.name)),
-            );
-        } else {
-            let mut group = RadioGroup::new();
-            let unset = (!x.required).then(String::new);
-            for choice in unset.iter().chain(&x.choices) {
-                let (name, value) = (x.name.clone(), choice.clone());
-                let words = if choice.is_empty() { "Not set".to_owned() } else { choice.clone() };
-                group = group.item(RadioItem::new(words, current == choice).on_select(move |s: &mut State| set_value(s, &name, &value)));
-            }
-            block = block
-                .child(text(label).font(k.ty.ui).color(theme::muted()).a11y_hidden())
-                .child(group.build(k).label(x.label.clone()).key(format!("ext-setting-{}", x.name)));
-        }
-        if !x.help.is_empty() {
-            block = block.child(note(x.help.clone()));
-        }
-        // The same value from several hosts is one suggestion.
-        let mut offers: Vec<(String, Vec<String>)> = Vec::new();
-        for v in suggested.iter().flat_map(|sg| &sg.values).filter(|v| v.setting == x.name) {
-            let on = s.hosts.iter().find(|h| h.ip == v.ip).map_or_else(|| v.ip.to_string(), short_name);
-            match offers.iter_mut().find(|(value, _)| *value == v.value) {
-                Some((_, on_hosts)) => on_hosts.push(on),
-                None => offers.push((v.value.clone(), vec![on])),
-            }
-        }
-        if !offers.is_empty() {
-            let mut chips = row().w_full().gap(6.0).flex_wrap().key(format!("ext-suggest-{}", x.name));
-            for (i, (value, on)) in offers.into_iter().enumerate() {
-                let name = x.name.clone();
-                chips = chips.child(
-                    Button::new(format!("{value} (on {})", on.join(", ")))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| set_value(s, &name, &value))
-                        .build(k)
-                        .key(format!("ext-suggest-{}-{i}", x.name)),
-                );
-            }
-            block = block.child(chips);
-        }
-        fields = fields.child(block);
-    }
-
-    // How asking went.
-    let mut asking = row().w_full().gap(10.0).center_y().key("ext-suggestions");
-    asking = match &f.suggestions {
-        None => asking.child(note("Asking its probes for suggestions…".into()).grow(1.0)),
-        Some(Err(why)) => asking.child(note(format!("Couldn't get suggestions: {why}")).grow(1.0)),
-        Some(Ok(sg)) if !sg.problems.is_empty() => asking.child(note(format!("Some suggestions are missing: {}.", sg.problems.join("; "))).grow(1.0)),
-        Some(Ok(_)) => asking.child(row().grow(1.0)),
-    };
-    if f.suggestions.is_some() && !f.members(&s.hosts).is_empty() {
-        asking = asking.child(
-            Button::new("Suggest again")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(suggest_again)
-                .build(k)
-                .help("Runs its suggesting probes on the hosts ticked above")
-                .key("ext-suggest-again"),
-        );
-    }
-
     let mut scroll = col()
         .key(format!("ext-settings-fields-{}", f.opened))
         .w_full()
         .max_h(480.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .gap(12.0)
-        .child(note("Its probes read these hosts, unless a probe has hosts of its own on the Schedules page.".into()))
-        .child(groups_part)
+        .child(note(k, "Its probes read these hosts, unless a probe has hosts of its own on the Schedules page.".into()))
+        .child(groups_part(s, k, f))
         .child(rune::el().w_full().h(1.0).fill(theme::color(theme::LINE)))
-        .child(hosts_part);
+        .child(hosts_part(s, k, f, suggested));
     if !f.settings.is_empty() {
+        let mut fields = col().w_full().gap(14.0);
+        for x in &f.settings {
+            fields = fields.child(setting_field(s, k, f, x, suggested));
+        }
         scroll = scroll.child(rune::el().w_full().h(1.0).fill(theme::color(theme::LINE))).child(fields);
     }
-    let mut body = col().w_full().px(16.0).pb(16.0).gap(16.0).child(scroll).child(asking);
+    let mut body = col().w_full().px(16.0).pb(16.0).gap(16.0).child(scroll).child(asking(s, k, f));
     if let Some(e) = &f.error {
         body = body.child(text(e.clone()).font(k.ty.ui).color(theme::color(theme::EMBER)).wrap().key("ext-settings-error"));
     }
@@ -568,4 +449,142 @@ pub fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .on_close(|s: &mut State| s.extension_settings = None)
         .child(body)
         .build(k, layer);
+}
+
+fn heading(k: &Kit, t: &str) -> El {
+    text(t.to_owned()).font(k.ty.ui_medium).color(k.c.text_base)
+}
+
+fn note(k: &Kit, t: String) -> El {
+    text(t).font(k.ty.text_xsmall).color(theme::muted()).wrap()
+}
+
+/// Its groups, as on the Schedules page.
+fn groups_part(s: &State, k: &Kit, f: &SettingsForm) -> El {
+    let mut out = col().w_full().gap(6.0).child(heading(k, "Groups"));
+    let groups: BTreeSet<String> = s.hosts.iter().flat_map(|h| h.groups.iter().cloned()).collect();
+    if groups.is_empty() {
+        out = out.child(text("No groups yet.").font(k.ty.ui).color(theme::muted()));
+    }
+    for g in groups {
+        let (name, size) = (g.clone(), s.hosts.iter().filter(|h| h.groups.contains(&g)).count());
+        out = out.child(
+            Checkbox::new(f.groups.contains(&g))
+                .label(format!("{g} ({})", theme::count(size, "host", "hosts")))
+                .on_toggle(move |s: &mut State| {
+                    if let Some(f) = s.extension_settings.as_mut()
+                        && !f.groups.remove(&name)
+                    {
+                        f.groups.insert(name.clone());
+                    }
+                })
+                .build(k)
+                .key(format!("ext-group-{g}")),
+        );
+    }
+    out
+}
+
+/// Its hosts, those its scans point at marked.
+fn hosts_part(s: &State, k: &Kit, f: &SettingsForm, suggested: Option<&Suggestions>) -> El {
+    let mut out = col().w_full().gap(6.0).child(heading(k, "Hosts"));
+    if s.hosts.is_empty() {
+        out = out.child(text("No hosts yet: add them on the Hosts page.").font(k.ty.ui).color(theme::muted()));
+    }
+    for h in &s.hosts {
+        let ip = h.ip;
+        let mut tick = Checkbox::new(f.hosts.contains(&ip)).label(h.to_string()).on_toggle(move |s: &mut State| {
+            if let Some(f) = s.extension_settings.as_mut()
+                && !f.hosts.remove(&ip)
+            {
+                f.hosts.insert(ip);
+            }
+        });
+        if let Some(why) = suggested.and_then(|sg| sg.hosts.iter().find(|x| x.ip == ip)) {
+            tick = tick.description(format!("Suggested: {}", why.why));
+        }
+        out = out.child(tick.build(k).key(format!("ext-host-{ip}")));
+    }
+    out
+}
+
+/// One setting's field (text, or a choice), with what its probes read on its
+/// hosts as buttons that fill it in.
+fn setting_field(s: &State, k: &Kit, f: &SettingsForm, x: &Setting, suggested: Option<&Suggestions>) -> El {
+    let label = if x.required { x.label.clone() } else { format!("{} (optional)", x.label) };
+    let mut out = col().w_full().gap(4.0);
+    if x.choices.is_empty() {
+        let (name, empty) = (x.name.clone(), TextEdit::new(""));
+        out = out.child(text(label).font(k.ty.ui).color(theme::muted())).child(
+            TextInput::new(f.values.get(&x.name).unwrap_or(&empty))
+                .label(x.label.clone())
+                .on_edit(move |s: &mut State| value_edit(s, &name))
+                .build(k)
+                .w_full()
+                .key(format!("ext-setting-{}", x.name)),
+        );
+    } else {
+        let current = f.values.get(&x.name).map_or("", |e| e.text.as_str());
+        let mut group = RadioGroup::new();
+        let unset = (!x.required).then(String::new);
+        for choice in unset.iter().chain(&x.choices) {
+            let (name, value) = (x.name.clone(), choice.clone());
+            let words = if choice.is_empty() { "Not set".to_owned() } else { choice.clone() };
+            group = group.item(RadioItem::new(words, current == choice).on_select(move |s: &mut State| set_value(s, &name, &value)));
+        }
+        out = out
+            .child(text(label).font(k.ty.ui).color(theme::muted()).a11y_hidden())
+            .child(group.build(k).label(x.label.clone()).key(format!("ext-setting-{}", x.name)));
+    }
+    if !x.help.is_empty() {
+        out = out.child(note(k, x.help.clone()));
+    }
+    // The same value from several hosts is one suggestion.
+    let mut offers: Vec<(String, Vec<String>)> = Vec::new();
+    for v in suggested.iter().flat_map(|sg| &sg.values).filter(|v| v.setting == x.name) {
+        let on = s.hosts.iter().find(|h| h.ip == v.ip).map_or_else(|| v.ip.to_string(), short_name);
+        match offers.iter_mut().find(|(value, _)| *value == v.value) {
+            Some((_, on_hosts)) => on_hosts.push(on),
+            None => offers.push((v.value.clone(), vec![on])),
+        }
+    }
+    if !offers.is_empty() {
+        let mut chips = row().w_full().gap(6.0).flex_wrap().key(format!("ext-suggest-{}", x.name));
+        for (i, (value, on)) in offers.into_iter().enumerate() {
+            let name = x.name.clone();
+            chips = chips.child(
+                Button::new(format!("{value} (on {})", on.join(", ")))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| set_value(s, &name, &value))
+                    .build(k)
+                    .key(format!("ext-suggest-{}-{i}", x.name)),
+            );
+        }
+        out = out.child(chips);
+    }
+    out
+}
+
+/// How asking for suggestions went, and Suggest again.
+fn asking(s: &State, k: &Kit, f: &SettingsForm) -> El {
+    let out = row().w_full().gap(10.0).center_y().key("ext-suggestions");
+    let mut out = match &f.suggestions {
+        None => out.child(note(k, "Asking its probes for suggestions…".into()).grow(1.0)),
+        Some(Err(why)) => out.child(note(k, format!("Couldn't get suggestions: {why}")).grow(1.0)),
+        Some(Ok(sg)) if !sg.problems.is_empty() => out.child(note(k, format!("Some suggestions are missing: {}.", sg.problems.join("; "))).grow(1.0)),
+        Some(Ok(_)) => out.child(row().grow(1.0)),
+    };
+    if f.suggestions.is_some() && !f.members(&s.hosts).is_empty() {
+        out = out.child(
+            Button::new("Suggest again")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(suggest_again)
+                .build(k)
+                .help("Runs its suggesting probes on the hosts ticked above")
+                .key("ext-suggest-again"),
+        );
+    }
+    out
 }

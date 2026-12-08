@@ -224,8 +224,12 @@ runs, "Every 15 minutes." (its header's suggestion until changed), and where:
 run. Admins get an on/off switch (off, it runs only with Check now) and
 **Change…**: how often (`5m`, `1h`; between a minute and 24 hours, and no
 shorter than its time limit, checked as you type), then its groups and hosts as
-in the schedule form; a new probe has none (`SetProbeSchedule`). Each probe runs
-on its own, apart from the health checks: neither ever waits for the other.
+in the schedule form; a new probe has none (`SetProbeSchedule`). An extension's
+probe runs on the extension's hosts ("On the Minecraft extension's hosts: nas
+(192.0.2.10).") until it's given hosts of its own here; with none ticked again,
+it's back on the extension's. One only the extension's Settings runs says so,
+with nothing to set. Each probe runs on its own, apart from the health checks:
+neither ever waits for the other.
 
 | Job | Default | Does |
 |---|---|---|
