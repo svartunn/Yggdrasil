@@ -238,6 +238,9 @@ pub struct ProbeInfo {
     pub timeout_secs: Option<u64>,
     /// What runs the script on the host: `sh` or `python3`.
     pub interpreter: String,
+    /// Where it runs (yours; a built-in runs on every host, with its job).
+    #[serde(default)]
+    pub schedule: ygg_core::probe::ProbeSchedule,
     /// Why it can't be used (no header, a syntax error); `None` when it can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -248,6 +251,9 @@ pub struct ProbeInfo {
 pub struct ProbeDetail {
     pub info: ProbeInfo,
     pub script: String,
+    /// The latest reading from each of its hosts.
+    #[serde(default)]
+    pub readings: Vec<ygg_core::probe::Reading>,
 }
 
 /// A variable a playbook reads that has no field of its own: `-e name=value`.
@@ -397,6 +403,10 @@ pub enum Request {
     Probes,
     /// One probe and its script (`None`: there's no probe by that name).
     Probe { id: String },
+    /// Run one of your probes on its hosts now; answered with the readings.
+    CheckProbe { id: String },
+    /// Where one of your probes runs.
+    SetProbeSchedule { id: String, schedule: ygg_core::probe::ProbeSchedule },
     PlaybookDirs,
     SetPlaybookDirs { dirs: Vec<std::path::PathBuf> },
     /// The app status page: service, database, Ansible, file permissions.
@@ -588,6 +598,7 @@ impl Request {
             | Request::HealthCheck { .. }
             | Request::CancelRun { .. }
             | Request::RunScheduleNow { .. }
+            | Request::CheckProbe { .. }
             | Request::VulnCheck { .. } => Operate,
             // A scan a playbook asks for (it names its run) is the playbook's callback.
             Request::AbomScan { parent: Some(_), .. } => ServerOnly,
@@ -599,6 +610,7 @@ impl Request {
             | Request::ImportSeed { .. }
             | Request::ExportSeed
             | Request::SetPlaybookDirs { .. }
+            | Request::SetProbeSchedule { .. }
             | Request::SaveSchedule { .. }
             | Request::DeleteSchedule { .. }
             | Request::SavePlaybook { .. }
@@ -666,6 +678,7 @@ pub enum Response {
     Playbooks(Vec<PlaybookInfo>),
     Probes(Vec<ProbeInfo>),
     Probe(Option<Box<ProbeDetail>>),
+    Readings(Vec<ygg_core::probe::Reading>),
     PlaybookDirs(Vec<std::path::PathBuf>),
     AppStatus(Box<AppStatus>),
     Schedules(Vec<ScheduleView>),
@@ -1074,6 +1087,20 @@ impl Client {
     pub fn probe(&mut self, id: String) -> Result<Option<ProbeDetail>> {
         match self.call(Request::Probe { id })? {
             Response::Probe(p) => Ok(p.map(|p| *p)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn check_probe(&mut self, id: String) -> Result<Vec<ygg_core::probe::Reading>> {
+        match self.call(Request::CheckProbe { id })? {
+            Response::Readings(r) => Ok(r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn set_probe_schedule(&mut self, id: String, schedule: ygg_core::probe::ProbeSchedule) -> Result<()> {
+        match self.call(Request::SetProbeSchedule { id, schedule })? {
+            Response::Done => Ok(()),
             other => Err(unexpected(other)),
         }
     }

@@ -17,6 +17,7 @@ One redb file; values are JSON.
 | `abom` | IP | Latest `Abom` per host: system, packages, ports, SSH, firewall, kernels, certificates, Docker | ABOM scanner |
 | `vulns` | IP | Latest `HostVulns` per host (and `::` for Yggdrasil) | vulnerability check |
 | `osv` | OSV id | OSV.dev records already fetched | vulnerability check |
+| `probe_readings` | (probe, IP) | Each probe's latest `Reading` from each of its hosts: when, how long it took, and its values or why it failed | a probe's round (Check now) |
 | `settings` | name | Playbook folders, setup defaults, built-in job timings, **accepted risks** (`accepted_risks`), etc. | CLI `playbook dirs`, `setup`, `accept`; Schedules page |
 | `meta` | name | Schema version, id counters | store |
 
@@ -226,6 +227,7 @@ monitored.
 | `accepted_risks` | Accepted risks: `[{ip \| group \| all, internet_facing?, key, what, reason, accepted_at, expires_at}]`: one of `ip` (one host), `group` or `all: true`; `internet_facing: true` when a group's or every host's covers internet-facing hosts too. Ones from before groups have only `ip` ([Accepted risks](workflows/accepted-risks.md)) | Accept…, `yggdrasil accept` |
 | `devices` | Devices allowed to connect: `[{name, role, key, added_at}]`, `key` as `TYPE BASE64` ([Remote access](remote-access.md)) | `yggdrasil devices` |
 | `memory_load_since` | When this server began counting a VM host's memory by what its VMs use (Unix seconds); history from before counts what they hold, and the Overview says from when | the service, once, at its first start with this version |
+| `probe_schedules` | Where each of your probes runs, by its name: `{name: {hosts: [IP], groups: [group]}}`; a probe with none doesn't run ([ADR 0011](adr/0011-probes-are-scripts-streamed-over-ssh.md)) | Schedules page's Probes section |
 | `fleet_key` | Yggdrasil's own key: `{current: {name, created_at}, previous?}`, `previous` only while a rotation is unfinished. The key itself is a file in the service account's `~/.ssh`; which hosts use it, their `ssh_key` says ([ADR 0006](adr/0006-yggdrasils-own-key-and-new-host-keys.md)) | Status page, `yggdrasil key` |
 
 **`health_history`**, key = (Unix seconds, IP) → `Sample`, written with every
@@ -255,10 +257,19 @@ that's already there) and dropped; summaries older than a year go:
 Sums and counts, not averages, so two parts of one hour add up exactly. 13 hosts ×
 24 hours × 365 days ≈ 114,000 rows.
 
-**`meta`**, key = name → number: `schema` (1), `next_run_id`,
-`next_schedule_id`. Builds before the first release numbered the schema 1–8
+**`meta`**, key = name → number: `schema` (2), `next_run_id`,
+`next_schedule_id`. Schema 2 added `probe_readings`; opening a schema 1
+database adds it. Builds before the first release numbered the schema 1–8
 under `schema_version`; those databases only ever had fewer tables, so opening
-one adds what's missing and makes it `schema` 1.
+one adds what's missing and makes it the current schema.
+
+**`probe_readings`**, key = (probe, IP) → `Reading`
+(`ygg-core/src/probe.rs`): `{probe, ip, at, took_ms, values?, error?}`, with
+`values` the one JSON object the probe printed (at most 64 KB) when it
+answered, and `error` why not when it didn't (it exited with a code, took longer
+than its time limit, printed something other than one JSON object, or more than
+64 KB). A round replaces every earlier reading of that probe, so hosts it no
+longer runs on drop out; removing a host removes its readings.
 
 **What playbooks send in** (JSON on stdin; the service fills in the time):
 

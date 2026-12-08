@@ -56,6 +56,10 @@ pub enum Cmd {
     CreatePlaybook { name: String, text: String },
     /// A probe's script, for its row on the Playbooks page.
     OpenProbe(String),
+    /// Run one of your probes on its hosts now.
+    CheckProbe(String),
+    /// Where one of your probes runs.
+    SaveProbeSchedule(String, ygg_core::probe::ProbeSchedule),
     DeletePlaybook(PathBuf),
     /// Change a built-in job's timing.
     SaveSystemSchedule(ygg_core::schedule::SystemJob, ygg_core::schedule::SystemTiming),
@@ -106,6 +110,8 @@ pub enum Msg {
     PlaybookEditFailed(String),
     /// A probe's script, or why it couldn't be read.
     ProbeOpened(Result<ygg_ipc::ProbeDetail, String>),
+    /// A Check now's readings, or why it didn't run.
+    ProbeChecked(String, Result<Vec<ygg_core::probe::Reading>, String>),
     /// A new playbook: its file, or what the check found (nothing was saved).
     PlaybookCreated(Result<PathBuf, Vec<String>>),
     PlaybookDeleted(PathBuf),
@@ -387,6 +393,20 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
             Ok(text) => out.send(Msg::PlaybookOpened(path, text)),
             Err(e) => out.send(Msg::PlaybookEditFailed(format!("couldn't open it: {e}"))),
         },
+        Cmd::CheckProbe(id) => {
+            // A round takes up to the probe's time limit: not on this thread.
+            let (sock, tx) = (target.clone(), out.clone());
+            std::thread::spawn(move || {
+                let result = Client::open(&sock).and_then(|mut c| c.check_probe(id.clone())).map_err(|e| e.to_string());
+                tx.send(Msg::ProbeChecked(id, result));
+            });
+        }
+        Cmd::SaveProbeSchedule(id, schedule) => {
+            if let Err(e) = Client::open(target).and_then(|mut c| c.set_probe_schedule(id.clone(), schedule)) {
+                out.send(Msg::Error(format!("couldn't change where {id} runs: {e}")));
+            }
+            refresh(target, out);
+        }
         Cmd::OpenProbe(id) => out.send(Msg::ProbeOpened(match Client::open(target).and_then(|mut c| c.probe(id)) {
             Ok(Some(probe)) => Ok(probe),
             Ok(None) => Err("It isn't there any more.".into()),

@@ -5,9 +5,10 @@ use std::borrow::Cow;
 use rune::{El, ScrollSpec, col, row, text};
 use rune::TextEdit;
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Select, SelectAppearance, Switch, Table, TableColumn, TextArea, TextInput};
+use ygg_core::health::{now_unix, short_duration};
 use ygg_core::run::{RunKind, RunOptions};
 use ygg_core::schedule::{SystemJob, describe};
-use ygg_ipc::{Password, PlaybookInfo, ProbeInfo, ProbeSource, StartRun};
+use ygg_ipc::{Password, PlaybookInfo, ProbeDetail, ProbeInfo, ProbeSource, StartRun};
 
 use crate::data::Cmd;
 use crate::{PageView, State, rows, theme};
@@ -456,6 +457,30 @@ fn probe_row(s: &State, k: &Kit, p: &ProbeInfo) -> El {
         .border(1.0, theme::color(theme::LINE))
         .child(k.interactive(header));
     if open {
+        if let Some(Ok(probe)) = &s.probe_script {
+            card = card.child(readings_list(s, k, probe));
+        }
+        // Check now: operators and admins, on a probe of theirs that can run.
+        if p.source == ProbeSource::Yours && p.problem.is_none() && s.can_operate() {
+            let id = p.id.clone();
+            let checking = s.probe_checking.as_deref() == Some(p.id.as_str());
+            card = card.child(
+                row().child(
+                    Button::new(if checking { "Checking…" } else { "Check now" })
+                        .disabled(checking)
+                        .on_press(move |s: &mut State| {
+                            s.probe_checking = Some(id.clone());
+                            s.probe_check_error = None;
+                            s.send(Cmd::CheckProbe(id.clone()));
+                        })
+                        .build(k)
+                        .key("probe-check"),
+                ),
+            );
+        }
+        if let Some(e) = &s.probe_check_error {
+            card = card.child(text(format!("Couldn't check it: {e}")).font(k.ty.ui).color(theme::color(theme::EMBER)).wrap().key("probe-check-error"));
+        }
         card = card.child(match &s.probe_script {
             Some(Ok(probe)) => col()
                 .key("probe-script")
@@ -470,9 +495,50 @@ fn probe_row(s: &State, k: &Kit, p: &ProbeInfo) -> El {
     card
 }
 
+/// Each host's latest reading: its values, or why it failed.
+fn readings_list(s: &State, k: &Kit, probe: &ProbeDetail) -> El {
+    let mut list = col().key("probe-readings").w_full().gap(6.0);
+    if probe.readings.is_empty() {
+        let none = if probe.info.source == ProbeSource::BuiltIn { "Its results are on the Hosts and Security pages." } else { "No readings yet." };
+        return list.child(text(none).font(k.ty.ui).color(theme::muted()));
+    }
+    let now = now_unix();
+    for r in &probe.readings {
+        let host = s.hosts.iter().find(|h| h.ip == r.ip).map_or_else(|| r.ip.to_string(), ToString::to_string);
+        let (what, color) = match (&r.values, &r.error) {
+            (Some(values), _) => (values_text(values), k.c.text_base),
+            (None, Some(e)) => (format!("Failed: {e}"), theme::color(theme::EMBER)),
+            (None, None) => ("Nothing to report".to_owned(), theme::muted()),
+        };
+        list = list.child(
+            row()
+                .key(format!("reading-{}", r.ip))
+                .w_full()
+                .gap(12.0)
+                .child(text(host).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(col().grow(1.0).shrink().child(text(what).font(k.ty.ui).color(color).wrap()))
+                .child(text(format!("{} ago", short_duration(now.saturating_sub(r.at)))).font(k.ty.text_xsmall).color(theme::muted())),
+        );
+    }
+    list
+}
+
+/// `{"sda": 31, "model": "WD"}` → `sda 31, model WD`.
+fn values_text(values: &serde_json::Map<String, serde_json::Value>) -> String {
+    if values.is_empty() {
+        return "Nothing to report".into();
+    }
+    let value = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    values.iter().map(|(name, v)| format!("{name} {}", value(v))).collect::<Vec<_>>().join(", ")
+}
+
 /// Opens a probe's script, or closes it when it's the one open.
 fn toggle_probe(s: &mut State, id: &str) {
     s.probe_script = None;
+    s.probe_check_error = None;
     if s.probe_open.as_deref() == Some(id) {
         s.probe_open = None;
     } else {

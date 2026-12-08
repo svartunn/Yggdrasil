@@ -17,6 +17,7 @@ pub mod health;
 pub mod history;
 pub mod hostkey;
 pub mod paths;
+pub mod probe;
 pub mod run;
 pub mod schedule;
 pub mod setup;

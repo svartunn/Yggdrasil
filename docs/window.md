@@ -118,7 +118,10 @@ ABOM scans are runs too: "ABOM scan", "ABOM init scan", "ABOM scan after docker-
 first (their timing is their job's; the ABOM scan is recorded on Runs), then
 your probe files from the probes folder, with what their header suggests. A
 file with no header, a bad one or a syntax error says why it can't run. Every
-role sees them; a row opens its script (`Probes`, `Probe`).
+role sees them; a row opens each host's latest reading (its values, or why it
+failed) and its script (`Probes`, `Probe`). On your own probes, operators and
+admins get **Check now**: a round on its hosts at once, not a run
+(`CheckProbe`). Where your probes run is set on the Schedules page.
 
 | Part | Shows | From |
 |---|---|---|
@@ -206,6 +209,11 @@ picked.
 **Built in** (top of the page): Yggdrasil's own recurring jobs, each with its
 timing in words, next and last time, an on/off switch and **Change** (a cron
 field with a live reading and a few presets). Changes apply at once; no restart.
+
+**Probes** (below Built in, when you have probes of your own): where each runs,
+"On the lan group, nas (192.0.2.10)", or that it has no hosts yet and so doesn't
+run. Admins pick its groups and hosts with **Hosts…**, as in the schedule form;
+a new probe has none (`SetProbeSchedule`).
 
 | Job | Default | Does |
 |---|---|---|

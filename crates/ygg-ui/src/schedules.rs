@@ -10,7 +10,8 @@ use rune::{El, ScrollSpec, TextEdit, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Switch, Table, TableColumn, TextInput};
 use ygg_core::health::{now_unix, short_duration};
 use ygg_core::schedule::{Schedule, ScheduleId, SystemJob, SystemTiming, describe, local_time, members, next_fire, unattended};
-use ygg_ipc::ScheduleView;
+use ygg_core::probe::ProbeSchedule;
+use ygg_ipc::{ProbeInfo, ProbeSource, ScheduleView};
 
 use crate::data::Cmd;
 use crate::{Page, PageView, State, status_text, field, section, theme};
@@ -310,10 +311,157 @@ fn system_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
 pub fn view(s: &State, k: &Kit) -> PageView {
     let mut overlays = Vec::new();
     system_dialog(s, k, &mut overlays);
+    probe_hosts_dialog(s, k, &mut overlays);
     let mut page = schedules_view(s, k);
-    page.main = col().w_full().grow(1.0).min_h(0.0).gap(18.0).child(built_in(s, k)).child(text("Yours").font(crate::theme::heading()).color(k.c.text_base)).child(page.main);
+    let mut main = col().w_full().grow(1.0).min_h(0.0).gap(18.0).child(built_in(s, k));
+    if let Some(probes) = probes_section(s, k) {
+        main = main.child(probes);
+    }
+    page.main = main.child(text("Yours").font(crate::theme::heading()).color(k.c.text_base)).child(page.main);
     page.overlays.extend(overlays);
     page
+}
+
+/// Picking where one of your probes runs.
+pub struct ProbeHostsForm {
+    pub id: String,
+    pub name: String,
+    pub hosts: BTreeSet<IpAddr>,
+    pub groups: BTreeSet<String>,
+}
+
+/// Where each of your probes runs (ADR 0011); admins pick its hosts. Built-in
+/// probes run with their job, above.
+fn probes_section(s: &State, k: &Kit) -> Option<El> {
+    let probes: Vec<&ProbeInfo> = s.probes.iter().filter(|p| p.source != ProbeSource::BuiltIn).collect();
+    if probes.is_empty() {
+        return None;
+    }
+    let mut list = col().key("probe-schedules").w_full().gap(10.0).child(text("Probes").font(crate::theme::heading()).color(k.c.text_base));
+    for p in probes {
+        let none = p.schedule.hosts.is_empty() && p.schedule.groups.is_empty();
+        let mut r = row()
+            .key(format!("probe-schedule-{}", p.id))
+            .w_full()
+            .gap(16.0)
+            .padding(14.0)
+            .radius(k.radius.md)
+            .border(1.0, theme::color(theme::LINE))
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(3.0)
+                    .child(text(p.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(text(where_it_runs(s, &p.schedule)).font(k.ty.ui).color(if none { theme::muted() } else { k.c.text_base }).wrap()),
+            );
+        if s.can_admin() {
+            let (id, name, schedule) = (p.id.clone(), p.name.clone(), p.schedule.clone());
+            r = r.child(
+                Button::new("Hosts…")
+                    .on_press(move |s: &mut State| {
+                        s.probe_hosts_form = Some(ProbeHostsForm { id: id.clone(), name: name.clone(), hosts: schedule.hosts.clone(), groups: schedule.groups.clone() });
+                    })
+                    .build(k)
+                    .key(format!("probe-hosts-{}", p.id)),
+            );
+        }
+        list = list.child(r);
+    }
+    Some(list)
+}
+
+/// "On the lan group, nas (192.0.2.10)." or that it has none.
+fn where_it_runs(s: &State, schedule: &ProbeSchedule) -> String {
+    if schedule.hosts.is_empty() && schedule.groups.is_empty() {
+        return "No hosts yet, so it doesn't run.".into();
+    }
+    let mut on: Vec<String> = schedule.groups.iter().map(|g| format!("the {g} group")).collect();
+    on.extend(schedule.hosts.iter().map(|ip| s.hosts.iter().find(|h| h.ip == *ip).map_or_else(|| ip.to_string(), ToString::to_string)));
+    format!("On {}.", on.join(", "))
+}
+
+/// Groups first, then (below a divider) single hosts, as in the schedule form.
+fn probe_hosts_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(f) = &s.probe_hosts_form else { return };
+    let heading = |t: &str| text(t.to_owned()).font(k.ty.ui_medium).color(k.c.text_base);
+    let mut groups_list = col().w_full().gap(6.0).child(heading("Groups"));
+    let groups: BTreeSet<String> = s.hosts.iter().flat_map(|h| h.groups.iter().cloned()).collect();
+    if groups.is_empty() {
+        groups_list = groups_list.child(text("No groups yet.").font(k.ty.ui).color(theme::muted()));
+    }
+    for g in groups {
+        let (name, size) = (g.clone(), s.hosts.iter().filter(|h| h.groups.contains(&g)).count());
+        groups_list = groups_list.child(
+            Checkbox::new(f.groups.contains(&g))
+                .label(format!("{g} ({})", theme::count(size, "host", "hosts")))
+                .on_toggle(move |s: &mut State| {
+                    if let Some(f) = s.probe_hosts_form.as_mut()
+                        && !f.groups.remove(&name)
+                    {
+                        f.groups.insert(name.clone());
+                    }
+                })
+                .build(k)
+                .key(format!("probe-group-{g}")),
+        );
+    }
+    let mut hosts_list = col().w_full().gap(6.0).child(heading("Hosts"));
+    for h in &s.hosts {
+        let ip = h.ip;
+        hosts_list = hosts_list.child(
+            Checkbox::new(f.hosts.contains(&ip))
+                .label(h.to_string())
+                .on_toggle(move |s: &mut State| {
+                    if let Some(f) = s.probe_hosts_form.as_mut()
+                        && !f.hosts.remove(&ip)
+                    {
+                        f.hosts.insert(ip);
+                    }
+                })
+                .build(k)
+                .key(format!("probe-host-{ip}")),
+        );
+    }
+    let body = col()
+        .w_full()
+        .gap(16.0)
+        .child(
+            col()
+                .w_full()
+                .max_h(420.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .gap(12.0)
+                .child(groups_list)
+                .child(rune::el().w_full().h(1.0).fill(theme::color(theme::LINE)))
+                .child(hosts_list),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .justify_end()
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.probe_hosts_form = None).build(k).key("probe-hosts-cancel"))
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut State| {
+                            if let Some(f) = s.probe_hosts_form.take() {
+                                s.send(Cmd::SaveProbeSchedule(f.id, ProbeSchedule { hosts: f.hosts, groups: f.groups }));
+                            }
+                        })
+                        .build(k)
+                        .key("probe-hosts-save"),
+                ),
+        );
+    Dialog::new("probe-hosts", format!("Where {} runs", f.name))
+        .open(true)
+        .fit()
+        .width(460.0)
+        .on_close(|s: &mut State| s.probe_hosts_form = None)
+        .child(body)
+        .build(k, layer);
 }
 
 fn schedules_view(s: &State, k: &Kit) -> PageView {

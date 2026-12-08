@@ -62,6 +62,8 @@ pub struct State {
     pub known_hosts_lock: tokio::sync::Mutex<()>,
     /// How scripts reach hosts: over SSH, or (in tests) on this machine.
     pub reach: reach::Reach,
+    /// The probes with a round running now: never two rounds of one probe.
+    pub probe_rounds: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Takes no arguments; this exists so `--help` and `--version` work.
@@ -151,6 +153,7 @@ async fn main() -> Result<()> {
         fleet_tried: Default::default(),
         known_hosts_lock: Default::default(),
         reach: reach::Reach::Ssh,
+        probe_rounds: Default::default(),
     });
 
     info!(socket = %socket.display(), db = %state.paths.database.display(), "yggdrasild {} started", env!("CARGO_PKG_VERSION"));

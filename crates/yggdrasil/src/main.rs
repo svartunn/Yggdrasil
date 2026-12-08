@@ -206,7 +206,8 @@ enum Command {
     /// List probes (short scripts the service streams to hosts over SSH), or show one's script
     #[command(after_help = "Examples:\n  \
         yggdrasil probes                 every probe: the built-ins, then yours\n  \
-        yggdrasil probes show health     the health check's script")]
+        yggdrasil probes show health     the health check's script\n  \
+        yggdrasil probes check disk-temp run it on its hosts now")]
     Probes {
         #[command(subcommand)]
         cmd: Option<ProbesCmd>,
@@ -630,9 +631,14 @@ enum RunsCmd {
 enum ProbesCmd {
     /// Every probe: the built-ins, then the files in the server's probes folder
     List,
-    /// One probe: what it's for, how often it runs, and its script
+    /// One probe: what it's for, where and how often it runs, its latest readings and its script
     Show {
         /// Its name in the list: `health`, `abom`, or a probe file's name without its extension
+        name: String,
+    },
+    /// Run one of your probes on its hosts now, and print what each reported
+    Check {
+        /// Its name in the list
         name: String,
     },
 }
@@ -1656,9 +1662,33 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
             if let Some(problem) = &p.problem {
                 out!("Can't run: {problem}");
             }
+            if p.source == ygg_ipc::ProbeSource::Yours {
+                let mut on: Vec<String> = p.schedule.groups.iter().map(|g| format!("group {g}")).collect();
+                on.extend(p.schedule.hosts.iter().map(ToString::to_string));
+                out!("{}", if on.is_empty() { "No hosts yet (pick them on the Schedules page), so it doesn't run.".to_owned() } else { format!("Runs on: {}.", on.join(", ")) });
+            }
+            print_readings(&probe.readings)?;
             out!("");
             out!("{}", probe.script.trim_end());
         }
+        ProbesCmd::Check { name } => {
+            let readings = client.check_probe(name)?;
+            print_readings(&readings)?;
+        }
+    }
+    Ok(())
+}
+
+/// Each host's reading: its values, or why it failed.
+fn print_readings(readings: &[ygg_core::probe::Reading]) -> Result<()> {
+    let now = ygg_core::health::now_unix();
+    for r in readings {
+        let what = match (&r.values, &r.error) {
+            (Some(values), _) => serde_json::Value::Object(values.clone()).to_string(),
+            (None, Some(e)) => format!("failed: {e}"),
+            (None, None) => "nothing".into(),
+        };
+        out!("{:<15}  {}  ({} ago)", r.ip, what, ygg_core::health::short_duration(now.saturating_sub(r.at)));
     }
     Ok(())
 }

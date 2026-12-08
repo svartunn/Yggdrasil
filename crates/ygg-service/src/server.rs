@@ -430,13 +430,12 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                     .await?,
                 )
             }
-            Request::Probes => {
-                let dir = state.paths.probes.clone();
-                Response::Probes(tokio::task::spawn_blocking(move || crate::probes::catalogue(&dir)).await?)
-            }
-            Request::Probe { id } => {
-                let dir = state.paths.probes.clone();
-                Response::Probe(tokio::task::spawn_blocking(move || crate::probes::detail(&dir, &id)).await?.map(Box::new))
+            Request::Probes => Response::Probes(crate::probes::list(state).await?),
+            Request::Probe { id } => Response::Probe(crate::probes::show(state, &id).await?.map(Box::new)),
+            Request::CheckProbe { id } => Response::Readings(crate::probes::check(state, &id).await?),
+            Request::SetProbeSchedule { id, schedule } => {
+                crate::probes::set_schedule(state, &id, schedule).await?;
+                Response::Done
             }
             Request::PlaybookDirs => Response::PlaybookDirs(playbook_dirs(state).await?),
             Request::ReadPlaybook { path } => {
@@ -937,6 +936,7 @@ mod tests {
             known_hosts_lock: Default::default(),
             // Scripts meant for a host run on this machine instead.
             reach: crate::reach::Reach::Local,
+            probe_rounds: Default::default(),
         });
         let listener = bind(&socket).unwrap();
         tokio::spawn(serve(listener, state.clone()));
@@ -990,7 +990,124 @@ mod tests {
 
     /// A probe file: its header, then `body`.
     fn probe_file(name: &str, about: &str, body: &str) -> String {
-        format!("#!/bin/sh\n# ---\n# yggdrasil_probe: 1\n# name: {name}\n# about: {about}\n# every: 15m\n# timeout: 20s\n# interpreter: sh\n# ---\n{body}")
+        timed_probe_file(name, about, "20s", body)
+    }
+
+    fn timed_probe_file(name: &str, about: &str, timeout: &str, body: &str) -> String {
+        format!("#!/bin/sh\n# ---\n# yggdrasil_probe: 1\n# name: {name}\n# about: {about}\n# every: 15m\n# timeout: {timeout}\n# interpreter: sh\n# ---\n{body}")
+    }
+
+    fn named(ip: &str, name: &str) -> Host {
+        let mut h = Host::new(ip.parse().unwrap());
+        h.name = Some(name.into());
+        h
+    }
+
+    /// Puts a probe file in place and points it at `ips` (as the server itself, an admin).
+    async fn probe_on(c: &mut Conn, state: &State, file: &str, text: &str, ips: &[&str]) {
+        std::fs::create_dir_all(&state.paths.probes).unwrap();
+        std::fs::write(state.paths.probes.join(file), text).unwrap();
+        let id = file.rsplit_once('.').unwrap().0.to_owned();
+        let schedule = ygg_core::probe::ProbeSchedule { hosts: ips.iter().map(|ip| ip.parse().unwrap()).collect(), ..Default::default() };
+        assert!(matches!(c.ask(Request::SetProbeSchedule { id, schedule }).await, Some(Response::Done)));
+    }
+
+    fn readings(r: Option<Response>) -> Vec<ygg_core::probe::Reading> {
+        match r {
+            Some(Response::Readings(list)) => list,
+            other => panic!("expected readings, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn check_now_reads_each_host_and_keeps_the_latest() {
+        let (_tmp, socket, state) = service().await;
+        state.store.put_host(&named("192.0.2.10", "nas")).unwrap();
+        // A setting full of shell characters arrives as it is, and never runs.
+        let odd = "it's $(touch probe-ran-a-setting) `true`";
+        state.store.put_host(&named("192.0.2.11", odd)).unwrap();
+        let mut c = Conn::open(&socket).await;
+        let body = "printf '{\"host\": \"%s\", \"name\": \"%s\"}\\n' \"$YGG_HOST\" \"$YGG_NAME\"\n";
+        probe_on(&mut c, &state, "who.sh", &probe_file("Who", "Its own host.", body), &["192.0.2.10", "192.0.2.11"]).await;
+
+        let mut got = readings(c.ask(Request::CheckProbe { id: "who".into() }).await);
+        got.sort_by_key(|r| r.ip);
+        assert_eq!(got.len(), 2);
+        for (r, (ip, name)) in got.iter().zip([("192.0.2.10", "nas"), ("192.0.2.11", odd)]) {
+            assert_eq!((r.probe.as_str(), r.ip.to_string(), r.error.as_deref()), ("who", ip.to_owned(), None));
+            let values = r.values.as_ref().expect("it answered");
+            assert_eq!((values["host"].as_str(), values["name"].as_str()), (Some(ip), Some(name)));
+        }
+        assert!(!std::path::Path::new("probe-ran-a-setting").exists(), "a setting was run");
+
+        // The latest readings come with the probe.
+        let Some(Response::Probe(Some(p))) = c.ask(Request::Probe { id: "who".into() }).await else { panic!("no probe") };
+        assert_eq!(p.readings.len(), 2);
+        assert_eq!(p.info.schedule.hosts.len(), 2, "its hosts come with it");
+    }
+
+    #[tokio::test]
+    async fn a_failed_reading_says_why() {
+        let (_tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let mut c = Conn::open(&socket).await;
+        for (file, timeout, body, why) in [
+            ("exits.sh", "20s", "echo oops >&2; exit 3\n", "exited with 3"),
+            ("slow.sh", "1s", "sleep 5\n", "longer than 1s"),
+            ("chatty.sh", "20s", "echo not json\n", "JSON object"),
+            ("twice.sh", "20s", "echo '{}'; echo '{}'\n", "JSON object"),
+            ("big.sh", "20s", "head -c 70000 /dev/zero | tr '\\000' a\n", "64 KB"),
+        ] {
+            probe_on(&mut c, &state, file, &timed_probe_file(file, "It fails.", timeout, body), &["192.0.2.10"]).await;
+            let id = file.trim_end_matches(".sh");
+            let got = readings(c.ask(Request::CheckProbe { id: id.into() }).await);
+            assert_eq!(got.len(), 1);
+            assert!(got[0].values.is_none(), "{file}: a failed reading has no values");
+            assert!(got[0].error.as_deref().is_some_and(|e| e.contains(why)), "{file}: {:?}", got[0].error);
+        }
+    }
+
+    #[tokio::test]
+    async fn operators_check_probes_and_only_admins_pick_their_hosts() {
+        let (_tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let mut admin = Conn::open(&socket).await;
+        probe_on(&mut admin, &state, "up.sh", &probe_file("Up", "It answers.", "echo '{}'\n"), &["192.0.2.10"]).await;
+        let schedule = ygg_core::probe::ProbeSchedule::default();
+        let (mut viewer, _) = Conn::device(&socket, VIEWER_KEY).await;
+        refused(viewer.ask(Request::CheckProbe { id: "up".into() }).await);
+        refused(viewer.ask(Request::SetProbeSchedule { id: "up".into(), schedule: schedule.clone() }).await);
+        let (mut operator, _) = Conn::device(&socket, OPERATOR_KEY).await;
+        assert_eq!(readings(operator.ask(Request::CheckProbe { id: "up".into() }).await).len(), 1);
+        refused(operator.ask(Request::SetProbeSchedule { id: "up".into(), schedule }).await);
+    }
+
+    #[tokio::test]
+    async fn one_round_of_a_probe_at_a_time() {
+        let (_tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let mut c = Conn::open(&socket).await;
+        probe_on(&mut c, &state, "slow.sh", &probe_file("Slow", "It takes a while.", "sleep 2; echo '{}'\n"), &["192.0.2.10"]).await;
+        let first = tokio::spawn({
+            let socket = socket.clone();
+            async move { Conn::open(&socket).await.ask(Request::CheckProbe { id: "slow".into() }).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(refused(c.ask(Request::CheckProbe { id: "slow".into() }).await).contains("already"));
+        assert_eq!(readings(first.await.unwrap()).len(), 1, "the first round finishes");
+    }
+
+    #[tokio::test]
+    async fn check_now_says_why_it_cant() {
+        let (_tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let mut c = Conn::open(&socket).await;
+        probe_on(&mut c, &state, "broken.sh", &probe_file("Broken", "It doesn't parse.", "if then fi\n"), &["192.0.2.10"]).await;
+        probe_on(&mut c, &state, "lonely.sh", &probe_file("Lonely", "No hosts.", "echo '{}'\n"), &[]).await;
+        assert!(refused(c.ask(Request::CheckProbe { id: "broken".into() }).await).contains("syntax"));
+        assert!(refused(c.ask(Request::CheckProbe { id: "lonely".into() }).await).contains("hosts"));
+        assert!(refused(c.ask(Request::CheckProbe { id: "health".into() }).await).contains("built in"));
+        assert!(refused(c.ask(Request::CheckProbe { id: "nothing".into() }).await).contains("no probe"));
     }
 
     fn probe_list(r: Option<Response>) -> Vec<ygg_ipc::ProbeInfo> {

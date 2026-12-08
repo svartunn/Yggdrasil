@@ -32,7 +32,7 @@ asked for. Outside a terminal nothing is asked.
 | `yggdrasil adhoc <pattern> -m <module> [-a …]` | `StartRun` (ad-hoc), `FollowRun` |
 | `yggdrasil runs [show\|log\|cancel\|retry <id>]` | `Runs`, `FollowRun`, `CancelRun`; `retry`: `Run`, then `StartRun` with the same settings on the hosts that failed or were unreachable |
 | `yggdrasil playbook list \| dirs [add\|rm]` | `Playbooks`, `PlaybookDirs`, `SetPlaybookDirs` |
-| `yggdrasil probes [list \| show <name>]` | `Probes`, `Probe`: every probe, or one's details and script |
+| `yggdrasil probes [list \| show <name> \| check <name>]` | `Probes`, `Probe`, `CheckProbe`: every probe; one's details, where it runs, its latest readings and its script; or a round of one now |
 | `yggdrasil playbook add <name> [file]` | `CreatePlaybook`: from the file or standard input, saved only if it passes the check |
 | `yggdrasil playbook remove <playbook>` | `Playbooks`, `DeletePlaybook`: by file name or name; kept as a hidden `.<name>.deleted` |
 | `yggdrasil schedules [run <id>]` | `Schedules`, `RunScheduleNow` |

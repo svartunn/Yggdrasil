@@ -143,6 +143,11 @@ pub struct State {
     /// The probe whose script is open, and the script once it's here.
     pub probe_open: Option<String>,
     pub probe_script: Option<Result<ygg_ipc::ProbeDetail, String>>,
+    /// The probe whose hosts are being picked (Schedules page).
+    pub probe_hosts_form: Option<schedules::ProbeHostsForm>,
+    /// The probe a Check now is running for, and why the last one couldn't run.
+    pub probe_checking: Option<String>,
+    pub probe_check_error: Option<String>,
     pub playbooks_table: TableState,
 
     pub schedules: Vec<ygg_ipc::ScheduleView>,
@@ -713,6 +718,22 @@ impl State {
                     self.send(Cmd::SearchRuns(self.runs_search.text.trim().to_lowercase()));
                 }
             }
+            Msg::ProbeChecked(id, result) => {
+                if self.probe_checking.as_deref() == Some(id.as_str()) {
+                    self.probe_checking = None;
+                }
+                match result {
+                    Ok(readings) => {
+                        self.probe_check_error = None;
+                        if let Some(Ok(p)) = self.probe_script.as_mut()
+                            && p.info.id == id
+                        {
+                            p.readings = readings;
+                        }
+                    }
+                    Err(e) => self.probe_check_error = Some(e),
+                }
+            }
             Msg::ProbeOpened(script) => {
                 // Only for the row still open: an answer for one closed since is dropped.
                 let id = script.as_ref().map_or(self.probe_open.clone(), |p| Some(p.info.id.clone()));
@@ -1064,6 +1085,9 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         probes: Vec::new(),
         probe_open: None,
         probe_script: None,
+        probe_hosts_form: None,
+        probe_checking: None,
+        probe_check_error: None,
         playbooks_table: TableState::new(),
         schedules: Vec::new(),
         schedules_table: TableState::new(),
@@ -1597,6 +1621,7 @@ fn fixture(s: &mut State) {
         timeout_secs: every_secs.map(|_| 20),
         interpreter: "sh".into(),
         problem: None,
+        schedule: Default::default(),
     };
     s.probes = vec![
         probe("health", "Health check", "Whether each host answers, and its disks, memory, load and login.", ygg_ipc::ProbeSource::BuiltIn, Some(ygg_core::schedule::SystemJob::Health), None),
@@ -2107,6 +2132,7 @@ mod tests {
             timeout_secs: yours.then_some(20),
             interpreter: "sh".into(),
             problem: problem.map(Into::into),
+            schedule: Default::default(),
         }
     }
 
@@ -2139,13 +2165,96 @@ mod tests {
             assert!(rx.try_iter().any(|c| matches!(c, Cmd::OpenProbe(ref id) if id == "health")), "opening a probe asks for its script");
             rt.update(|s, _| {
                 let info = s.probes[0].clone();
-                s.apply(Msg::ProbeOpened(Ok(ygg_ipc::ProbeDetail { info, script: "cat /proc/uptime".into() })));
+                s.apply(Msg::ProbeOpened(Ok(ygg_ipc::ProbeDetail { info, script: "cat /proc/uptime".into(), readings: vec![] })));
             });
             settle(&mut rt);
             assert!(rt.find("probe-script").is_some(), "{role:?}: the script shows");
             click(&mut rt, "probe-health");
             settle(&mut rt);
             assert!(rt.find("probe-script").is_none(), "opening it again closes it");
+        }
+    }
+
+    #[test]
+    fn admins_pick_a_probes_hosts_on_the_schedules_page() {
+        use ygg_core::device::Role;
+        use ygg_ipc::ProbeSource::{BuiltIn, Yours};
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            let (tx, rx) = mpsc::channel();
+            let mut s = init();
+            s.error = None;
+            s.loaded = true;
+            s.cmd = Some(tx);
+            s.page = Page::Schedules;
+            s.me = (Some("laptop".into()), role);
+            let mut nas = Host::new("192.0.2.10".parse().unwrap());
+            nas.name = Some("nas".into());
+            nas.groups.insert("lan".into());
+            s.hosts = vec![nas, Host::new("192.0.2.11".parse().unwrap())];
+            s.probes = vec![probe_info("health", BuiltIn, Some(ygg_core::schedule::SystemJob::Health), None), probe_info("disk-temp", Yours, None, None)];
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            assert!(rt.find("probe-schedule-disk-temp").is_some(), "{role:?}: every role sees where it runs");
+            assert!(rt.find("probe-schedule-health").is_none(), "a built-in's timing is under Built in");
+            if role != Role::Admin {
+                assert!(rt.find("probe-hosts-disk-temp").is_none(), "{role:?}: only admins pick hosts");
+                continue;
+            }
+            click(&mut rt, "probe-hosts-disk-temp");
+            settle(&mut rt);
+            click(&mut rt, "probe-group-lan");
+            click(&mut rt, "probe-host-192.0.2.11");
+            click(&mut rt, "probe-hosts-save");
+            let saved = rx.try_iter().find_map(|c| if let Cmd::SaveProbeSchedule(id, schedule) = c { Some((id, schedule)) } else { None });
+            let (id, schedule) = saved.expect("Save sends where it runs");
+            assert_eq!(id, "disk-temp");
+            assert_eq!(schedule.groups.into_iter().collect::<Vec<_>>(), ["lan"]);
+            assert_eq!(schedule.hosts.into_iter().map(|ip| ip.to_string()).collect::<Vec<_>>(), ["192.0.2.11"]);
+        }
+    }
+
+    #[test]
+    fn an_open_probe_shows_its_readings_and_operators_check_it_now() {
+        use ygg_core::device::Role;
+        use ygg_core::probe::Reading;
+        let reading = |ip: &str, values: Option<&str>, error: Option<&str>| Reading {
+            probe: "disk-temp".into(),
+            ip: ip.parse().unwrap(),
+            at: 1,
+            took_ms: 40,
+            values: values.map(|v| serde_json::from_str(v).unwrap()),
+            error: error.map(Into::into),
+        };
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            let (tx, rx) = mpsc::channel();
+            let mut s = init();
+            s.error = None;
+            s.loaded = true;
+            s.cmd = Some(tx);
+            s.page = Page::Playbooks;
+            s.me = (Some("laptop".into()), role);
+            s.probes = vec![probe_info("disk-temp", ygg_ipc::ProbeSource::Yours, None, None)];
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            click(&mut rt, "probe-disk-temp");
+            rt.update(|s, _| {
+                let info = s.probes[0].clone();
+                let readings = vec![reading("192.0.2.10", Some(r#"{"sda": 31}"#), None), reading("192.0.2.11", None, Some("exited with 1"))];
+                s.apply(Msg::ProbeOpened(Ok(ygg_ipc::ProbeDetail { info, script: "smartctl".into(), readings })));
+            });
+            settle(&mut rt);
+            assert!(rt.find("reading-192.0.2.10").is_some() && rt.find("reading-192.0.2.11").is_some(), "{role:?}: each host's reading");
+            if role == Role::Viewer {
+                assert!(rt.find("probe-check").is_none(), "viewers don't run probes");
+                continue;
+            }
+            click(&mut rt, "probe-check");
+            assert!(rx.try_iter().any(|c| matches!(c, Cmd::CheckProbe(ref id) if id == "disk-temp")), "Check now asks the service");
+            rt.update(|s, _| s.apply(Msg::ProbeChecked("disk-temp".into(), Ok(vec![reading("192.0.2.10", Some(r#"{"sda": 35}"#), None)]))));
+            settle(&mut rt);
+            let shown = rt.state.probe_script.as_ref().and_then(|r| r.as_ref().ok()).map(|p| p.readings.clone()).unwrap_or_default();
+            assert_eq!(shown.len(), 1, "the new round's readings take the earlier ones' place");
+            assert!(rt.find("reading-192.0.2.11").is_none());
         }
     }
 

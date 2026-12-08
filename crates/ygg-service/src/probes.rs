@@ -16,16 +16,31 @@
 //! # ---
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
+use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use ygg_core::Host;
+use ygg_core::health::{classify_ssh_error, now_unix, short_duration};
+use ygg_core::probe::{MAX_OUTPUT, ProbeSchedule, Reading, SCHEDULES_SETTING};
 use ygg_core::schedule::SystemJob;
 use ygg_ipc::{ProbeDetail, ProbeInfo, ProbeSource};
+use ygg_store::Store;
+
+use crate::State;
+use crate::reach::{Reach, Stopped};
+
+/// Hosts a round reads at once.
+const PARALLEL: usize = 8;
 
 /// The probe format this service reads (`yggdrasil_probe:`).
 pub const FORMAT: u32 = 1;
@@ -56,8 +71,10 @@ fn built_in() -> Vec<ProbeDetail> {
             timeout_secs: None,
             interpreter: "sh".into(),
             problem: None,
+            schedule: ProbeSchedule::default(),
         },
         script: script.into(),
+        readings: Vec::new(),
     };
     vec![
         probe(
@@ -98,7 +115,7 @@ fn files(dir: &Path) -> Vec<ProbeDetail> {
                 "py" => "python3",
                 _ => return None,
             };
-            Some(read(&path, id, interpreter))
+            Some(load(&path, id, interpreter))
         })
         .collect();
     found.sort_by(|a, b| (&a.info.id, &a.info.interpreter).cmp(&(&b.info.id, &b.info.interpreter)));
@@ -115,7 +132,7 @@ fn files(dir: &Path) -> Vec<ProbeDetail> {
 }
 
 /// A probe file, with what's wrong with it when something is.
-fn read(path: &Path, id: &str, interpreter: &str) -> ProbeDetail {
+fn load(path: &Path, id: &str, interpreter: &str) -> ProbeDetail {
     let script = std::fs::read_to_string(path).unwrap_or_default();
     let mut info = ProbeInfo {
         id: id.into(),
@@ -128,6 +145,7 @@ fn read(path: &Path, id: &str, interpreter: &str) -> ProbeDetail {
         timeout_secs: None,
         interpreter: interpreter.into(),
         problem: None,
+        schedule: ProbeSchedule::default(),
     };
     let checked = header(&script, interpreter).and_then(|h| {
         info.name = h.name;
@@ -140,7 +158,7 @@ fn read(path: &Path, id: &str, interpreter: &str) -> ProbeDetail {
         syntax(path, &script, interpreter)
     });
     info.problem = checked.err();
-    ProbeDetail { info, script }
+    ProbeDetail { info, script, readings: Vec::new() }
 }
 
 /// What a header says, once checked.
@@ -275,4 +293,159 @@ fn syntax(path: &Path, script: &str, interpreter: &str) -> Result<(), String> {
     };
     CHECKED.lock().unwrap().insert(key, done.clone());
     done
+}
+
+/// Every probe, with where each of yours runs.
+pub async fn list(state: &State) -> Result<Vec<ProbeInfo>> {
+    let (dir, store) = (state.paths.probes.clone(), state.store.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut list = catalogue(&dir);
+        let schedules = schedules(&store)?;
+        for p in &mut list {
+            p.schedule = schedules.get(&p.id).cloned().unwrap_or_default();
+        }
+        Ok(list)
+    })
+    .await?
+}
+
+/// One probe, with where it runs and its latest readings.
+pub async fn show(state: &State, id: &str) -> Result<Option<ProbeDetail>> {
+    let (dir, store, id) = (state.paths.probes.clone(), state.store.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let Some(mut probe) = detail(&dir, &id) else { return Ok(None) };
+        probe.info.schedule = schedules(&store)?.remove(&id).unwrap_or_default();
+        probe.readings = store.readings(&id)?;
+        Ok(Some(probe))
+    })
+    .await?
+}
+
+/// Where one of your probes runs, from now on.
+pub async fn set_schedule(state: &State, id: &str, schedule: ProbeSchedule) -> Result<()> {
+    let probe = yours(state, id).await?;
+    let (store, id) = (state.store.clone(), probe.info.id);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut all = schedules(&store)?;
+        all.insert(id, schedule);
+        Ok(store.put_setting(SCHEDULES_SETTING, &all)?)
+    })
+    .await?
+}
+
+/// A round of one of your probes, now: each of its hosts at once (a few at a
+/// time), its readings taking the place of the earlier ones. Never two rounds
+/// of one probe together.
+pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
+    let probe = yours(state, id).await?;
+    let info = &probe.info;
+    if let Some(problem) = &info.problem {
+        bail!("{} can't run: {problem}", info.name);
+    }
+    let store = state.store.clone();
+    let (schedules, hosts) = tokio::task::spawn_blocking(move || -> Result<_> { Ok((schedules(&store)?, store.hosts()?)) }).await??;
+    let schedule = schedules.get(id).cloned().unwrap_or_default();
+    let targets: Vec<Host> = schedule.members(&hosts).into_iter().cloned().collect();
+    if targets.is_empty() {
+        bail!("{} has no hosts yet: pick them on the Schedules page", info.name);
+    }
+    let _round = Round::start(state, id).ok_or_else(|| anyhow!("a round of {} is already running", info.name))?;
+
+    let limit = Arc::new(Semaphore::new(PARALLEL));
+    let probe = Arc::new(probe);
+    let mut tasks = JoinSet::new();
+    for host in targets {
+        let (limit, probe, reach) = (limit.clone(), probe.clone(), state.reach);
+        tasks.spawn(async move {
+            let _permit = limit.acquire_owned().await;
+            take_reading(reach, &probe, &host).await
+        });
+    }
+    let mut readings = Vec::new();
+    while let Some(r) = tasks.join_next().await {
+        readings.push(r?);
+    }
+    readings.sort_by_key(|r| r.ip);
+    let (store, id, kept) = (state.store.clone(), id.to_owned(), readings.clone());
+    tokio::task::spawn_blocking(move || store.replace_readings(&id, &kept)).await??;
+    Ok(readings)
+}
+
+/// One of your probes (not a built-in), or why not.
+async fn yours(state: &State, id: &str) -> Result<ProbeDetail> {
+    let (dir, wanted) = (state.paths.probes.clone(), id.to_owned());
+    let Some(probe) = tokio::task::spawn_blocking(move || detail(&dir, &wanted)).await? else {
+        bail!("there's no probe called {id}: `yggdrasil probes` lists them");
+    };
+    if probe.info.source == ProbeSource::BuiltIn {
+        bail!("the {} is built in: it runs with its job, at the timing on the Schedules page", probe.info.name.to_lowercase());
+    }
+    Ok(probe)
+}
+
+fn schedules(store: &Store) -> Result<BTreeMap<String, ProbeSchedule>> {
+    Ok(store.setting(SCHEDULES_SETTING)?.unwrap_or_default())
+}
+
+/// A probe's round while it runs.
+struct Round<'a> {
+    rounds: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl<'a> Round<'a> {
+    /// `None` when that probe's round is already running.
+    fn start(state: &'a State, id: &str) -> Option<Self> {
+        state.probe_rounds.lock().unwrap().insert(id.to_owned()).then(|| Round { rounds: &state.probe_rounds, id: id.to_owned() })
+    }
+}
+
+impl Drop for Round<'_> {
+    fn drop(&mut self) {
+        self.rounds.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// The probe, streamed into its interpreter on `host`, and what came back.
+async fn take_reading(reach: Reach, probe: &ProbeDetail, host: &Host) -> Reading {
+    let info = &probe.info;
+    let limit = info.timeout_secs.unwrap_or(20);
+    let settings = [("host", host.ip.to_string()), ("name", host.name.clone().unwrap_or_else(|| host.ip.to_string()))];
+    let text = format!("{}{}", prelude(&info.interpreter, &settings), probe.script);
+    let command = if info.interpreter == "python3" { "python3 -" } else { "sh -s" };
+    let started = Instant::now();
+    let outcome = reach.stream(host, command, text.as_bytes(), Duration::from_secs(limit)).await;
+    let took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let read = match outcome {
+        Err(Stopped::TimedOut) => Err(format!("took longer than {}", short_duration(limit))),
+        Err(Stopped::Io(e)) => Err(format!("running ssh: {e}")),
+        Ok(out) if out.status.code() == Some(255) && reach == Reach::Ssh => Err(classify_ssh_error(&String::from_utf8_lossy(&out.stderr)).1),
+        Ok(out) if !out.status.success() => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let why = stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).map(|l| format!(": {l}")).unwrap_or_default();
+            Err(out.status.code().map_or_else(|| "was stopped by a signal".to_owned(), |code| format!("exited with {code}{why}")))
+        }
+        Ok(out) if out.stdout.len() > MAX_OUTPUT => Err("printed more than 64 KB".to_owned()),
+        Ok(out) => serde_json::from_slice::<serde_json::Map<String, Value>>(&out.stdout).map_err(|_| "didn't print one JSON object".to_owned()),
+    };
+    let (values, error) = match read {
+        Ok(values) => (Some(values), None),
+        Err(e) => (None, Some(e)),
+    };
+    Reading { probe: info.id.clone(), ip: host.ip, at: now_unix(), took_ms, values, error }
+}
+
+/// What goes in front of the script: its settings as named values, so a value
+/// never passes through a command line. Shell: single-quoted `YGG_<NAME>`
+/// variables (nothing in single quotes expands). Python: a `YGG` dict, read
+/// from a JSON string.
+fn prelude(interpreter: &str, settings: &[(&str, String)]) -> String {
+    if interpreter == "python3" {
+        let map: serde_json::Map<String, Value> = settings.iter().map(|(k, v)| ((*k).to_owned(), Value::String(v.clone()))).collect();
+        let json = Value::Object(map).to_string();
+        // A JSON string is also a Python string, escapes and all.
+        format!("YGG = __import__('json').loads({})\n", Value::String(json))
+    } else {
+        settings.iter().map(|(k, v)| format!("YGG_{}='{}'\n", k.to_ascii_uppercase(), v.replace('\'', "'\\''"))).collect()
+    }
 }

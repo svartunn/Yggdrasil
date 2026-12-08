@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use ygg_core::abom::{Abom, AbomSummary};
 use ygg_core::health::HostHealth;
+use ygg_core::probe::Reading;
 use ygg_core::run::{RunEvent, RunId, RunRecord, RunStatus};
 use ygg_core::schedule::{Schedule, ScheduleId};
 use ygg_core::{Group, Host};
@@ -47,12 +48,14 @@ const VULNS: TableDefinition<&str, &[u8]> = TableDefinition::new("vulns");
 /// OSV.dev records already fetched (trimmed `OsvRecord`), keyed by id; refetched
 /// only when OSV says they changed.
 const OSV: TableDefinition<&str, &[u8]> = TableDefinition::new("osv");
+/// (probe, ip) → `Reading` JSON: each probe's latest reading from each of its hosts.
+const PROBE_READINGS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("probe_readings");
 
 /// Bump when stored data needs migrating; `open` runs migrations up to this.
 /// Kept under `schema` in `meta`. (Builds before the first release numbered it
 /// 1–8 under `schema_version`; every one of those is this one's tables or
 /// fewer, so `open` makes them this version.)
-const SCHEMA_VERSION: u64 = 1;
+const SCHEMA_VERSION: u64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -134,6 +137,8 @@ impl Store {
             tx.open_table(OSV)?;
             tx.open_table(HEALTH_HISTORY)?;
             tx.open_table(HEALTH_HOURLY)?;
+            // v2: probes' readings.
+            tx.open_table(PROBE_READINGS)?;
             meta.remove("schema_version")?;
             meta.insert("schema", SCHEMA_VERSION)?;
         }
@@ -199,10 +204,45 @@ impl Store {
         let tx = self.db.begin_write()?;
         tx.open_table(HEALTH_HISTORY)?.retain(|(_, k), _| k != key.as_str())?;
         tx.open_table(HEALTH_HOURLY)?.retain(|(_, k), _| k != key.as_str())?;
+        tx.open_table(PROBE_READINGS)?.retain(|(_, k), _| k != key.as_str())?;
         tx.commit()?;
         self.delete(ABOM, &ip.to_string())?;
         self.delete(VULNS, &ip.to_string())?;
         self.delete(HOSTS, &ip.to_string())
+    }
+
+    // ---- probes ----
+
+    /// A probe's round: its readings take the place of every earlier one, so
+    /// hosts it no longer runs on drop out.
+    pub fn replace_readings(&self, probe: &str, readings: &[Reading]) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(PROBE_READINGS)?;
+            t.retain(|(p, _), _| p != probe)?;
+            for r in readings {
+                let bytes = serde_json::to_vec(r).expect("domain types always serialize");
+                t.insert((probe, r.ip.to_string().as_str()), bytes.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A probe's latest reading from each host, by host.
+    pub fn readings(&self, probe: &str) -> Result<Vec<Reading>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(PROBE_READINGS)?;
+        let mut out = Vec::new();
+        for entry in t.range((probe, "")..)? {
+            let (k, v) = entry?;
+            let (p, ip) = k.value();
+            if p != probe {
+                break;
+            }
+            out.push(decode(PROBE_READINGS.name(), ip, v.value())?);
+        }
+        Ok(out)
     }
 
     // ---- health ----
@@ -659,7 +699,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_database_from_before_the_first_release_opens_as_version_1() {
+    fn a_database_from_an_earlier_build_opens_as_this_version() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("db.redb");
         // As a pre-release build left it: the old key, number 8, and a host.
@@ -671,17 +711,32 @@ mod tests {
             tx.commit().unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.stats().unwrap().schema_version, 1);
+        assert_eq!(store.stats().unwrap().schema_version, SCHEMA_VERSION);
+        assert_eq!(store.hosts().unwrap().len(), 1, "nothing lost");
+        drop(store);
+        // As schema 1 left it (the first release): it gains probes' readings.
+        {
+            let db = Database::create(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            tx.delete_table(PROBE_READINGS).unwrap();
+            tx.open_table(META).unwrap().insert("schema", 1u64).unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.stats().unwrap().schema_version, 2);
+        let reading = Reading { probe: "uptime".into(), ip: "192.0.2.10".parse().unwrap(), at: 1, took_ms: 2, values: None, error: Some("exited with 1".into()) };
+        store.replace_readings("uptime", std::slice::from_ref(&reading)).unwrap();
+        assert_eq!(store.readings("uptime").unwrap(), [reading]);
         assert_eq!(store.hosts().unwrap().len(), 1, "nothing lost");
         drop(store);
         // One from a newer build is refused, never read as this version.
         {
             let db = Database::create(&path).unwrap();
             let tx = db.begin_write().unwrap();
-            tx.open_table(META).unwrap().insert("schema", 2u64).unwrap();
+            tx.open_table(META).unwrap().insert("schema", 3u64).unwrap();
             tx.commit().unwrap();
         }
-        assert!(matches!(Store::open(&path), Err(Error::TooNew { found: 2 })));
+        assert!(matches!(Store::open(&path), Err(Error::TooNew { found: 3 })));
     }
 
     #[test]
