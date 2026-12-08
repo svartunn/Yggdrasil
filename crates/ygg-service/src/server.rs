@@ -1373,13 +1373,17 @@ mod tests {
         extension_folder(&root.join("missing"), "missing", "");
         edit("missing", "value: players.online", "value: nowhere.online");
         extension_folder(&root.join("wrong-name"), "other-id", "");
+        extension_folder(&root.join("no-playbook"), "no-playbook", "");
+        std::fs::remove_file(root.join("no-playbook/playbooks/say.yaml")).unwrap();
 
         let list = extensions_list(c.ask(Request::Extensions).await);
-        for (id, why) in [("newer", "newer Yggdrasil"), ("unknown", "colour"), ("scripted", "icon"), ("missing", "nowhere"), ("wrong-name", "folder")] {
+        for (id, why) in [("newer", "newer Yggdrasil"), ("unknown", "colour"), ("scripted", "icon"), ("missing", "nowhere"), ("wrong-name", "folder"), ("no-playbook", "say.yaml")] {
             let e = list.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{id} isn't listed"));
             assert!(e.problem.as_deref().is_some_and(|p| p.contains(why)), "{id}: {:?}", e.problem);
         }
         assert!(probe_list(c.ask(Request::Probes).await).iter().all(|p| p.extension.is_none()), "nothing of a broken extension shows");
+        let Some(Response::Playbooks(playbooks)) = c.ask(Request::Playbooks).await else { panic!("no playbooks") };
+        assert!(playbooks.iter().all(|p| p.extension.is_none()), "{playbooks:?}");
 
         // Adding a broken one is refused with the reason, and nothing is copied in.
         let src = tmp.path().join("incoming/bad");

@@ -133,8 +133,10 @@ fn examine(dir: &Path) -> Examined {
     for s in &manifest.settings {
         if !setting_name(&s.name) {
             problems.push(format!("its setting {:?} needs a name of lowercase letters, digits and _ (like server_folder)", s.name));
-        } else if s.name == "host" || s.name == "name" || names.contains(&&s.name) {
-            problems.push(format!("it has two settings called {} (host and name are every probe's own)", s.name));
+        } else if s.name == "host" || s.name == "name" {
+            problems.push(format!("its setting {} has the name of one every probe gets (host and name)", s.name));
+        } else if names.contains(&&s.name) {
+            problems.push(format!("it has two settings called {}", s.name));
         }
         names.push(&s.name);
     }
@@ -329,13 +331,20 @@ pub async fn check(state: &State, folder: &Path, add: bool) -> Result<(Option<St
                 return Ok((id, problems));
             }
         };
-        let target = root.join(&id);
-        if fs::symlink_metadata(&target).is_ok() {
-            let earlier = root.join(format!(".{id}.replaced"));
+        let (target, earlier) = (root.join(&id), root.join(format!(".{id}.replaced")));
+        let replacing = fs::symlink_metadata(&target).is_ok();
+        if replacing {
             let _ = fs::remove_dir_all(&earlier);
             fs::rename(&target, &earlier)?;
         }
-        fs::rename(&copy, &target)?;
+        if let Err(e) = fs::rename(&copy, &target) {
+            // Put the version that was there back.
+            if replacing {
+                let _ = fs::rename(&earlier, &target);
+            }
+            let _ = fs::remove_dir_all(&copy);
+            bail!("couldn't move it into the extensions folder: {e}");
+        }
         tracing::info!(extension = %id, "extension added");
         Ok((Some(id), Vec::new()))
     })
