@@ -30,6 +30,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use ygg_core::Host;
+use ygg_core::extension::ExtensionSettings;
 use ygg_core::health::{classify_ssh_error, now_unix, short_duration};
 use ygg_core::history::{KEEP_HOURLY_SECS, KEEP_SECS};
 use ygg_core::probe::{EVERY_RANGE, LastRound, MAX_OUTPUT, ProbeSchedule, Reading, SCHEDULES_SETTING, parse_duration};
@@ -84,6 +85,8 @@ fn built_in() -> Vec<ProbeDetail> {
             schedule: ProbeSchedule::default(),
             last_round: None,
             extension: None,
+            extension_hosts: false,
+            settings_only: false,
         },
         script: script.into(),
         readings: Vec::new(),
@@ -161,6 +164,8 @@ fn load(path: &Path, id: &str, interpreter: &str) -> ProbeDetail {
         schedule: ProbeSchedule::default(),
         last_round: None,
         extension: None,
+        extension_hosts: false,
+        settings_only: false,
     };
     let checked = header(&script, interpreter).and_then(|h| {
         info.name = h.name;
@@ -302,9 +307,9 @@ pub async fn list(state: &State) -> Result<Vec<ProbeInfo>> {
     let (paths, store) = (state.paths.clone(), state.store.clone());
     tokio::task::spawn_blocking(move || {
         let mut list = catalogue(&paths);
-        let schedules = schedules(&store)?;
+        let (schedules, extensions) = (schedules(&store)?, crate::extensions::settings(&store)?);
         for p in &mut list {
-            p.schedule = schedules.get(&p.id).cloned().unwrap_or_default();
+            (p.schedule, p.extension_hosts) = effective(p, &schedules, &extensions);
             if p.source != ProbeSource::BuiltIn {
                 p.last_round = LastRound::of(&store.readings(&p.id)?);
             }
@@ -319,7 +324,7 @@ pub async fn show(state: &State, id: &str) -> Result<Option<ProbeDetail>> {
     let (paths, store, id) = (state.paths.clone(), state.store.clone(), id.to_owned());
     tokio::task::spawn_blocking(move || {
         let Some(mut probe) = detail(&paths, &id) else { return Ok(None) };
-        probe.info.schedule = schedules(&store)?.remove(&id).unwrap_or_default();
+        (probe.info.schedule, probe.info.extension_hosts) = effective(&probe.info, &schedules(&store)?, &crate::extensions::settings(&store)?);
         probe.readings = store.readings(&id)?;
         Ok(Some(probe))
     })
@@ -356,11 +361,15 @@ pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
         bail!("{} can't run: {problem}", info.name);
     }
     let store = state.store.clone();
-    let (schedules, hosts) = tokio::task::spawn_blocking(move || -> Result<_> { Ok((schedules(&store)?, store.hosts()?)) }).await??;
-    let schedule = schedules.get(id).cloned().unwrap_or_default();
+    let (schedules, extensions, hosts) =
+        tokio::task::spawn_blocking(move || -> Result<_> { Ok((schedules(&store)?, crate::extensions::settings(&store)?, store.hosts()?)) }).await??;
+    let (schedule, _) = effective(info, &schedules, &extensions);
     let targets: Vec<Host> = schedule.members(&hosts).into_iter().cloned().collect();
     if targets.is_empty() {
-        bail!("{} has no hosts yet: pick them on the Schedules page", info.name);
+        match &info.extension {
+            Some(extension) => bail!("{} has no hosts yet: pick the {extension} extension's in Settings on its page", info.name),
+            None => bail!("{} has no hosts yet: pick them on the Schedules page", info.name),
+        }
     }
     round(state, probe, targets).await
 }
@@ -371,10 +380,14 @@ pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
 pub async fn tick(state: &Arc<State>, now: u64) -> Result<Vec<tokio::task::JoinHandle<()>>> {
     let (paths, store) = (state.paths.clone(), state.store.clone());
     let due = tokio::task::spawn_blocking(move || -> Result<Vec<(ProbeDetail, Vec<Host>)>> {
-        let (schedules, hosts) = (schedules(&store)?, store.hosts()?);
+        let (schedules, extensions, hosts) = (schedules(&store)?, crate::extensions::settings(&store)?, store.hosts()?);
         let mut due = Vec::new();
-        for probe in every(&paths).filter(|p| p.info.source != ProbeSource::BuiltIn) {
-            let Some(schedule) = schedules.get(&probe.info.id).filter(|s| !s.off) else { continue };
+        // Probes that only suggest settings run when Settings opens.
+        for probe in every(&paths).filter(|p| p.info.source != ProbeSource::BuiltIn && !p.info.settings_only) {
+            let (schedule, _) = effective(&probe.info, &schedules, &extensions);
+            if schedule.off {
+                continue;
+            }
             let targets: Vec<Host> = schedule.members(&hosts).into_iter().cloned().collect();
             if probe.info.problem.is_some() || targets.is_empty() {
                 continue;
@@ -415,18 +428,31 @@ pub async fn run(state: Arc<State>) {
 
 /// One round of a probe on `targets`: each at once (a few at a time), its
 /// readings taking the place of the earlier ones. Never two of one probe together.
-async fn round(state: &Arc<State>, probe: ProbeDetail, targets: Vec<Host>) -> Result<Vec<Reading>> {
+pub(crate) async fn round(state: &Arc<State>, probe: ProbeDetail, targets: Vec<Host>) -> Result<Vec<Reading>> {
     let id = probe.info.id.clone();
     let _round = Round::start(state, &id).ok_or_else(|| anyhow!("a round of {} is already running", probe.info.name))?;
+    // An extension's probe gets the extension's settings too.
+    let extra = match id.split_once('/') {
+        Some((extension, _)) => {
+            let (root, store, extension) = (state.paths.extensions.clone(), state.store.clone(), extension.to_owned());
+            tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
+                let Some(manifest) = crate::extensions::find(&root, &extension).and_then(|e| e.manifest) else { return Ok(Vec::new()) };
+                Ok(crate::extensions::probe_settings(&manifest, crate::extensions::settings(&store)?.get(&extension)))
+            })
+            .await??
+        }
+        None => Vec::new(),
+    };
+    let extra = Arc::new(extra);
 
     let limit = Arc::new(Semaphore::new(PARALLEL));
     let probe = Arc::new(probe);
     let mut tasks = JoinSet::new();
     for host in targets {
-        let (limit, probe, reach) = (limit.clone(), probe.clone(), state.reach);
+        let (limit, probe, reach, extra) = (limit.clone(), probe.clone(), state.reach, extra.clone());
         tasks.spawn(async move {
             let _permit = limit.acquire_owned().await;
-            take_reading(reach, &probe, &host).await
+            take_reading(reach, &probe, &host, &extra).await
         });
     }
     let mut readings = Vec::new();
@@ -468,6 +494,19 @@ fn schedules(store: &Store) -> Result<BTreeMap<String, ProbeSchedule>> {
     Ok(store.setting(SCHEDULES_SETTING)?.unwrap_or_default())
 }
 
+/// Where a probe runs: its own hosts or, for an extension's probe with none
+/// of its own, the extension's (then `true`). How often and on or off are its own.
+fn effective(probe: &ProbeInfo, schedules: &BTreeMap<String, ProbeSchedule>, extensions: &BTreeMap<String, ExtensionSettings>) -> (ProbeSchedule, bool) {
+    let own = schedules.get(&probe.id).cloned().unwrap_or_default();
+    if probe.source != ProbeSource::Extension || !own.hosts.is_empty() || !own.groups.is_empty() {
+        return (own, false);
+    }
+    match probe.id.split_once('/').and_then(|(extension, _)| extensions.get(extension)) {
+        Some(x) if !x.hosts.is_empty() || !x.groups.is_empty() => (ProbeSchedule { hosts: x.hosts.clone(), groups: x.groups.clone(), ..own }, true),
+        _ => (own, false),
+    }
+}
+
 /// A probe's round while it runs.
 struct Round<'a> {
     rounds: &'a Mutex<HashSet<String>>,
@@ -487,11 +526,13 @@ impl Drop for Round<'_> {
     }
 }
 
-/// The probe, streamed into its interpreter on `host`, and what came back.
-async fn take_reading(reach: Reach, probe: &ProbeDetail, host: &Host) -> Reading {
+/// The probe, streamed into its interpreter on `host` with its settings (the
+/// host's, then `extra`), and what came back.
+async fn take_reading(reach: Reach, probe: &ProbeDetail, host: &Host, extra: &[(String, String)]) -> Reading {
     let info = &probe.info;
     let limit = info.timeout_secs.unwrap_or(20);
-    let settings = [("host", host.ip.to_string()), ("name", host.name.clone().unwrap_or_else(|| host.ip.to_string()))];
+    let mut settings = vec![("host".to_owned(), host.ip.to_string()), ("name".to_owned(), host.name.clone().unwrap_or_else(|| host.ip.to_string()))];
+    settings.extend(extra.iter().cloned());
     let text = format!("{}{}", prelude(&info.interpreter, &settings), probe.script);
     let command = if info.interpreter == "python3" { "python3 -" } else { "sh -s" };
     let started = Instant::now();
@@ -521,9 +562,9 @@ async fn take_reading(reach: Reach, probe: &ProbeDetail, host: &Host) -> Reading
 /// never passes through a command line. Shell: single-quoted `YGG_<NAME>`
 /// variables (nothing in single quotes expands). Python: a `YGG` dict, read
 /// from a JSON string.
-fn prelude(interpreter: &str, settings: &[(&str, String)]) -> String {
+fn prelude(interpreter: &str, settings: &[(String, String)]) -> String {
     if interpreter == "python3" {
-        let map: serde_json::Map<String, Value> = settings.iter().map(|(k, v)| ((*k).to_owned(), Value::String(v.clone()))).collect();
+        let map: serde_json::Map<String, Value> = settings.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
         let json = Value::Object(map).to_string();
         // A JSON string is also a Python string, escapes and all.
         format!("YGG = __import__('json').loads({})\n", Value::String(json))

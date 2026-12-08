@@ -41,8 +41,11 @@ version: 0.1.0
 author: Someone
 about: Players, tick time and everyday commands for a Minecraft server.
 icon: icon.svg                  # icon.svg when left out
+hosts:                          # its hosts, which every extension has: suggest those
+  listening: [25575]            # whose latest scan found one of these TCP ports listening
 settings:                       # values an admin sets, besides its hosts
   - { name: server_folder, label: Server folder, required: true, suggest: find-server.folder }
+  - { name: announce, label: Announce restarts, choices: [1 minute before, 5 minutes before] }
 page:                           # what its page shows, top to bottom
   - tiles: [{ label: Players online, value: players.online, of: players.max }]
   - notice: { when: players.broadcast, text: Operators see every RCON command in chat. }
@@ -55,7 +58,8 @@ actions:                        # buttons, each one of its playbooks
 | `yggdrasil_extension` | The format version, `1`. Additions to the format keep the number; a change that would break older extensions raises it, and Yggdrasil keeps reading the older ones |
 | `id`, `name`, `version`, `author`, `about` | Who it is. `id` is its folder's name, and its probes are listed as `<id>/<probe>` |
 | `icon` | Its icon's file in the folder |
-| `settings` | Each `{name, label, help?, required?, suggest?}`. Its probes get a setting as `YGG_<NAME>` (shell) or `YGG["<name>"]` (Python); `host` and `name` are every probe's own. `suggest` names a value one of its probes reports |
+| `hosts` | `{listening?: [port]}`: Settings suggests the hosts whose latest scan found one of these TCP ports listening |
+| `settings` | Each `{name, label, help?, required?, choices?, suggest?}`: text, or one of `choices`. `name` is lowercase letters, digits and `_`; `host` and `name` are every probe's own. `suggest` names a value one of its probes reports ([Its hosts and settings](#its-hosts-and-settings)) |
 | `page` | Widgets, top to bottom: `tiles` (figures side by side, each `{label, value, of?}`), `details` (one probe's values as a list: `{probe, values?}`), `notice` (a line shown while a value is true or not 0: `{when, text}`), `table` (rows from a list in a reading: `{label, rows, columns?: [{label, key}]}`) and `chart` (a number's history: `{label, value, days?}`, 7 days when left out) |
 | `actions` | Buttons: `{label, playbook, role?}`, with `playbook` a file in its `playbooks` folder and `role` the least role that may use it (`operator`, the default, or `admin`) |
 
@@ -73,11 +77,13 @@ playbooks, no page.
 - The manifest reads, in a format this Yggdrasil knows (one written for a newer
   Yggdrasil says so), with no fields it doesn't know, and its `id` is its
   folder's name.
-- The icon is a 16×16 SVG (`viewBox="0 0 16 16"`, at most 16 KB) of plain
-  shapes (`path`, `circle`, `ellipse`, `line`, `polyline`, `polygon` and `rect`,
-  grouped in `g`), filled and stroked with `currentColor` or `none`, so the
-  window draws it in the theme's colours. Nothing in it can run, load or link:
-  no scripts, styles, images, links, text or other elements and attributes.
+- The icon, if it has one, is a 16×16 SVG (`viewBox="0 0 16 16"`, at most
+  16 KB) of plain shapes (`path`, `circle`, `ellipse`, `line`, `polyline`,
+  `polygon` and `rect`, grouped in `g`), filled and stroked with
+  `currentColor` or `none`, so the window draws it in the theme's colours.
+  Nothing in it can run, load or link: no scripts, styles, images, links, text
+  or other elements and attributes. Without one, the sidebar shows a plain
+  puzzle piece.
 - Its probes pass their own checks (header and syntax, as in
   [Probes](probes.md)), and every probe its page and settings name is in
   `probes/`.
@@ -105,22 +111,51 @@ yggdrasil extensions                                 # every extension, loaded o
   their hosts and history.
 - A folder holding a link, or anything other than plain files and folders, isn't
   copied; nor is one of more than 1000 files or 16 MB.
-- Removing one keeps its folder as `.<id>.removed` and forgets its probes'
-  hosts, readings and history. Its runs stay on the Runs page.
+- Removing one keeps its folder as `.<id>.removed` and forgets its hosts and
+  settings, and its probes' hosts, readings and history. Its runs stay on the
+  Runs page.
 - Only the server itself adds, checks and removes extensions (the requests are
   refused from devices); every role sees the list.
 
 ## What it brings
 
+- **Its page**, after the built-in pages in the navigation, below a line, in
+  name order, with its icon ([The window](../window.md#extension-pages-below-the-line)).
+  It shows its widgets for one of its hosts at a time, from its probes' latest
+  readings there; a failed reading shows as "Failed", with why at the top.
 - **Its probes** join the Probes section of the Playbooks page as
-  `<id>/<probe>`, marked "From the Minecraft extension.". Like your own, they run
-  on the hosts picked for them on the Schedules page, and operators can Check
-  now. They can be read, not edited or deleted: change the extension and add it
-  again.
+  `<id>/<probe>`, marked "From the Minecraft extension.". They run on the
+  extension's hosts, or on hosts of their own when an admin picks some for one
+  on the Schedules page, and operators can Check now. They can be read, not
+  edited or deleted: change the extension and add it again.
 - **Its playbooks** are listed on the Playbooks page, read-only, their file name
   followed by the extension's name (`say.yaml (Minecraft extension)`). They run
   like any other playbook.
 
-Code: `ygg-core/src/extension.rs` (the manifest), `ygg-service/src/extensions.rs`
-(loading, the checks, adding and removing), `contrib/rpm/yggdrasil-admin` (the
-copy made as root).
+## Its hosts and settings
+
+Admins set them in **Settings** on its page; nothing is assumed, so a new
+extension has no hosts and its probes don't run until it has some.
+
+- **Its hosts**, groups and single hosts as on the Schedules page. Those whose
+  latest ABOM scan found one of the ports in its manifest's `hosts.listening`
+  listening are marked as suggestions, with the port and the process.
+- **Its settings**, one field each: text, or a choice of its `choices`. A
+  required one can't be saved empty.
+- **Suggestions.** A setting with `suggest: <probe>.<value>` gets the values
+  that probe reads on the extension's hosts, as buttons under its field. The
+  probe runs when Settings opens (and on **Suggest again**, on the hosts ticked
+  then). A probe named only by `suggest`, not by the page, runs only then, never
+  on a schedule (`settings_only`).
+
+Every probe of the extension gets every setting, after its own `host` and
+`name`, as `YGG_<NAME>` in shell (`$YGG_SERVER_FOLDER`) and
+`YGG["<name>"]` in Python, empty when it isn't set. They travel on standard
+input like the rest of a probe's settings, never on a command line
+([Probes](probes.md#what-it-gets-and-what-it-prints)). They're stored in the setting
+`extension_settings` ([data](../data.md)); removing the extension removes them.
+
+Code: `ygg-core/src/extension.rs` (the manifest and its settings),
+`ygg-service/src/extensions.rs` (loading, the checks, adding and removing, the
+page, settings and suggestions), `ygg-ui/src/extensions.rs` (the page and
+Settings), `contrib/rpm/yggdrasil-admin` (the copy made as root).

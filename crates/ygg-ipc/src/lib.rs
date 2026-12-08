@@ -215,9 +215,55 @@ pub struct ExtensionInfo {
     pub version: String,
     pub author: String,
     pub about: String,
+    /// Its icon, once checked: the shapes inside its `<svg>`, in a group with
+    /// the `<svg>`'s paint (a loaded extension's only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Why it isn't loaded (it gets no page); `None` when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+/// What an extension's page is drawn from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionPage {
+    pub info: ExtensionInfo,
+    pub manifest: ygg_core::extension::Manifest,
+    /// Its hosts and its settings' values.
+    #[serde(default)]
+    pub settings: ygg_core::extension::ExtensionSettings,
+    /// The latest reading of each of its probes (`<id>/<probe>`) from each host.
+    #[serde(default)]
+    pub readings: Vec<ygg_core::probe::Reading>,
+}
+
+/// What Settings suggests for an extension: hosts, from what their latest
+/// scans found, and values its probes read on the hosts asked about.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Suggestions {
+    #[serde(default)]
+    pub hosts: Vec<HostSuggestion>,
+    #[serde(default)]
+    pub values: Vec<ValueSuggestion>,
+    /// Hosts a probe couldn't read, and why.
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostSuggestion {
+    pub ip: std::net::IpAddr,
+    /// Why, in words: "port 25575 is listening (java)".
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValueSuggestion {
+    /// The setting's name.
+    pub setting: String,
+    /// The host it was read on.
+    pub ip: std::net::IpAddr,
+    pub value: String,
 }
 
 /// Where a probe comes from.
@@ -263,6 +309,14 @@ pub struct ProbeInfo {
     /// The extension it comes with, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<String>,
+    /// An extension's probe with no hosts of its own: `schedule`'s hosts and
+    /// groups are the extension's.
+    #[serde(default)]
+    pub extension_hosts: bool,
+    /// An extension's probe that only suggests settings: it runs when an admin
+    /// opens the extension's Settings, never on a schedule.
+    #[serde(default)]
+    pub settings_only: bool,
     /// How its last round went (yours; `None` before its first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round: Option<ygg_core::probe::LastRound>,
@@ -434,6 +488,14 @@ pub enum Request {
     ProbeHistory { id: String, value: String, since: u64 },
     /// Every extension in the extensions folder, loaded or not.
     Extensions,
+    /// What one loaded extension's page is drawn from: its manifest, hosts,
+    /// settings and its probes' latest readings.
+    ExtensionPage { id: String },
+    /// An extension's hosts and settings' values, from now on.
+    SetExtensionSettings { id: String, settings: ygg_core::extension::ExtensionSettings },
+    /// Suggestions for an extension's Settings: hosts from their scans, and
+    /// values from its probes, run now on `hosts`.
+    ExtensionSuggestions { id: String, hosts: Vec<std::net::IpAddr> },
     /// Checks an extension's folder on this server without adding it.
     CheckExtension { folder: std::path::PathBuf },
     /// Checks an extension's folder on this server and, if it passes, copies it
@@ -622,6 +684,7 @@ impl Request {
             | Request::Probe { .. }
             | Request::ProbeHistory { .. }
             | Request::Extensions
+            | Request::ExtensionPage { .. }
             | Request::PlaybookDirs
             | Request::AppStatus
             | Request::Schedules
@@ -660,6 +723,8 @@ impl Request {
             | Request::ExportSeed
             | Request::SetPlaybookDirs { .. }
             | Request::SetProbeSchedule { .. }
+            | Request::SetExtensionSettings { .. }
+            | Request::ExtensionSuggestions { .. }
             | Request::CreateProbe { .. }
             | Request::SaveProbe { .. }
             | Request::DeleteProbe { .. }
@@ -735,6 +800,8 @@ pub enum Response {
     /// A probe saved (`problems` empty) or not, with what the check found.
     ProbeSaved { problems: Vec<String> },
     Extensions(Vec<ExtensionInfo>),
+    ExtensionPage(Option<Box<ExtensionPage>>),
+    ExtensionSuggestions(Suggestions),
     /// An extension's folder checked (and added, for `AddExtension`, when
     /// `problems` is empty): its id when its manifest named one.
     ExtensionChecked { id: Option<String>, problems: Vec<String> },
@@ -1185,6 +1252,27 @@ impl Client {
         let req = if add { Request::AddExtension { folder } } else { Request::CheckExtension { folder } };
         match self.call(req)? {
             Response::ExtensionChecked { id, problems } => Ok((id, problems)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn extension_page(&mut self, id: String) -> Result<Option<ExtensionPage>> {
+        match self.call(Request::ExtensionPage { id })? {
+            Response::ExtensionPage(page) => Ok(page.map(|p| *p)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn set_extension_settings(&mut self, id: String, settings: ygg_core::extension::ExtensionSettings) -> Result<()> {
+        match self.call(Request::SetExtensionSettings { id, settings })? {
+            Response::Done => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn extension_suggestions(&mut self, id: String, hosts: Vec<std::net::IpAddr>) -> Result<Suggestions> {
+        match self.call(Request::ExtensionSuggestions { id, hosts })? {
+            Response::ExtensionSuggestions(s) => Ok(s),
             other => Err(unexpected(other)),
         }
     }

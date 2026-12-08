@@ -53,13 +53,15 @@ probe working the same way.
 
 - Settings come first on standard input, never on a command line: a shell probe
   has `$YGG_HOST` and `$YGG_NAME`; a Python probe has `YGG["host"]` and
-  `YGG["name"]`. Read them; never build a command line by pasting one into a
-  string that a shell runs again (`eval`, `sh -c "$x"`): quote them.
+  `YGG["name"]`. An extension's probes also get each of its settings
+  (`$YGG_<NAME>`, `YGG["<name>"]`, empty when unset). Read them; never build a
+  command line by pasting one into a string that a shell runs again (`eval`,
+  `sh -c "$x"`): quote them.
 - It runs as the host's login, usually root. Write it so a host without the
   thing it reads (no ZFS, no smartctl) says so in its values instead of failing:
   `{"zfs": false}`.
 - Shell probes: POSIX `sh`, no bashisms; the line numbers in errors are two
-  higher than in the file. Python probes: standard library only, Python 3, no
+  higher than in the file (an extension's: one more per setting). Python probes: standard library only, Python 3, no
   `from __future__` (the settings come before it).
 
 ## 3. What it prints

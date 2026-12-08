@@ -3,12 +3,14 @@
 //!
 //! `yggdrasil-gui` opens the window. Headless, for checking layouts without one
 //! (debug builds only): `target/debug/yggdrasil-gui --snap hosts.png --scene hosts`
-//! (scenes: overview, hosts, runs, playbooks, status, schedules, abom, docker).
+//! (scenes: overview, hosts, runs, playbooks, status, schedules, abom, docker,
+//! servers, extension).
 
 mod abom;
 mod accepted;
 mod data;
 mod docker;
+mod extensions;
 mod hosts;
 mod nav;
 mod overview;
@@ -63,6 +65,8 @@ pub enum Page {
     /// The servers this window can manage, and adding one: opened from the
     /// connection line at the bottom of the sidebar.
     Servers,
+    /// An extension's page (`State::extension_open` says which).
+    Extension,
 }
 
 pub struct State {
@@ -142,6 +146,16 @@ pub struct State {
     pub probes: Vec<ygg_ipc::ProbeInfo>,
     /// The server's extensions, loaded or not (the Status page).
     pub extensions: Vec<ygg_ipc::ExtensionInfo>,
+    /// Each loaded extension's page: its manifest, settings and latest readings.
+    pub extension_pages: Vec<ygg_ipc::ExtensionPage>,
+    /// The extension whose page is open (`Page::Extension`), by its id.
+    pub extension_open: Option<String>,
+    /// The host its page shows (the first of its hosts until one is picked),
+    /// and whether the list to pick one from is open.
+    pub extension_host: Option<IpAddr>,
+    pub extension_host_open: bool,
+    /// An extension's Settings, while open.
+    pub extension_settings: Option<extensions::SettingsForm>,
     /// The probe whose script is open, and the script once it's here.
     pub probe_open: Option<String>,
     pub probe_script: Option<Result<ygg_ipc::ProbeDetail, String>>,
@@ -704,6 +718,7 @@ impl State {
                 self.playbooks = snap.playbooks;
                 self.probes = snap.probes;
                 self.extensions = snap.extensions;
+                self.extension_pages = snap.extension_pages;
                 self.app_status = snap.status;
                 self.schedules = snap.schedules;
                 self.abom = snap.abom;
@@ -955,6 +970,20 @@ impl State {
                 }
             }
             Msg::Device(checks) => self.device = checks,
+            Msg::ExtensionSuggested(id, result) => {
+                if let Some(f) = self.extension_settings.as_mut().filter(|f| f.id == id) {
+                    f.suggestions = Some(result);
+                }
+            }
+            Msg::ExtensionSettingsSaved(result) => match result {
+                Ok(()) => self.extension_settings = None,
+                Err(why) => {
+                    if let Some(f) = self.extension_settings.as_mut() {
+                        f.error = Some(why);
+                        f.saving = false;
+                    }
+                }
+            },
             Msg::Refused(e) => {
                 self.docker_waiting = false;
                 self.error = Some(e);
@@ -1114,6 +1143,11 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         playbooks: Vec::new(),
         probes: Vec::new(),
         extensions: Vec::new(),
+        extension_pages: Vec::new(),
+        extension_open: None,
+        extension_host: None,
+        extension_host_open: false,
+        extension_settings: None,
         probe_open: None,
         probe_script: None,
         probe_hosts_form: None,
@@ -1376,6 +1410,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Abom => vulns::security_view(s, &k),
         Page::Status => status::view(s, &k),
         Page::Servers => servers::view(s, &k),
+        Page::Extension => extensions::view(s, &k),
     };
 
     let mut main = col()
@@ -1453,6 +1488,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     accepted::dialog(s, &k, &mut layer);
     status::dialogs(s, &k, &mut layer);
     schedules::dialogs(s, &k, &mut layer);
+    extensions::dialogs(s, &k, &mut layer);
     // The navigation rail sits beside the split, not in it: the split's own
     // sidebar can only be open or hidden, not shrunk to icons.
     let window = row().key("window").w_full().h_full().child(nav::rail(s, &k, cx.titlebar_inset())).child(split.build(&k).grow(1.0).min_w(0.0));
@@ -1659,6 +1695,8 @@ fn fixture(s: &mut State) {
         schedule: Default::default(),
         last_round: None,
         extension: None,
+        extension_hosts: false,
+        settings_only: false,
     };
     s.probes = vec![
         probe("health", "Health check", "Whether each host answers, and its disks, memory, load and login.", ygg_ipc::ProbeSource::BuiltIn, Some(ygg_core::schedule::SystemJob::Health), None),
@@ -1684,7 +1722,94 @@ fn fixture(s: &mut State) {
         not_monitored: Vec::new(),
         started_by: Some("laptop".into()),
     }];
+    fixture_extension(s, now);
     s.refilter();
+}
+
+/// A made-up extension and its page (the extension scene): on media, 3 of 20
+/// players and the server falling behind; on vps, its tick probe failing.
+fn fixture_extension(s: &mut State, now: u64) {
+    use ygg_core::extension::{ExtensionSettings, Manifest, Setting, Tile, Widget};
+    let info = ygg_ipc::ExtensionInfo {
+        id: "game".into(),
+        name: "Game server".into(),
+        version: "0.1.0".into(),
+        author: "Example".into(),
+        about: "Players and tick time for a game server, read over its admin console.".into(),
+        icon: Some(r#"<g fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="4.5" width="11" height="7" rx="2"/><path d="M5 8H7.4M6.2 6.8V9.2" stroke-linecap="round"/><circle cx="10.4" cy="7.4" r=".7" fill="currentColor" stroke="none"/><circle cx="11.6" cy="9" r=".7" fill="currentColor" stroke="none"/></g>"#.into()),
+        problem: None,
+    };
+    let setting = |name: &str, label: &str, help: &str, required: bool, choices: &[&str], suggest: Option<&str>| Setting {
+        name: name.into(),
+        label: label.into(),
+        help: help.into(),
+        required,
+        choices: choices.iter().map(|c| (*c).to_owned()).collect(),
+        suggest: suggest.map(Into::into),
+    };
+    let manifest = Manifest {
+        yggdrasil_extension: 1,
+        id: "game".into(),
+        name: info.name.clone(),
+        version: info.version.clone(),
+        author: info.author.clone(),
+        about: info.about.clone(),
+        icon: "icon.svg".into(),
+        hosts: ygg_core::extension::HostsSetting { listening: vec![25575] },
+        settings: vec![
+            setting("server_folder", "Server folder", "Where the server's files are, on its host.", true, &[], Some("find.folder")),
+            setting("announce", "Announce restarts", "Whether players are told before a restart.", false, &["1 minute before", "5 minutes before"], None),
+        ],
+        page: vec![
+            Widget::Tiles(vec![
+                Tile { label: "Players online".into(), value: "players.online".into(), of: Some("players.max".into()) },
+                Tile { label: "Milliseconds per tick".into(), value: "tick.mspt".into(), of: None },
+            ]),
+            Widget::Notice { when: "tick.lagging".into(), text: "The server is falling behind: ticks take longer than 50 ms.".into() },
+            Widget::Details { probe: "players".into(), values: vec!["names".into(), "version".into()] },
+        ],
+        actions: vec![],
+    };
+    let (media, vps): (IpAddr, IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap());
+    let reading = |probe: &str, ip: IpAddr, values: Option<serde_json::Value>, error: Option<&str>| ygg_core::probe::Reading {
+        probe: format!("game/{probe}"),
+        ip,
+        at: now - 95,
+        took_ms: 60,
+        values: values.and_then(|v| v.as_object().cloned()),
+        error: error.map(Into::into),
+    };
+    s.extension_pages = vec![ygg_ipc::ExtensionPage {
+        info: info.clone(),
+        manifest,
+        settings: ExtensionSettings { hosts: [media, vps].into(), ..Default::default() },
+        readings: vec![
+            reading("players", media, Some(serde_json::json!({"online": 3, "max": 20, "names": ["alex", "robin", "sam"], "version": "1.4.2"})), None),
+            reading("tick", media, Some(serde_json::json!({"mspt": 61.4, "lagging": true})), None),
+            reading("players", vps, Some(serde_json::json!({"online": 0, "max": 10, "names": [], "version": "1.4.2"})), None),
+            reading("tick", vps, None, Some("connection refused: is its admin console on?")),
+        ],
+    }];
+    s.extensions = vec![info];
+    for (id, name, about) in [("game/players", "Players", "Who's online, of how many."), ("game/tick", "Tick time", "How long the server takes over each tick.")] {
+        s.probes.push(ygg_ipc::ProbeInfo {
+            id: id.into(),
+            name: name.into(),
+            about: about.into(),
+            source: ygg_ipc::ProbeSource::Extension,
+            job: None,
+            on_runs: false,
+            every_secs: Some(300),
+            timeout_secs: Some(20),
+            interpreter: "sh".into(),
+            problem: None,
+            schedule: Default::default(),
+            last_round: None,
+            extension: Some("Game server".into()),
+            extension_hosts: true,
+            settings_only: false,
+        });
+    }
 }
 
 fn scene_hosts(s: &mut State) {
@@ -1924,6 +2049,26 @@ fn scene_servers(s: &mut State) {
     }
 }
 
+fn scene_extension(s: &mut State) {
+    load_now(s);
+    let Some(id) = s.extensions.first().map(|e| e.id.clone()) else { return };
+    extensions::open(s, &id);
+    // `YGG_SNAP_HOST=<ip>` shows another of its hosts.
+    s.extension_host = std::env::var("YGG_SNAP_HOST").ok().and_then(|ip| ip.parse().ok());
+    // `YGG_SNAP_DIALOG=settings` opens its Settings, with what they'd suggest.
+    if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("settings") {
+        extensions::open_settings(s);
+        let first = s.hosts.first().map(|h| h.ip);
+        if let (Some(f), Some(ip)) = (s.extension_settings.as_mut(), first) {
+            f.suggestions = Some(Ok(ygg_ipc::Suggestions {
+                hosts: vec![ygg_ipc::HostSuggestion { ip, why: "port 25575 is listening (java)".into() }],
+                values: vec![ygg_ipc::ValueSuggestion { setting: "server_folder".into(), ip, value: "/srv/game".into() }],
+                problems: vec![],
+            }));
+        }
+    }
+}
+
 fn scene_status(s: &mut State) {
     load_now(s);
     s.page = Page::Status;
@@ -1947,6 +2092,7 @@ fn main() {
             ("abom", scene_abom),
             ("docker", scene_docker),
             ("servers", scene_servers),
+            ("extension", scene_extension),
         ],
         setup: Some(setup),
         poll: Some(poll),
@@ -2172,6 +2318,8 @@ mod tests {
             schedule: Default::default(),
             last_round: None,
             extension: None,
+            extension_hosts: false,
+            settings_only: false,
         }
     }
 
@@ -2258,6 +2406,224 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find("run").is_some());
         assert!(rt.find("playbook-delete").is_none(), "an extension's playbook is read-only");
+    }
+
+    fn game_info(icon: Option<&str>) -> ygg_ipc::ExtensionInfo {
+        ygg_ipc::ExtensionInfo {
+            id: "game".into(),
+            name: "Test game".into(),
+            version: "0.1.0".into(),
+            author: "Someone".into(),
+            about: "A made-up game server.".into(),
+            icon: icon.map(Into::into),
+            problem: None,
+        }
+    }
+
+    /// A made-up extension's page: on nas, 3 of 10 players online (with
+    /// broadcasting on) and its tick probe failing; nothing read on web yet.
+    fn game_page() -> ygg_ipc::ExtensionPage {
+        use ygg_core::extension::{Manifest, Setting, Tile, Widget};
+        let (nas, web): (IpAddr, IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap());
+        let setting = |name: &str, label: &str, required: bool, choices: &[&str], suggest: Option<&str>| Setting {
+            name: name.into(),
+            label: label.into(),
+            help: String::new(),
+            required,
+            choices: choices.iter().map(|c| c.to_string()).collect(),
+            suggest: suggest.map(Into::into),
+        };
+        let manifest = Manifest {
+            yggdrasil_extension: 1,
+            id: "game".into(),
+            name: "Test game".into(),
+            version: "0.1.0".into(),
+            author: "Someone".into(),
+            about: "A made-up game server.".into(),
+            icon: "icon.svg".into(),
+            hosts: Default::default(),
+            settings: vec![setting("greeting", "Greeting", true, &[], Some("find.greeting")), setting("mode", "Mode", false, &["quiet", "loud"], None)],
+            page: vec![
+                Widget::Tiles(vec![
+                    Tile { label: "Players online".into(), value: "players.online".into(), of: Some("players.max".into()) },
+                    Tile { label: "Tick time".into(), value: "tick.ms".into(), of: None },
+                ]),
+                Widget::Notice { when: "players.broadcast".into(), text: "Ops see every command in chat.".into() },
+                Widget::Details { probe: "players".into(), values: vec!["names".into()] },
+            ],
+            actions: vec![],
+        };
+        let reading = |probe: &str, values: Option<serde_json::Value>, error: Option<&str>| ygg_core::probe::Reading {
+            probe: format!("game/{probe}"),
+            ip: nas,
+            at: ygg_core::health::now_unix() - 120,
+            took_ms: 40,
+            values: values.map(|v| v.as_object().unwrap().clone()),
+            error: error.map(Into::into),
+        };
+        ygg_ipc::ExtensionPage {
+            info: game_info(None),
+            manifest,
+            settings: ygg_core::extension::ExtensionSettings { hosts: [nas, web].into(), ..Default::default() },
+            readings: vec![
+                reading("players", Some(serde_json::json!({"online": 3, "max": 10, "broadcast": true, "names": ["alex", "<b>sam</b>"]})), None),
+                reading("tick", None, Some("connection refused")),
+            ],
+        }
+    }
+
+    /// The made-up extension's page open, for someone with `role`.
+    fn game_state(role: ygg_core::device::Role) -> (State, mpsc::Receiver<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.me = (Some("laptop".into()), role);
+        let mut nas = Host::new("192.0.2.10".parse().unwrap());
+        nas.name = Some("nas".into());
+        nas.groups.insert("lan".into());
+        let mut web = Host::new("192.0.2.11".parse().unwrap());
+        web.name = Some("web".into());
+        s.hosts = vec![nas, web];
+        let page = game_page();
+        s.extensions = vec![page.info.clone()];
+        s.extension_pages = vec![page];
+        extensions::open(&mut s, "game");
+        (s, rx)
+    }
+
+    #[test]
+    fn extensions_are_in_the_sidebar_below_a_line_in_name_order() {
+        let (mut s, _rx) = game_state(ygg_core::device::Role::Viewer);
+        s.page = Page::Overview;
+        let icon = r#"<g fill="none" stroke="currentColor"><circle cx="8" cy="8" r="5"/></g>"#;
+        let mut zoo = game_info(Some(icon));
+        (zoo.id, zoo.name) = ("zoo".into(), "Animal zoo".into());
+        let mut broken = game_info(None);
+        (broken.id, broken.name, broken.problem) = ("broken".into(), "Broken".into(), Some("its manifest's name is empty".into()));
+        s.extensions = vec![broken, game_info(None), zoo.clone()];
+        // Its own icon, made once; the plain one when it has none.
+        let own = extensions::glyph(&zoo);
+        assert_eq!(own.body, icon);
+        assert!(std::ptr::eq(own, extensions::glyph(&zoo)), "made once");
+        assert!(std::ptr::eq(extensions::glyph(&game_info(None)), &extensions::PLAIN));
+
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let y = |rt: &Runtime<State>, key: &str| rt.find(key).unwrap_or_else(|| panic!("no element `{key}`")).1;
+        assert!(rt.find("nav-ext-broken").is_none(), "a broken one gets no page");
+        assert!(y(&rt, "nav-Security") < y(&rt, "nav-extensions"), "after the built-in pages, below a line");
+        assert!(y(&rt, "nav-extensions") < y(&rt, "nav-ext-zoo") && y(&rt, "nav-ext-zoo") < y(&rt, "nav-ext-game"), "in name order");
+        click(&mut rt, "nav-ext-game");
+        assert!(rt.state.page == Page::Extension && rt.state.extension_open.as_deref() == Some("game"));
+        assert!(texts(&rt).iter().any(|t| t == "Test game"), "its name is the page's title");
+    }
+
+    #[test]
+    fn an_extension_page_shows_its_latest_readings_as_plain_text() {
+        let (s, _rx) = game_state(ygg_core::device::Role::Viewer);
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        for want in ["A made-up game server.", "3 of 10", "Players online", "Failed", "Tick time", "Ops see every command in chat.", "alex, <b>sam</b>"] {
+            assert!(t.iter().any(|t| t == want), "{want}: {t:?}");
+        }
+        assert!(t.iter().any(|t| t == "tick couldn't read nas 2 minutes ago: connection refused"), "a failed reading says why: {t:?}");
+        assert!(rt.find("extension-settings").is_none(), "only admins get Settings");
+
+        // A notice shows only while its value says so.
+        rt.update(|s, _| {
+            let values = s.extension_pages[0].readings[0].values.as_mut().unwrap();
+            values.insert("broadcast".into(), serde_json::json!(false));
+        });
+        settle(&mut rt);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "3 of 10") && !t.iter().any(|t| t == "Ops see every command in chat."), "{t:?}");
+
+        // Its other host, picked from the list: nothing read there yet.
+        click(&mut rt, "extension-host-pick-trigger");
+        settle(&mut rt);
+        assert!(rt.state.extension_host_open);
+        click(&mut rt, "option1");
+        settle(&mut rt);
+        assert_eq!(rt.state.extension_host, Some("192.0.2.11".parse().unwrap()));
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Nothing read from web yet."), "{t:?}");
+        assert!(!t.iter().any(|t| t == "3 of 10" || t == "Failed"), "{t:?}");
+
+        // No hosts at all: who picks them.
+        rt.update(|s, _| {
+            s.extension_pages[0].settings = Default::default();
+            s.extension_pages[0].readings.clear();
+        });
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "No hosts yet: an admin picks the hosts it reads in Settings."));
+    }
+
+    #[test]
+    fn admins_set_an_extensions_hosts_and_settings_with_suggestions() {
+        use ygg_core::device::Role;
+        for role in [Role::Viewer, Role::Operator] {
+            let (s, _rx) = game_state(role);
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            assert!(rt.find("extension-settings").is_none(), "{role:?}: only admins change its settings");
+        }
+        let (mut s, rx) = game_state(Role::Admin);
+        let nas: IpAddr = "192.0.2.10".parse().unwrap();
+        s.extension_pages[0].settings =
+            ygg_core::extension::ExtensionSettings { hosts: [nas].into(), groups: Default::default(), values: [("greeting".to_owned(), "hi".to_owned())].into() };
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "extension-settings");
+        settle(&mut rt);
+        // Opening it asks its probes, on its hosts.
+        let asked = rx.try_iter().find_map(|c| if let Cmd::ExtensionSuggestions { id, hosts } = c { Some((id, hosts)) } else { None });
+        assert_eq!(asked, Some(("game".to_owned(), vec![nas])));
+        assert!(texts(&rt).iter().any(|t| t == "Asking its probes for suggestions…"));
+        rt.update(|s, _| {
+            s.apply(Msg::ExtensionSuggested(
+                "game".into(),
+                Ok(ygg_ipc::Suggestions {
+                    hosts: vec![ygg_ipc::HostSuggestion { ip: "192.0.2.11".parse().unwrap(), why: "port 25575 is listening (java)".into() }],
+                    values: vec![ygg_ipc::ValueSuggestion { setting: "greeting".into(), ip: nas, value: "hello".into() }],
+                    problems: vec![],
+                }),
+            ))
+        });
+        settle(&mut rt);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Suggested: port 25575 is listening (java)"), "{t:?}");
+        assert!(t.iter().any(|t| t == "hello (on nas)"), "{t:?}");
+        click(&mut rt, "ext-suggest-greeting-0");
+        click(&mut rt, "ext-host-192.0.2.11");
+        // Not set, quiet, loud.
+        click(&mut rt, "ext-setting-mode/items/item2");
+        click(&mut rt, "ext-settings-save");
+        let saved = rx.try_iter().find_map(|c| if let Cmd::SaveExtensionSettings { id, settings } = c { Some((id, settings)) } else { None });
+        let (id, settings) = saved.expect("Save sends them");
+        assert_eq!(id, "game");
+        assert_eq!(settings.hosts.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(), ["192.0.2.10", "192.0.2.11"]);
+        assert_eq!(settings.values, [("greeting".to_owned(), "hello".to_owned()), ("mode".to_owned(), "loud".to_owned())].into());
+        // The service's answer: refused (it says why), then saved (it closes).
+        rt.update(|s, _| s.apply(Msg::ExtensionSettingsSaved(Err("Greeting needs a value".into()))));
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Greeting needs a value"));
+        rt.update(|s, _| s.apply(Msg::ExtensionSettingsSaved(Ok(()))));
+        settle(&mut rt);
+        assert!(rt.state.extension_settings.is_none());
+
+        // A required setting left empty isn't sent.
+        click(&mut rt, "extension-settings");
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.extension_settings.as_mut().unwrap().values.insert("greeting".into(), TextEdit::new("  "));
+        });
+        settle(&mut rt);
+        click(&mut rt, "ext-settings-save");
+        assert!(texts(&rt).iter().any(|t| t == "Greeting needs a value."));
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::SaveExtensionSettings { .. })));
     }
 
     #[test]
@@ -3636,6 +4002,7 @@ mod tests {
             playbooks: vec![],
             probes: vec![],
             extensions: vec![],
+            extension_pages: vec![],
             status: None,
             schedules: vec![],
             abom: vec![],
@@ -4100,6 +4467,7 @@ mod tests {
             version: "0.1.0".into(),
             author: "Someone".into(),
             about: "A made-up game server.".into(),
+            icon: None,
             problem: problem.map(Into::into),
         };
         let mut s = status_fixture();

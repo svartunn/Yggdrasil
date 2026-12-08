@@ -87,6 +87,11 @@ pub enum Cmd {
     InstallFleetKey { ips: Vec<IpAddr>, password: Option<Password>, via: Option<String> },
     /// Rotate Yggdrasil's key (or carry on with a rotation).
     RotateFleetKey,
+    /// An extension's hosts and settings, from now on.
+    SaveExtensionSettings { id: String, settings: ygg_core::extension::ExtensionSettings },
+    /// What an extension's Settings suggests: its probes read these hosts (on
+    /// its own thread: a probe takes up to its time limit).
+    ExtensionSuggestions { id: String, hosts: Vec<IpAddr> },
 }
 
 // A run's events carry its record; messages are few and short-lived, so size doesn't matter.
@@ -150,6 +155,11 @@ pub enum Msg {
     ServerSaved(Result<ygg_ipc::SshServer, String>),
     /// This computer's side of reaching the server (the Status page's "This computer").
     Device(Vec<ygg_ipc::FileCheck>),
+    /// An extension's settings were saved (the refresh that shows them is on
+    /// its way), or why not.
+    ExtensionSettingsSaved(Result<(), String>),
+    /// What an extension's Settings suggests, or why it couldn't ask.
+    ExtensionSuggested(String, Result<ygg_ipc::Suggestions, String>),
 }
 
 pub struct Snapshot {
@@ -159,6 +169,8 @@ pub struct Snapshot {
     pub playbooks: Vec<PlaybookInfo>,
     pub probes: Vec<ygg_ipc::ProbeInfo>,
     pub extensions: Vec<ygg_ipc::ExtensionInfo>,
+    /// Each loaded extension's page: its manifest, settings and readings.
+    pub extension_pages: Vec<ygg_ipc::ExtensionPage>,
     /// Yggdrasil's own status page.
     pub status: Option<AppStatus>,
     pub schedules: Vec<ScheduleView>,
@@ -427,6 +439,20 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
             }
             refresh(target, out);
         }
+        Cmd::SaveExtensionSettings { id, settings } => match Client::open(target).and_then(|mut c| c.set_extension_settings(id, settings)) {
+            Ok(()) => {
+                out.send(Msg::ExtensionSettingsSaved(Ok(())));
+                refresh(target, out);
+            }
+            Err(e) => out.send(Msg::ExtensionSettingsSaved(Err(e.to_string()))),
+        },
+        Cmd::ExtensionSuggestions { id, hosts } => {
+            let (sock, tx) = (target.clone(), out.clone());
+            std::thread::spawn(move || {
+                let result = Client::open(&sock).and_then(|mut c| c.extension_suggestions(id.clone(), hosts)).map_err(|e| e.to_string());
+                tx.send(Msg::ExtensionSuggested(id, result));
+            });
+        }
         Cmd::OpenProbe(id) => out.send(Msg::ProbeOpened(match Client::open(target).and_then(|mut c| c.probe(id)) {
             Ok(Some(probe)) => Ok(probe),
             Ok(None) => Err("It isn't there any more.".into()),
@@ -552,13 +578,19 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
 /// Fetches everything the window shows.
 pub fn fetch(target: &Target) -> Result<Snapshot, ygg_ipc::Error> {
     let mut c = Client::open(target)?;
+    let extensions = c.extensions()?;
+    let mut extension_pages = Vec::new();
+    for e in extensions.iter().filter(|e| e.problem.is_none()) {
+        extension_pages.extend(c.extension_page(e.id.clone())?);
+    }
     Ok(Snapshot {
         hosts: c.hosts()?,
         health: c.health()?,
         runs: c.runs(RUNS_SHOWN)?,
         playbooks: c.playbooks()?,
         probes: c.probes()?,
-        extensions: c.extensions()?,
+        extensions,
+        extension_pages,
         status: Some(c.app_status()?),
         schedules: c.schedules()?,
         abom: {

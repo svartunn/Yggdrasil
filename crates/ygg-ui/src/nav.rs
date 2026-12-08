@@ -94,6 +94,8 @@ pub fn page_info(page: Page) -> (&'static str, Option<&'static Icon>) {
         Page::Status => ("Yggdrasil status", None),
         // Opened from the connection line at the bottom.
         Page::Servers => ("Servers", None),
+        // Each has its own name and icon (`extensions::title`, `extensions::glyph`).
+        Page::Extension => ("Extension", None),
     }
 }
 
@@ -101,11 +103,14 @@ pub fn page_info(page: Page) -> (&'static str, Option<&'static Icon>) {
 /// the panel) and its name.
 pub fn page_title(s: &State, k: &Kit) -> El {
     // No icon: the rail beside it already shows the page's.
-    let (name, _) = page_info(s.shown_page());
+    let name = match s.shown_page() {
+        Page::Extension => crate::extensions::title(s),
+        page => page_info(page).0.to_owned(),
+    };
     row()
         .key("page-title")
         .role("heading")
-        .label(name)
+        .label(name.clone())
         .center_y()
         .child(text(name).font(TextStyle::new(21.0, 600.0).lh(28.0)).color(k.c.text_base).a11y_hidden())
 }
@@ -260,7 +265,32 @@ pub fn hosts_needing_you(s: &State) -> usize {
 /// One page's row: its icon (with a status dot on it when collapsed), and its
 /// name, count and status when expanded. Collapsed, hovering it shows the name.
 fn nav_row(k: &Kit, s: &State, page: Page, label: &str, glyph: &'static Icon, detail: String, mark: Option<Color>) -> El {
-    let selected = s.shown_page() == page;
+    let row = Entry { key: format!("nav-{label}"), label, glyph, detail, mark, selected: s.shown_page() == page };
+    nav_entry(k, s, row, move |s: &mut State| s.page = page)
+}
+
+/// An extension's row: its icon (or the plain one) and its name.
+fn extension_row(k: &Kit, s: &State, e: &ygg_ipc::ExtensionInfo) -> El {
+    let selected = s.shown_page() == Page::Extension && s.extension_open.as_deref() == Some(e.id.as_str());
+    let row = Entry { key: format!("nav-ext-{}", e.id), label: &e.name, glyph: crate::extensions::glyph(e), detail: String::new(), mark: None, selected };
+    let id = e.id.clone();
+    nav_entry(k, s, row, move |s: &mut State| crate::extensions::open(s, &id))
+}
+
+/// What a row in the rail shows.
+struct Entry<'a> {
+    key: String,
+    label: &'a str,
+    glyph: &'static Icon,
+    /// A count, shown when expanded.
+    detail: String,
+    /// A status dot.
+    mark: Option<Color>,
+    selected: bool,
+}
+
+fn nav_entry(k: &Kit, s: &State, entry: Entry, go: impl Fn(&mut State) + 'static) -> El {
+    let Entry { key, label, glyph, detail, mark, selected } = entry;
     let (ink, tint) = if selected { (k.c.text_base, k.c.icon_base) } else { (k.c.text_muted, k.c.icon_muted) };
     let mut lead = row().key("lead").size(ICON, ICON).child(icon(glyph, ICON).color(tint).a11y_hidden());
     if !s.nav_expanded
@@ -269,7 +299,7 @@ fn nav_row(k: &Kit, s: &State, page: Page, label: &str, glyph: &'static Icon, de
         lead = lead.child(dot(c).absolute(ICON - DOT * 0.6, -DOT * 0.3).key("mark"));
     }
     let mut r = row()
-        .key(format!("nav-{label}"))
+        .key(key)
         .role("button")
         .label(label.to_owned())
         .focusable(true)
@@ -279,7 +309,7 @@ fn nav_row(k: &Kit, s: &State, page: Page, label: &str, glyph: &'static Icon, de
         .gap(4.0 * SCALE)
         .center_y()
         .radius(k.radius.md * SCALE.min(2.0))
-        .on_press(move |s: &mut State| s.page = page);
+        .on_press(go);
     r = k.interactive(r);
     if selected {
         r = r.fill(k.c.pressed);
@@ -414,6 +444,22 @@ pub fn rail(s: &State, k: &Kit, buttons: f32) -> El {
     let mut rows = col().key("nav-rows").w_full().gap(SCALE);
     for page in pages {
         rows = rows.child(page);
+    }
+    // Extensions' pages, below a line: they're the server's, not Yggdrasil's.
+    let extensions = crate::extensions::loaded(s);
+    if !extensions.is_empty() {
+        rows = rows.child(
+            row()
+                .key("nav-extensions")
+                .w_full()
+                .px(ROW_PAD)
+                .py(3.0 * SCALE)
+                .a11y_hidden()
+                .child(el().w_full().h(1.0).fill(theme::color(theme::LINE))),
+        );
+        for e in extensions {
+            rows = rows.child(extension_row(k, s, e));
+        }
     }
 
     // Whether the service is there: a dot, with words when there's room. A

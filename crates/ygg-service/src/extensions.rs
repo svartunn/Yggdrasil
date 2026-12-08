@@ -8,23 +8,29 @@
 //! extensions add <folder>`): the service checks a copy of the folder and moves
 //! it in only when it passes, over any earlier version.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail, ensure};
 use serde_yaml_ng::Value;
+use ygg_core::Host;
 use ygg_core::device::Role;
-use ygg_core::extension::{FORMAT, MANIFEST, Manifest, Widget, split, valid_name};
+use ygg_core::extension::{ExtensionSettings, FORMAT, MANIFEST, Manifest, SETTINGS_SETTING, Widget, split, valid_name};
 use ygg_core::probe::SCHEDULES_SETTING;
-use ygg_ipc::{ExtensionInfo, PlaybookInfo, ProbeDetail, ProbeSource};
+use ygg_ipc::{ExtensionInfo, ExtensionPage, HostSuggestion, PlaybookInfo, ProbeDetail, ProbeSource, Suggestions, ValueSuggestion};
+use ygg_store::Store;
 
 use crate::{State, playbooks, probes};
 
 /// An extension as loaded: its line in the list and, when it passes its
-/// checks, its probes (named `<extension>/<probe>`) and playbooks.
+/// checks, its manifest, its probes (named `<extension>/<probe>`) and playbooks.
 pub struct Extension {
     pub info: ExtensionInfo,
+    pub manifest: Option<Manifest>,
     pub probes: Vec<ProbeDetail>,
     pub playbooks: Vec<PlaybookInfo>,
 }
@@ -60,6 +66,30 @@ pub fn playbook_dirs(root: &Path) -> Vec<PathBuf> {
     all(root).into_iter().filter(|e| e.info.problem.is_none()).map(|e| root.join(&e.info.id).join("playbooks")).collect()
 }
 
+/// The extension with this id, when it loads.
+pub fn find(root: &Path, id: &str) -> Option<Extension> {
+    if !valid_name(id) {
+        return None;
+    }
+    let dir = root.join(id);
+    fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()).then(|| load(&dir, id)).filter(|e| e.info.problem.is_none())
+}
+
+/// Every extension's hosts and settings, by its id.
+pub fn settings(store: &Store) -> Result<BTreeMap<String, ExtensionSettings>> {
+    Ok(store.setting(SETTINGS_SETTING)?.unwrap_or_default())
+}
+
+/// What an extension's probe gets besides its host: each of the extension's
+/// settings, by name, as set (empty when it isn't).
+pub fn probe_settings(manifest: &Manifest, saved: Option<&ExtensionSettings>) -> Vec<(String, String)> {
+    manifest
+        .settings
+        .iter()
+        .map(|s| (s.name.clone(), saved.and_then(|v| v.values.get(&s.name)).cloned().unwrap_or_default()))
+        .collect()
+}
+
 /// The extension a file is part of, by name, when it's inside one's folder.
 pub fn owner(root: &Path, path: &Path) -> Option<String> {
     let real = fs::canonicalize(path).ok()?;
@@ -77,6 +107,7 @@ fn load(dir: &Path, folder: &str) -> Extension {
         version: String::new(),
         author: String::new(),
         about: String::new(),
+        icon: None,
         problem: None,
     };
     let mut found = examine(dir);
@@ -88,23 +119,28 @@ fn load(dir: &Path, folder: &str) -> Extension {
     }
     if !found.problems.is_empty() {
         info.problem = Some(found.problems.join("; "));
-        return Extension { info, probes: Vec::new(), playbooks: Vec::new() };
+        return Extension { info, manifest: None, probes: Vec::new(), playbooks: Vec::new() };
     }
-    let name = info.name.clone();
+    let (name, manifest) = (info.name.clone(), found.manifest);
+    let settings_only: Vec<String> = manifest.as_ref().map(|m| m.settings_only().into_iter().map(|p| format!("{folder}/{p}")).collect()).unwrap_or_default();
     for p in &mut found.probes {
         p.info.source = ProbeSource::Extension;
         p.info.extension = Some(name.clone());
+        p.info.settings_only = settings_only.contains(&p.info.id);
     }
     for p in &mut found.playbooks {
         p.builtin = true;
         p.extension = Some(name.clone());
     }
-    Extension { info, probes: found.probes, playbooks: found.playbooks }
+    info.icon = found.icon;
+    Extension { info, manifest, probes: found.probes, playbooks: found.playbooks }
 }
 
 /// What a look through an extension's folder found.
 struct Examined {
     manifest: Option<Manifest>,
+    /// Its icon's shapes, as the window draws them.
+    icon: Option<String>,
     problems: Vec<String>,
     probes: Vec<ProbeDetail>,
     playbooks: Vec<PlaybookInfo>,
@@ -115,7 +151,7 @@ struct Examined {
 fn examine(dir: &Path) -> Examined {
     let manifest = match manifest(dir) {
         Ok(m) => m,
-        Err(problem) => return Examined { manifest: None, problems: vec![problem], probes: Vec::new(), playbooks: Vec::new() },
+        Err(problem) => return Examined { manifest: None, icon: None, problems: vec![problem], probes: Vec::new(), playbooks: Vec::new() },
     };
     let mut problems = Vec::new();
     if !valid_name(&manifest.id) {
@@ -126,9 +162,10 @@ fn examine(dir: &Path) -> Examined {
             problems.push(format!("its manifest's {what} is empty"));
         }
     }
-    if let Err(problem) = icon(dir, &manifest.icon) {
+    let icon = icon(dir, &manifest.icon).unwrap_or_else(|problem| {
         problems.push(problem);
-    }
+        None
+    });
     let mut names = Vec::new();
     for s in &manifest.settings {
         if !setting_name(&s.name) {
@@ -173,7 +210,7 @@ fn examine(dir: &Path) -> Examined {
             problems.push(format!("its action {} is for viewers: an action runs a playbook, so it's for operators or admins", a.label));
         }
     }
-    Examined { manifest: Some(manifest), problems, probes, playbooks }
+    Examined { manifest: Some(manifest), icon, problems, probes, playbooks }
 }
 
 /// The most a manifest may hold.
@@ -222,12 +259,19 @@ const ATTRIBUTES: &[&str] = &[
 
 /// Checks the icon: a 16×16 SVG of plain shapes drawn in `currentColor`, so the
 /// window draws it in the theme's colours. Nothing in it can run, load or link.
-fn icon(dir: &Path, file: &str) -> Result<(), String> {
+/// Answers its shapes written out again, as the window draws them: what's
+/// inside its `<svg>`, in a group with the `<svg>`'s paint. `None` when there's
+/// no icon file: the window draws a plain one.
+fn icon(dir: &Path, file: &str) -> Result<Option<String>, String> {
     if file.contains('/') || file.starts_with('.') || !file.ends_with(".svg") {
         return Err(format!("its icon, {file:?}, isn't an .svg file in its folder"));
     }
     let path = dir.join(file);
-    let meta = fs::symlink_metadata(&path).map_err(|_| format!("its icon, {file}, isn't there"))?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("its icon, {file}, can't be read: {e}")),
+    };
     if !meta.is_file() {
         return Err(format!("its icon, {file}, isn't a file"));
     }
@@ -266,13 +310,32 @@ fn icon(dir: &Path, file: &str) -> Result<(), String> {
             if matches!(a.name(), "fill" | "stroke") && !matches!(a.value(), "currentColor" | "none") {
                 return Err(format!("its icon, {file}, draws its <{tag}> in {}: draw it in currentColor (or none), the theme's colour", a.value()));
             }
+            if a.value().contains(['"', '\'', '<', '>', '&', '=']) {
+                return Err(format!("its icon, {file}, has a {} on its <{tag}> that isn't plain numbers and words", a.name()));
+            }
         }
         // A shape with no fill of its own or around it is filled black.
         if !matches!(tag, "svg" | "g") && !node.ancestors().any(|n| n.has_attribute("fill")) {
             return Err(format!("its icon, {file}, has a <{tag}> with no fill, so it's drawn black: give it (or its <svg>) fill=\"currentColor\" or fill=\"none\""));
         }
     }
-    Ok(())
+    let attributes = |n: roxmltree::Node| n.attributes().filter(|a| !matches!(a.name(), "viewBox" | "width" | "height")).map(|a| format!(" {}=\"{}\"", a.name(), a.value())).collect::<String>();
+    fn shapes(n: roxmltree::Node, out: &mut String, attributes: &dyn Fn(roxmltree::Node) -> String) {
+        for c in n.children().filter(roxmltree::Node::is_element) {
+            let tag = c.tag_name().name();
+            if tag == "g" {
+                out.push_str(&format!("<g{}>", attributes(c)));
+                shapes(c, out, attributes);
+                out.push_str("</g>");
+            } else {
+                out.push_str(&format!("<{tag}{}/>", attributes(c)));
+            }
+        }
+    }
+    let mut body = format!("<g{}>", attributes(root));
+    shapes(root, &mut body, &attributes);
+    body.push_str("</g>");
+    Ok(Some(body))
 }
 
 /// A setting's name, as its probes get it (`YGG_<NAME>`, `YGG["<name>"]`).
@@ -389,7 +452,8 @@ fn copy_tree(top: &Path, from: &Path, to: &Path, files: &mut usize, bytes: &mut 
 }
 
 /// Removes an extension, keeping its folder hidden as `.<id>.removed`, with
-/// its probes' schedules, readings and history. Its runs stay on Runs.
+/// its hosts and settings and its probes' schedules, readings and history. Its
+/// runs stay on Runs.
 pub async fn remove(state: &State, id: &str) -> Result<()> {
     ensure!(valid_name(id), "there's no extension called {id:?}");
     let (root, store, id) = (state.paths.extensions.clone(), state.store.clone(), id.to_owned());
@@ -420,20 +484,128 @@ pub async fn remove(state: &State, id: &str) -> Result<()> {
         for probe in &gone {
             store.forget_probe(probe)?;
         }
+        let mut all = settings(&store)?;
+        if all.remove(&id).is_some() {
+            store.put_setting(SETTINGS_SETTING, &all)?;
+        }
         tracing::info!(extension = %id, "extension removed");
         Ok(())
     })
     .await?
 }
 
+/// What a loaded extension's page is drawn from: its manifest, its hosts and
+/// settings, and its probes' latest readings.
+pub async fn page(state: &State, id: &str) -> Result<Option<ExtensionPage>> {
+    let (root, store, id) = (state.paths.extensions.clone(), state.store.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || -> Result<Option<ExtensionPage>> {
+        let Some(Extension { info, manifest: Some(manifest), probes, .. }) = find(&root, &id) else { return Ok(None) };
+        let settings = settings(&store)?.remove(&id).unwrap_or_default();
+        let mut readings = Vec::new();
+        for p in &probes {
+            readings.extend(store.readings(&p.info.id)?);
+        }
+        Ok(Some(ExtensionPage { info, manifest, settings, readings }))
+    })
+    .await?
+}
+
+/// An extension's hosts and its settings' values, from now on. Every value
+/// is one of its settings', a choice is one of its choices, and a required
+/// one isn't empty.
+pub async fn set_settings(state: &State, id: &str, settings: ExtensionSettings) -> Result<()> {
+    let (root, store, id) = (state.paths.extensions.clone(), state.store.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let Some(Extension { manifest: Some(manifest), info, .. }) = find(&root, &id) else {
+            bail!("there's no extension called {id} that loads: `yggdrasil extensions` lists them");
+        };
+        for name in settings.values.keys() {
+            ensure!(manifest.settings.iter().any(|s| &s.name == name), "{} has no setting called {name}", info.name);
+        }
+        for s in &manifest.settings {
+            let value = settings.values.get(&s.name).map_or("", |v| v.trim());
+            ensure!(!s.required || !value.is_empty(), "{} needs a value", s.label);
+            ensure!(value.is_empty() || s.choices.is_empty() || s.choices.iter().any(|c| c == value), "{} is one of {}", s.label, s.choices.join(", "));
+        }
+        let settings = ExtensionSettings { values: settings.values.into_iter().map(|(k, v)| (k, v.trim().to_owned())).collect(), ..settings };
+        let mut all = self::settings(&store)?;
+        all.insert(id, settings);
+        Ok(store.put_setting(SETTINGS_SETTING, &all)?)
+    })
+    .await?
+}
+
+/// Suggestions for an extension's Settings: the hosts whose latest scan found
+/// one of the ports its manifest names listening, and what its suggesting
+/// probes read now on `hosts`.
+pub async fn suggestions(state: &Arc<State>, id: &str, hosts: Vec<IpAddr>) -> Result<Suggestions> {
+    let (root, store, wanted) = (state.paths.extensions.clone(), state.store.clone(), id.to_owned());
+    let (extension, inventory, listening) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let Some(extension) = find(&root, &wanted) else {
+            bail!("there's no extension called {wanted} that loads: `yggdrasil extensions` lists them");
+        };
+        let ports = extension.manifest.as_ref().map(|m| m.hosts.listening.clone()).unwrap_or_default();
+        let inventory = store.hosts()?;
+        let mut listening = Vec::new();
+        for h in inventory.iter().filter(|_| !ports.is_empty()) {
+            let Some(scan) = store.abom(h.ip)? else { continue };
+            if let Some(p) = scan.ports.iter().find(|p| p.proto == "tcp" && ports.contains(&p.port)) {
+                let by = p.process.as_deref().map(|x| format!(" ({x})")).unwrap_or_default();
+                listening.push(HostSuggestion { ip: h.ip, why: format!("port {} is listening{by}", p.port) });
+            }
+        }
+        Ok((extension, inventory, listening))
+    })
+    .await??;
+    let mut out = Suggestions { hosts: listening, ..Default::default() };
+    let Some(manifest) = extension.manifest else { return Ok(out) };
+    let targets: Vec<Host> = inventory.into_iter().filter(|h| hosts.contains(&h.ip)).collect();
+    if targets.is_empty() {
+        return Ok(out);
+    }
+    let mut asked: Vec<&str> = manifest.settings.iter().filter_map(|s| s.suggest.as_deref().and_then(split).map(|(probe, _)| probe)).collect();
+    asked.sort_unstable();
+    asked.dedup();
+    for name in asked {
+        let probe_id = format!("{id}/{name}");
+        let Some(probe) = extension.probes.iter().find(|p| p.info.id == probe_id) else { continue };
+        let readings = match probes::round(state, probe.clone(), targets.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                out.problems.push(format!("{}: {e:#}", probe.info.name));
+                continue;
+            }
+        };
+        for r in &readings {
+            if let Some(e) = &r.error {
+                out.problems.push(format!("{} on {}: {e}", probe.info.name, r.ip));
+            }
+        }
+        for s in manifest.settings.iter().filter(|s| s.suggest.as_deref().and_then(split).is_some_and(|(p, _)| p == name)) {
+            let value = s.suggest.as_deref().and_then(split).map(|(_, v)| v).unwrap_or_default();
+            for r in &readings {
+                let found = r.values.as_ref().and_then(|v| v.get(value)).and_then(|v| match v {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                });
+                if let Some(found) = found {
+                    out.values.push(ValueSuggestion { setting: s.name.clone(), ip: r.ip, value: found });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn icon_says(svg: &str) -> Result<(), String> {
+    fn icon_says(svg: &str) -> Result<String, String> {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("icon.svg"), svg).unwrap();
-        icon(tmp.path(), "icon.svg")
+        icon(tmp.path(), "icon.svg").map(|body| body.expect("the file is there"))
     }
 
     #[test]
@@ -443,7 +615,7 @@ mod tests {
             svg(r#"<path d="M2 2h12v12H2z"/>"#),
             svg(r#"<g stroke-width="1.5"><circle cx="8" cy="8" r="5"/><line x1="8" y1="3" x2="8" y2="13"/></g>"#),
         ] {
-            assert_eq!(icon_says(&good), Ok(()), "{good}");
+            assert!(icon_says(&good).is_ok_and(|body| body.starts_with("<g fill=\"none\" stroke=\"currentColor\">") && body.ends_with("</g>")), "{good}");
         }
         let bad: [(String, &str); 8] = [
             (svg(r#"<image href="https://example.com/x.png"/>"#), "<image>"),
@@ -459,6 +631,8 @@ mod tests {
             let got = icon_says(&svg);
             assert!(got.as_ref().is_err_and(|e| e.contains(why)), "{svg}: {got:?}");
         }
+        // No icon at all is fine: the window draws a plain one.
+        assert_eq!(icon(tempfile::tempdir().unwrap().path(), "icon.svg"), Ok(None));
     }
 
     #[test]

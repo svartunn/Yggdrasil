@@ -447,6 +447,12 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                 Response::Done
             }
             Request::Extensions => Response::Extensions(crate::extensions::list(state).await?),
+            Request::ExtensionPage { id } => Response::ExtensionPage(crate::extensions::page(state, &id).await?.map(Box::new)),
+            Request::SetExtensionSettings { id, settings } => {
+                crate::extensions::set_settings(state, &id, settings).await?;
+                Response::Done
+            }
+            Request::ExtensionSuggestions { id, hosts } => Response::ExtensionSuggestions(crate::extensions::suggestions(state, &id, hosts).await?),
             Request::CheckExtension { folder } => {
                 let (id, problems) = crate::extensions::check(state, &folder, false).await?;
                 Response::ExtensionChecked { id, problems }
@@ -1427,6 +1433,100 @@ mod tests {
             refused(c.ask(Request::AddExtension { folder: src.clone() }).await);
             refused(c.ask(Request::RemoveExtension { id: "game".into() }).await);
         }
+    }
+
+    /// The test extension with a setting its probes read and a probe that suggests it.
+    async fn game_with_settings(tmp: &Path, c: &mut Conn) {
+        let src = tmp.join("incoming/game");
+        extension_folder(
+            &src,
+            "game",
+            "hosts:\n  listening: [25575]\nsettings:\n  - { name: greeting, label: Greeting, required: true, suggest: find.greeting }\n  - { name: mode, label: Mode, choices: [quiet, loud] }\n",
+        );
+        let python = |name: &str, body: &str| {
+            format!("# ---\n# yggdrasil_probe: 1\n# name: {name}\n# about: For the test.\n# every: 15m\n# timeout: 10s\n# interpreter: python3\n# ---\nimport json\n{body}")
+        };
+        std::fs::write(src.join("probes/find.py"), python("Find", "print(json.dumps({'greeting': 'hello'}))\n")).unwrap();
+        std::fs::write(src.join("probes/echo.py"), python("Echo", "print(json.dumps({'greeting': YGG['greeting'], 'mode': YGG['mode']}))\n")).unwrap();
+        assert_eq!(checked(c.ask(Request::AddExtension { folder: src }).await).1, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_extensions_settings_reach_its_probes_and_its_page() {
+        let (tmp, socket, state) = service().await;
+        let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        state.store.put_host(&Host::new(ip)).unwrap();
+        let mut c = Conn::open(&socket).await;
+        game_with_settings(tmp.path(), &mut c).await;
+
+        // Its page, before anything's set.
+        let Some(Response::ExtensionPage(Some(page))) = c.ask(Request::ExtensionPage { id: "game".into() }).await else { panic!("no page") };
+        assert_eq!((page.info.name.as_str(), page.manifest.settings.len(), page.readings.len()), ("Test game", 2, 0));
+        assert!(page.info.icon.as_deref().is_some_and(|i| i.contains("<circle")), "{:?}", page.info.icon);
+        assert!(matches!(c.ask(Request::ExtensionPage { id: "nope".into() }).await, Some(Response::ExtensionPage(None))));
+
+        // Settings are checked: a required one, a choice, and only its own.
+        let set = |values: &[(&str, &str)]| Request::SetExtensionSettings {
+            id: "game".into(),
+            settings: ygg_core::extension::ExtensionSettings {
+                hosts: [ip].into(),
+                values: values.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+                ..Default::default()
+            },
+        };
+        assert!(refused(c.ask(set(&[])).await).contains("Greeting"));
+        assert!(refused(c.ask(set(&[("greeting", "hi"), ("mode", "shouty")])).await).contains("quiet, loud"));
+        assert!(refused(c.ask(set(&[("greeting", "hi"), ("colour", "green")])).await).contains("colour"));
+        assert!(matches!(c.ask(set(&[("greeting", " hi "), ("mode", "loud")])).await, Some(Response::Done)));
+
+        // Its probes run on its hosts (none of their own) with its settings.
+        let probes = probe_list(c.ask(Request::Probes).await);
+        let echo = probes.iter().find(|p| p.id == "game/echo").unwrap();
+        assert!(echo.extension_hosts && echo.schedule.hosts.contains(&ip), "{echo:?}");
+        let got = readings(c.ask(Request::CheckProbe { id: "game/echo".into() }).await);
+        assert_eq!(got[0].values.as_ref().map(|v| serde_json::Value::Object(v.clone())), Some(serde_json::json!({"greeting": "hi", "mode": "loud"})));
+        let Some(Response::ExtensionPage(Some(page))) = c.ask(Request::ExtensionPage { id: "game".into() }).await else { panic!("no page") };
+        assert_eq!(page.settings.values.get("greeting").map(String::as_str), Some("hi"));
+        assert!(page.readings.iter().any(|r| r.probe == "game/echo" && r.ip == ip));
+
+        // A probe that only suggests settings isn't scheduled.
+        let find = probes.iter().find(|p| p.id == "game/find").unwrap();
+        assert!(find.settings_only && !echo.settings_only);
+        tick(&state, ygg_core::health::now_unix()).await;
+        assert!(state.store.readings("game/find").unwrap().is_empty(), "it waits for Settings");
+        assert!(!state.store.readings("game/players").unwrap().is_empty(), "the rest run on its hosts");
+
+        // Removing it forgets its settings.
+        assert!(matches!(c.ask(Request::RemoveExtension { id: "game".into() }).await, Some(Response::Done)));
+        let all: std::collections::BTreeMap<String, ygg_core::extension::ExtensionSettings> =
+            state.store.setting(ygg_core::extension::SETTINGS_SETTING).unwrap().unwrap_or_default();
+        assert!(all.is_empty());
+    }
+
+    #[tokio::test]
+    async fn settings_suggest_hosts_from_their_scans_and_values_from_its_probes() {
+        let (tmp, socket, state) = service().await;
+        let (ip, other): (std::net::IpAddr, std::net::IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap());
+        state.store.put_host(&Host::new(ip)).unwrap();
+        state.store.put_host(&Host::new(other)).unwrap();
+        let scan = serde_json::json!({"ip": ip, "scanned_at": 1, "ports": [{"proto": "tcp", "port": 25575, "address": "0.0.0.0", "process": "java"}]});
+        state.store.put_abom(&serde_json::from_value(scan).unwrap()).unwrap();
+        let mut c = Conn::open(&socket).await;
+        game_with_settings(tmp.path(), &mut c).await;
+
+        let Some(Response::ExtensionSuggestions(s)) = c.ask(Request::ExtensionSuggestions { id: "game".into(), hosts: vec![] }).await else { panic!("no suggestions") };
+        assert_eq!(s.hosts, [ygg_ipc::HostSuggestion { ip, why: "port 25575 is listening (java)".into() }]);
+        assert!(s.values.is_empty(), "no hosts asked about, so no probe ran");
+
+        let Some(Response::ExtensionSuggestions(s)) = c.ask(Request::ExtensionSuggestions { id: "game".into(), hosts: vec![ip] }).await else { panic!("no suggestions") };
+        assert_eq!(s.values, [ygg_ipc::ValueSuggestion { setting: "greeting".into(), ip, value: "hello".into() }]);
+
+        // Only admins set them or ask.
+        let (mut operator, _) = Conn::device(&socket, OPERATOR_KEY).await;
+        refused(operator.ask(Request::ExtensionSuggestions { id: "game".into(), hosts: vec![ip] }).await);
+        refused(operator.ask(Request::SetExtensionSettings { id: "game".into(), settings: Default::default() }).await);
+        let (mut viewer, _) = Conn::device(&socket, VIEWER_KEY).await;
+        assert!(matches!(viewer.ask(Request::ExtensionPage { id: "game".into() }).await, Some(Response::ExtensionPage(Some(_)))), "every role sees the page");
     }
 
     #[tokio::test]

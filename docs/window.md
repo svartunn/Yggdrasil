@@ -290,6 +290,36 @@ ticked containers **Accept N newer images…**: one dialog, each listed host or
 says "Accepted until …" (or "Accepted for every host in lan, until …"), the
 reason, and Revoke.
 
+## Extension pages (below the line)
+
+Each extension the server has loaded gets a row in the navigation after the
+built-in pages, below a line, in name order, with its own icon (a plain puzzle
+piece when it has none) (`ygg-ui/src/extensions.rs`;
+[Extensions](workflows/extensions.md)). Its page is drawn from its manifest
+for one of its hosts at a time: with several, a list at the top picks which,
+and "Last read" in the title bar says when its probes last read that one.
+
+| Part | Shows | From |
+|---|---|---|
+| Top | What it's for, and the host shown. A probe whose latest reading from that host failed gets a red line saying why ("Players couldn't read nas 2 minutes ago: connection refused") | `ExtensionPage` |
+| Tiles | Figures side by side: a value from a reading, or "3 of 20" with an `of`; "Failed" (red) when its probe's latest reading failed, "—" before there's a reading | same |
+| Details | One probe's values (those named, or all of them), each name and value; "Failed." when its latest reading failed | same |
+| Notice | Its line, with a gold dot, while its value is true, a number other than 0, or text or a list that isn't empty | same |
+
+Every value a host sent is shown as plain text: a list as its items ("alex,
+robin, sam", or "None"), true and false as Yes and No, numbers to two decimals
+at most. With no hosts yet, the page says to pick them in Settings.
+
+**Settings** (admins) sets its hosts and its settings' values
+(`SetExtensionSettings`): the groups and hosts its probes read, as on the
+Schedules page, those whose latest scan found a port its manifest lists marked
+"Suggested: port 25575 is listening (java)"; then a field for each setting, text
+or a choice of its values ("Not set" too, when it isn't required). Opening it
+asks for suggestions (`ExtensionSuggestions`): the scans', and the values its
+suggesting probes read on its hosts, run then. Each value appears under its
+field as a button that fills it in ("/srv/game (on media)"); **Suggest again**
+asks the hosts ticked now. Save refuses a required setting left empty.
+
 ## Status (the tree)
 
 What the service and its build are, the database, Ansible, and file permissions

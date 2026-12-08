@@ -90,9 +90,12 @@ keeps a hidden `.<file>.deleted`.
 **In:** its settings, as named values in front of the script on standard input,
 never in a command line: a shell probe has `$YGG_HOST` (the host's IP) and
 `$YGG_NAME` (its name, or the IP), single-quoted so nothing in them runs; a
-Python probe has `YGG["host"]` and `YGG["name"]`. Because they come first, a
-shell probe's error line numbers are two higher than in the file, and a Python
-probe can't use `from __future__`. To run one by hand, give it the same values:
+Python probe has `YGG["host"]` and `YGG["name"]`. An extension's probes also get
+each of the extension's settings, as `$YGG_<NAME>` and `YGG["<name>"]`
+([Extensions](extensions.md#its-hosts-and-settings)). Because they come first, a
+shell probe's error line numbers are two higher than in the file (an
+extension's, one more for each of its settings), and a Python probe can't use
+`from __future__`. To run one by hand, give it the same values:
 `YGG_HOST=192.0.2.10 YGG_NAME=nas sh failed-units.sh`, or in Python start with
 `YGG = globals().get("YGG") or {"host": "127.0.0.1", "name": "here"}`.
 
