@@ -140,6 +140,8 @@ pub struct State {
     pub playbooks: Vec<PlaybookInfo>,
     /// Every probe, for the Probes section of the Playbooks page.
     pub probes: Vec<ygg_ipc::ProbeInfo>,
+    /// The server's extensions, loaded or not (the Status page).
+    pub extensions: Vec<ygg_ipc::ExtensionInfo>,
     /// The probe whose script is open, and the script once it's here.
     pub probe_open: Option<String>,
     pub probe_script: Option<Result<ygg_ipc::ProbeDetail, String>>,
@@ -701,6 +703,7 @@ impl State {
                 self.runs = snap.runs;
                 self.playbooks = snap.playbooks;
                 self.probes = snap.probes;
+                self.extensions = snap.extensions;
                 self.app_status = snap.status;
                 self.schedules = snap.schedules;
                 self.abom = snap.abom;
@@ -1110,6 +1113,7 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         retry_become: TextEdit::new("").secure(),
         playbooks: Vec::new(),
         probes: Vec::new(),
+        extensions: Vec::new(),
         probe_open: None,
         probe_script: None,
         probe_hosts_form: None,
@@ -1272,6 +1276,7 @@ impl State {
                 n.is_empty()
                     || p.path.file_name().is_some_and(|f| has(&f.to_string_lossy(), &n))
                     || p.title.as_deref().is_some_and(|t| has(t, &n))
+                    || p.extension.as_deref().is_some_and(|e| has(e, &n))
             })
             .collect();
 
@@ -1633,6 +1638,7 @@ fn fixture(s: &mut State) {
         asks_password: false,
         vars_help: vec![],
         builtin,
+        extension: None,
     };
     s.playbooks = vec![
         pb("/usr/share/yggdrasil/playbooks/check-for-updates.yaml", "Check for updates", true),
@@ -1652,6 +1658,7 @@ fn fixture(s: &mut State) {
         problem: None,
         schedule: Default::default(),
         last_round: None,
+        extension: None,
     };
     s.probes = vec![
         probe("health", "Health check", "Whether each host answers, and its disks, memory, load and login.", ygg_ipc::ProbeSource::BuiltIn, Some(ygg_core::schedule::SystemJob::Health), None),
@@ -1981,7 +1988,7 @@ mod tests {
         s.loaded = true;
         s.cmd = Some(tx);
         s.page = Page::Playbooks;
-        s.playbooks = vec![PlaybookInfo { path: "/pb/first-time-server-setup.yaml".into(), title: Some("First-time setup".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/first-time-server-setup.yaml".into(), title: Some("First-time setup".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None }];
         s.playbooks_table.select("/pb/first-time-server-setup.yaml");
         s.form.limit = TextEdit::new("198.51.100.60");
         s.form.check = true;
@@ -2014,7 +2021,7 @@ mod tests {
         s.pick_host("198.51.100.222");
         s.playbooks = ["check-for-updates.yaml", "install-available-updates.yaml", "reboot-and-wait-for-hosts.yaml"]
             .iter()
-            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false })
+            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None })
             .collect();
         (s, rx)
     }
@@ -2030,7 +2037,7 @@ mod tests {
         s.hosts = vec![host("192.0.2.10", "media.example.lan"), host("192.0.2.50", "web1.example.lan"), host("198.51.100.7", "vps.example.net")];
         s.playbooks = ["check-for-updates.yaml", "reboot-and-wait-for-hosts.yaml"]
             .iter()
-            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: f.starts_with("reboot").then(|| "Reboot".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false })
+            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: f.starts_with("reboot").then(|| "Reboot".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None })
             .collect();
         s.refilter();
         assert_eq!(s.hosts_shown.len(), 3, "no search: everything");
@@ -2164,6 +2171,7 @@ mod tests {
             problem: problem.map(Into::into),
             schedule: Default::default(),
             last_round: None,
+            extension: None,
         }
     }
 
@@ -2204,6 +2212,52 @@ mod tests {
             settle(&mut rt);
             assert!(rt.find("probe-script").is_none(), "opening it again closes it");
         }
+    }
+
+    #[test]
+    fn an_extensions_probes_and_playbooks_are_marked_with_its_name_and_read_only() {
+        let (tx, _rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.page = Page::Playbooks;
+        s.me = (Some("laptop".into()), ygg_core::device::Role::Admin);
+        let mut players = probe_info("game/players", ygg_ipc::ProbeSource::Extension, None, None);
+        players.extension = Some("Test game".into());
+        s.probes = vec![players];
+        let say = "/ext/game/playbooks/say.yaml";
+        s.playbooks = vec![PlaybookInfo {
+            path: say.into(),
+            title: Some("Say something".into()),
+            fields: vec![],
+            asks_password: false,
+            vars_help: vec![],
+            builtin: true,
+            extension: Some("Test game".into()),
+        }];
+        s.refilter();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t.starts_with("From the Test game extension.")), "{t:?}");
+        assert!(t.iter().any(|t| t == "say.yaml (Test game extension)"), "{t:?}");
+
+        // Its probe can be checked now, but not edited or deleted here.
+        click(&mut rt, "probe-game/players");
+        rt.update(|s, _| {
+            let info = s.probes[0].clone();
+            s.apply(Msg::ProbeOpened(Ok(ygg_ipc::ProbeDetail { info, script: "echo '{}'".into(), readings: vec![] })));
+        });
+        settle(&mut rt);
+        assert!(rt.find("probe-script").is_some() && rt.find("probe-check").is_some());
+        assert!(rt.find("probe-edit").is_none() && rt.find("probe-delete").is_none(), "an extension's probe is read-only");
+
+        // Its playbook runs, and can't be deleted.
+        rt.update(|s, _| s.playbooks_table.select(say));
+        settle(&mut rt);
+        assert!(rt.find("run").is_some());
+        assert!(rt.find("playbook-delete").is_none(), "an extension's playbook is read-only");
     }
 
     #[test]
@@ -2409,7 +2463,7 @@ mod tests {
         s.loaded = true;
         s.cmd = Some(tx);
         s.page = Page::Playbooks;
-        s.playbooks = vec![PlaybookInfo { path: "/pb/check-for-updates.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/check-for-updates.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None }];
         s.refilter();
         s.playbooks_table.select("/pb/check-for-updates.yaml");
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
@@ -2467,7 +2521,7 @@ mod tests {
     }
 
     fn playbook(path: &str, builtin: bool) -> PlaybookInfo {
-        PlaybookInfo { path: path.into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin }
+        PlaybookInfo { path: path.into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin, extension: None }
     }
 
     #[test]
@@ -2552,7 +2606,7 @@ mod tests {
     #[test]
     fn install_ssh_key_sends_the_key_user_and_password_then_wipes_it() {
         let (mut s, rx) = hosts_page_with_222();
-        s.playbooks.push(PlaybookInfo { path: "/pb/install-ssh-key-with-password.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false });
+        s.playbooks.push(PlaybookInfo { path: "/pb/install-ssh-key-with-password.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None });
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
         click(&mut rt, "install-key");
@@ -2630,6 +2684,7 @@ mod tests {
             asks_password: true,
             vars_help: vec![],
             builtin: false,
+            extension: None,
         }];
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
@@ -2687,6 +2742,7 @@ mod tests {
             asks_password: false,
             vars_help: vec![ygg_ipc::VarHelp { name: "compose_dir".into(), help: "Where to run it".into() }],
             builtin: false,
+            extension: None,
         }];
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
@@ -2750,6 +2806,7 @@ mod tests {
             asks_password: false,
             vars_help: vec![],
             builtin: false,
+            extension: None,
         }];
         s.playbooks_table.select("/pb/many.yaml");
         let mut rt = Runtime::new(s, view, (1320.0, 600.0), Env { system_dark: true, scale: 1.0 });
@@ -3009,7 +3066,7 @@ mod tests {
         s.cmd = Some(tx);
         s.page = Page::Docker;
         s.hosts = vec![Host::new("198.51.100.226".parse().unwrap())];
-        s.playbooks = vec![PlaybookInfo { path: "/pb/docker-container-functions.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/docker-container-functions.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None }];
         let c = |name: &str, state: &str| Container {
             id: name.into(),
             name: name.into(),
@@ -3578,6 +3635,7 @@ mod tests {
             runs: vec![],
             playbooks: vec![],
             probes: vec![],
+            extensions: vec![],
             status: None,
             schedules: vec![],
             abom: vec![],
@@ -4032,6 +4090,33 @@ mod tests {
         let t = texts(&rt);
         assert!(t.iter().any(|t| t == "Unable to connect to the service."));
         assert!(!t.iter().any(|t| t == "All checks passed."));
+    }
+
+    #[test]
+    fn the_status_page_lists_extensions_and_why_one_isnt_loaded() {
+        let extension = |id: &str, problem: Option<&str>| ygg_ipc::ExtensionInfo {
+            id: id.into(),
+            name: format!("Test {id}"),
+            version: "0.1.0".into(),
+            author: "Someone".into(),
+            about: "A made-up game server.".into(),
+            problem: problem.map(Into::into),
+        };
+        let mut s = status_fixture();
+        s.extensions = vec![extension("game", None), extension("newer", Some("it's written for a newer Yggdrasil (extension format 2); this one reads format 1"))];
+        let mut rt = Runtime::new(s, view, (1320.0, 2400.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("extension-game").is_some() && rt.find("extension-newer").is_some());
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Not loaded: it's written for a newer Yggdrasil (extension format 2); this one reads format 1."), "{t:?}");
+        assert!(t.iter().any(|t| t == "A made-up game server."), "a loaded one says what it's for");
+        assert!(t.iter().any(|t| t == "1 extension can't be loaded."), "the verdict counts it: {t:?}");
+
+        // None yet: how to add one.
+        let mut rt = Runtime::new(status_fixture(), view, (1320.0, 2400.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("no-extensions").is_some());
+        assert!(texts(&rt).iter().any(|t| t == "All checks passed."));
     }
 
     #[test]

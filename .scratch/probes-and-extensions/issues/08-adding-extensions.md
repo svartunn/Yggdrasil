@@ -6,12 +6,16 @@ Part of the probes and extensions spec (`../spec.md`).
 
 **Blocked by:** 02 (The Probes section, read-only)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `add`, `check`, `list` and `remove` work as admin on the server, and only there.
-- [ ] A good extension's probes and playbooks show, marked with its name and read-only.
-- [ ] A broken extension (bad manifest, bad icon, a missing probe or playbook) and a too-new one are listed on the Status page with the reason, and nothing of theirs shows anywhere else.
-- [ ] Removing an extension removes its probes, schedules, settings and readings, and keeps its runs.
-- [ ] The server package makes the extensions folder, private to the service account.
-- [ ] The manifest format is in the reference docs (the full guide is ticket 14).
-- [ ] Tests at seam 1 (good, broken, too new; add and remove) and seam 2 (marked rows, Status entries), with a made-up test extension.
+- [x] `add`, `check`, `list` and `remove` work as admin on the server, and only there.
+- [x] A good extension's probes and playbooks show, marked with its name and read-only.
+- [x] A broken extension (bad manifest, bad icon, a missing probe or playbook) and a too-new one are listed on the Status page with the reason, and nothing of theirs shows anywhere else.
+- [x] Removing an extension removes its probes, schedules, settings and readings, and keeps its runs.
+- [x] The server package makes the extensions folder, private to the service account.
+- [x] The manifest format is in the reference docs (the full guide is ticket 14).
+- [x] Tests at seam 1 (good, broken, too new; add and remove) and seam 2 (marked rows, Status entries), with a made-up test extension.
+
+## Comments
+
+- 2026-12-08: Done on branch `probes-and-extensions`. The service checks every extension on each listing (`ygg-service/src/extensions.rs`): the manifest (its format first, so a newer one says so; unknown fields named), the folder name, the icon (16×16, plain shapes in `currentColor`, parsed with `roxmltree`; nothing that runs, loads or links), its probes' own checks, the probes its page and settings name, and its actions' playbooks. Adding and checking work on a copy made in the extensions folder (plain files and folders only, at most 1000 files and 16 MB) and also run `ansible-playbook --syntax-check`; the copy is moved in only if it passes, an earlier version kept as `.<id>.replaced`. `yggdrasil-admin` copies the admin's folder as root first, so the service account can read it. Extension probes are `<id>/<probe>`: listed, scheduled and checked like yours, refused for saving and deleting with the extension's name. Settings are only validated here; storing them (and clearing them on remove) comes with the page in ticket 09. Reference: `docs/workflows/extensions.md`.

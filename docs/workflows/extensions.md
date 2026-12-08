@@ -1,0 +1,126 @@
+# Extensions
+
+Part of [How Yggdrasil works](../how-it-works.md). Why they work this way:
+[ADR 0010](../adr/0010-extensions-are-declarative-and-live-on-the-server.md).
+
+An **extension** is a folder on the server that gives the window a page of its
+own (a Minecraft server's players and commands, for one): a manifest saying
+what the page shows, an icon, the probes that gather its figures and the
+playbooks behind its buttons. The window draws the page from the manifest with a
+fixed set of widgets and never runs an extension's code. Its probes and
+playbooks run like your own, with Yggdrasil's login on your hosts, so adding an
+extension means trusting it as you would a playbook. Every window shows the
+extensions the server has: devices install nothing.
+
+## The folder
+
+```text
+minecraft/                  its id: the folder's name
+├── extension.yaml          the manifest
+├── icon.svg                16×16, plain shapes in currentColor
+├── probes/                 its probes: <name>.sh or <name>.py, each with its header
+│   └── players.py
+└── playbooks/              its playbooks, for its actions
+    └── say.yaml
+```
+
+On a packaged server, extensions live in `/var/lib/ratatoskr/extensions`
+(`YGG_EXTENSIONS`), one folder each, private to the service account. Folders
+whose names start with `.` aren't extensions: removed and replaced versions are
+kept there as `.<id>.removed` and `.<id>.replaced`.
+
+## The manifest
+
+`extension.yaml`:
+
+```yaml
+yggdrasil_extension: 1          # the format it's written in
+id: minecraft                   # the folder's name: lowercase letters, digits, - and _
+name: Minecraft
+version: 0.1.0
+author: Someone
+about: Players, tick time and everyday commands for a Minecraft server.
+icon: icon.svg                  # icon.svg when left out
+settings:                       # values an admin sets, besides its hosts
+  - { name: server_folder, label: Server folder, required: true, suggest: find-server.folder }
+page:                           # what its page shows, top to bottom
+  - tiles: [{ label: Players online, value: players.online, of: players.max }]
+  - notice: { when: players.broadcast, text: Operators see every RCON command in chat. }
+actions:                        # buttons, each one of its playbooks
+  - { label: Say, playbook: say.yaml, role: operator }
+```
+
+| Field | |
+|---|---|
+| `yggdrasil_extension` | The format version, `1`. Additions to the format keep the number; a change that would break older extensions raises it, and Yggdrasil keeps reading the older ones |
+| `id`, `name`, `version`, `author`, `about` | Who it is. `id` is its folder's name, and its probes are listed as `<id>/<probe>` |
+| `icon` | Its icon's file in the folder |
+| `settings` | Each `{name, label, help?, required?, suggest?}`. Its probes get a setting as `YGG_<NAME>` (shell) or `YGG["<name>"]` (Python); `host` and `name` are every probe's own. `suggest` names a value one of its probes reports |
+| `page` | Widgets, top to bottom: `tiles` (figures side by side, each `{label, value, of?}`), `details` (one probe's values as a list: `{probe, values?}`), `notice` (a line shown while a value is true or not 0: `{when, text}`), `table` (rows from a list in a reading: `{label, rows, columns?: [{label, key}]}`) and `chart` (a number's history: `{label, value, days?}`, 7 days when left out) |
+| `actions` | Buttons: `{label, playbook, role?}`, with `playbook` a file in its `playbooks` folder and `role` the least role that may use it (`operator`, the default, or `admin`) |
+
+A value is named `<probe>.<value>`: one of its probes, and one of the names in
+what that probe prints (`players.online` for `{"online": 3}` from
+`probes/players.py`). Values are always shown as plain text.
+
+## The checks
+
+Every time the service lists extensions (every few seconds while a window is
+open), it checks each one. One that fails is listed on the Status page and by
+`yggdrasil extensions` with the reason, and nothing of it is used: no probes, no
+playbooks, no page.
+
+- The manifest reads, in a format this Yggdrasil knows (one written for a newer
+  Yggdrasil says so), with no fields it doesn't know, and its `id` is its
+  folder's name.
+- The icon is a 16×16 SVG (`viewBox="0 0 16 16"`, at most 16 KB) of plain
+  shapes (`path`, `circle`, `ellipse`, `line`, `polyline`, `polygon` and `rect`,
+  grouped in `g`), filled and stroked with `currentColor` or `none`, so the
+  window draws it in the theme's colours. Nothing in it can run, load or link:
+  no scripts, styles, images, links, text or other elements and attributes.
+- Its probes pass their own checks (header and syntax, as in
+  [Probes](probes.md)), and every probe its page and settings name is in
+  `probes/`.
+- Every action's playbook is a playbook in `playbooks/`, and actions are for
+  operators or admins.
+- Adding or checking a folder also runs `ansible-playbook --syntax-check` on
+  each of its playbooks (too slow to run on every listing).
+
+## Adding, checking and removing
+
+On the server:
+
+```sh
+sudo yggdrasil-admin extensions check ~/minecraft    # check it without adding it
+sudo yggdrasil-admin extensions add ~/minecraft      # add it, or a newer version of it
+sudo yggdrasil-admin extensions remove minecraft
+yggdrasil extensions                                 # every extension, loaded or not
+```
+
+- `yggdrasil-admin` first copies the folder, as root, into the extensions
+  folder (hidden), so the service account can read it wherever it was.
+- The service then makes a copy of its own, checks the copy, and moves it in as
+  `<id>` only if it passes, so what was checked is what's added. A newer version
+  replaces the one there, which is kept as `.<id>.replaced`; its probes keep
+  their hosts and history.
+- A folder holding a link, or anything other than plain files and folders, isn't
+  copied; nor is one of more than 1000 files or 16 MB.
+- Removing one keeps its folder as `.<id>.removed` and forgets its probes'
+  hosts, readings and history. Its runs stay on the Runs page.
+- Only the server itself adds, checks and removes extensions (the requests are
+  refused from devices); every role sees the list.
+
+## What it brings
+
+- **Its probes** join the Probes section of the Playbooks page as
+  `<id>/<probe>`, marked "From the Minecraft extension.". Like your own, they run
+  on the hosts picked for them on the Schedules page, and operators can Check
+  now. They can be read, not edited or deleted: change the extension and add it
+  again.
+- **Its playbooks** are listed on the Playbooks page, read-only, their file name
+  followed by the extension's name (`say.yaml (Minecraft extension)`). They run
+  like any other playbook.
+
+Code: `ygg-core/src/extension.rs` (the manifest), `ygg-service/src/extensions.rs`
+(loading, the checks, adding and removing), `contrib/rpm/yggdrasil-admin` (the
+copy made as root).

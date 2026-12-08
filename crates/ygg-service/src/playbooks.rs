@@ -88,7 +88,7 @@ fn playbook_info(path: PathBuf) -> Option<PlaybookInfo> {
         .filter(|v| plain_name(&v.name))
         .collect();
     let asks_password = form.and_then(|f| f.get("password")).and_then(Value::as_bool).unwrap_or(false);
-    Some(PlaybookInfo { path, title, fields, asks_password, vars_help, builtin: false })
+    Some(PlaybookInfo { path, title, fields, asks_password, vars_help, builtin: false, extension: None })
 }
 
 /// The items of `yggdrasil_form: <key>` (each parsed on its own, so one bad

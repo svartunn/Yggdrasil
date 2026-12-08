@@ -197,10 +197,27 @@ pub struct PlaybookInfo {
     /// form's Extra variables line.
     #[serde(default)]
     pub vars_help: Vec<VarHelp>,
-    /// One of Yggdrasil's own, from the server package: it can be run and read,
-    /// not changed.
+    /// One of Yggdrasil's own, from the server package, or an extension's: it
+    /// can be run and read, not changed.
     #[serde(default)]
     pub builtin: bool,
+    /// The extension it comes with, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
+}
+
+/// An extension in the server's extensions folder (ADR 0010).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionInfo {
+    /// Its folder's name.
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub about: String,
+    /// Why it isn't loaded (it gets no page); `None` when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// Where a probe comes from.
@@ -211,6 +228,8 @@ pub enum ProbeSource {
     BuiltIn,
     /// A file in the server's probes folder.
     Yours,
+    /// One of an extension's: readable, changed only in the extension.
+    Extension,
 }
 
 /// A probe in the list (ADR 0011): a short script the service streams to hosts
@@ -241,6 +260,9 @@ pub struct ProbeInfo {
     /// Where it runs (yours; a built-in runs on every host, with its job).
     #[serde(default)]
     pub schedule: ygg_core::probe::ProbeSchedule,
+    /// The extension it comes with, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
     /// How its last round went (yours; `None` before its first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round: Option<ygg_core::probe::LastRound>,
@@ -410,6 +432,16 @@ pub enum Request {
     CheckProbe { id: String },
     /// One of a probe's values on its hosts since `since` (Unix seconds).
     ProbeHistory { id: String, value: String, since: u64 },
+    /// Every extension in the extensions folder, loaded or not.
+    Extensions,
+    /// Checks an extension's folder on this server without adding it.
+    CheckExtension { folder: std::path::PathBuf },
+    /// Checks an extension's folder on this server and, if it passes, copies it
+    /// in (over an earlier version of it).
+    AddExtension { folder: std::path::PathBuf },
+    /// Removes an extension (kept hidden), with its probes' schedules,
+    /// readings and history. Runs stay.
+    RemoveExtension { id: String },
     /// Where one of your probes runs.
     SetProbeSchedule { id: String, schedule: ygg_core::probe::ProbeSchedule },
     /// A new probe, saved only if it passes the check (its header, its syntax).
@@ -589,6 +621,7 @@ impl Request {
             | Request::Probes
             | Request::Probe { .. }
             | Request::ProbeHistory { .. }
+            | Request::Extensions
             | Request::PlaybookDirs
             | Request::AppStatus
             | Request::Schedules
@@ -616,6 +649,8 @@ impl Request {
             | Request::VulnCheck { .. } => Operate,
             // A scan a playbook asks for (it names its run) is the playbook's callback.
             Request::AbomScan { parent: Some(_), .. } => ServerOnly,
+            // Extensions are added on the server itself, from a folder there.
+            Request::CheckExtension { .. } | Request::AddExtension { .. } | Request::RemoveExtension { .. } => ServerOnly,
             Request::AbomScan { parent: None, .. } => Operate,
             Request::AddHost { .. }
             | Request::UpdateHost { .. }
@@ -699,6 +734,10 @@ pub enum Response {
     ProbeHistory(Vec<ygg_core::probe::Point>),
     /// A probe saved (`problems` empty) or not, with what the check found.
     ProbeSaved { problems: Vec<String> },
+    Extensions(Vec<ExtensionInfo>),
+    /// An extension's folder checked (and added, for `AddExtension`, when
+    /// `problems` is empty): its id when its manifest named one.
+    ExtensionChecked { id: Option<String>, problems: Vec<String> },
     PlaybookDirs(Vec<std::path::PathBuf>),
     AppStatus(Box<AppStatus>),
     Schedules(Vec<ScheduleView>),
@@ -1130,6 +1169,29 @@ impl Client {
         let req = if create { Request::CreateProbe { id, text } } else { Request::SaveProbe { id, text } };
         match self.call(req)? {
             Response::ProbeSaved { problems } => Ok(problems),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn extensions(&mut self) -> Result<Vec<ExtensionInfo>> {
+        match self.call(Request::Extensions)? {
+            Response::Extensions(list) => Ok(list),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Checks (or, with `add`, adds) an extension's folder: its id and the check's problems.
+    pub fn check_extension(&mut self, folder: std::path::PathBuf, add: bool) -> Result<(Option<String>, Vec<String>)> {
+        let req = if add { Request::AddExtension { folder } } else { Request::CheckExtension { folder } };
+        match self.call(req)? {
+            Response::ExtensionChecked { id, problems } => Ok((id, problems)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn remove_extension(&mut self, id: String) -> Result<()> {
+        match self.call(Request::RemoveExtension { id })? {
+            Response::Done => Ok(()),
             other => Err(unexpected(other)),
         }
     }

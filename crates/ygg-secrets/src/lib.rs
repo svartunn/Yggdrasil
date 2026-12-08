@@ -258,6 +258,7 @@ mod tests {
             database: root.join("db.redb"),
             socket: root.join("ygg.sock"),
             probes: root.join("probes"),
+            extensions: root.join("extensions"),
         }
     }
 

@@ -419,12 +419,14 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
             Request::Run { id } => Response::Run(blocking(state, move |s| Ok(s.run(id)?)).await?),
             Request::Playbooks => {
                 let dirs = playbooks::all(&playbook_dirs(state).await?);
+                let extensions = state.paths.extensions.clone();
                 Response::Playbooks(
                     tokio::task::spawn_blocking(move || {
                         let mut found = playbooks::find(&dirs);
                         for p in &mut found {
                             p.builtin = playbooks::is_builtin(&p.path);
                         }
+                        found.extend(crate::extensions::playbooks(&extensions));
                         found
                     })
                     .await?,
@@ -444,15 +446,36 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                 crate::probes::set_schedule(state, &id, schedule).await?;
                 Response::Done
             }
+            Request::Extensions => Response::Extensions(crate::extensions::list(state).await?),
+            Request::CheckExtension { folder } => {
+                let (id, problems) = crate::extensions::check(state, &folder, false).await?;
+                Response::ExtensionChecked { id, problems }
+            }
+            Request::AddExtension { folder } => {
+                let (id, problems) = crate::extensions::check(state, &folder, true).await?;
+                Response::ExtensionChecked { id, problems }
+            }
+            Request::RemoveExtension { id } => {
+                crate::extensions::remove(state, &id).await?;
+                Response::Done
+            }
             Request::PlaybookDirs => Response::PlaybookDirs(playbook_dirs(state).await?),
             Request::ReadPlaybook { path } => {
-                let dirs = playbooks::all(&playbook_dirs(state).await?);
-                Response::PlaybookText(tokio::task::spawn_blocking(move || playbooks::read(&dirs, &path)).await??)
+                let mut dirs = playbooks::all(&playbook_dirs(state).await?);
+                let extensions = state.paths.extensions.clone();
+                Response::PlaybookText(
+                    tokio::task::spawn_blocking(move || {
+                        dirs.extend(crate::extensions::playbook_dirs(&extensions));
+                        playbooks::read(&dirs, &path)
+                    })
+                    .await??,
+                )
             }
             Request::SavePlaybook { path, text, force } => {
                 if playbooks::is_builtin(&path) {
                     bail!("{} comes with Yggdrasil, so it can't be changed here: copy it into your own playbook folder to make a version of your own", path.display());
                 }
+                from_extension(state, &path, "changed").await?;
                 let dirs = playbook_dirs(state).await?;
                 let (saved, problems) = tokio::task::spawn_blocking(move || -> Result<(bool, Vec<String>)> {
                     let real = playbooks::editable(&dirs, &path)?;
@@ -485,6 +508,7 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                 if playbooks::is_builtin(&path) {
                     bail!("{} comes with Yggdrasil, so it can't be deleted", path.display());
                 }
+                from_extension(state, &path, "deleted").await?;
                 let dirs = playbook_dirs(state).await?;
                 let gone = blocking(state, move |s| {
                     let real = playbooks::editable(&dirs, &path)?;
@@ -767,6 +791,15 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
     result.unwrap_or_else(|e| Response::Error(format!("{e:#}")))
 }
 
+/// Refuses to change (`what`: "changed", "deleted") a playbook that comes with an extension.
+async fn from_extension(state: &Arc<State>, path: &Path, what: &'static str) -> Result<()> {
+    let (root, path) = (state.paths.extensions.clone(), path.to_path_buf());
+    if let Some(name) = tokio::task::spawn_blocking(move || crate::extensions::owner(&root, &path)).await? {
+        bail!("that playbook comes with the {name} extension, so it can't be {what} here");
+    }
+    Ok(())
+}
+
 /// Your playbook folders (Yggdrasil's own aren't among them: `playbooks::all` adds those).
 async fn playbook_dirs(state: &Arc<State>) -> Result<Vec<PathBuf>> {
     blocking(state, |s| Ok(playbooks::own(s.setting(playbooks::DIRS_SETTING)?))).await
@@ -929,6 +962,7 @@ mod tests {
                 database: tmp.path().join("db.redb"),
                 socket: socket.clone(),
                 probes: tmp.path().join("probes"),
+                extensions: tmp.path().join("extensions"),
             },
             started_at: 0,
             last_health_round: Default::default(),
@@ -1253,6 +1287,141 @@ mod tests {
         assert!(refused(c.ask(Request::DeleteProbe { id: "abom".into() }).await).contains("built in"));
         for bad in ["../escape", "Disk Temp", ".hidden", "health", ""] {
             assert!(c.ask(Request::CreateProbe { id: bad.into(), text: good.clone() }).await.is_some_and(|r| matches!(r, Response::Error(_))), "{bad:?}");
+        }
+    }
+
+    const ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" stroke="currentColor" fill="none"/></svg>"#;
+
+    /// A made-up extension's folder: its manifest (with `extra` lines at the
+    /// top level), icon, probe and playbook.
+    fn extension_folder(dir: &Path, id: &str, extra: &str) {
+        std::fs::create_dir_all(dir.join("probes")).unwrap();
+        std::fs::create_dir_all(dir.join("playbooks")).unwrap();
+        let manifest = format!(
+            "yggdrasil_extension: 1\nid: {id}\nname: Test game\nversion: 0.1.0\nauthor: Someone\nabout: A made-up game server.\n{extra}page:\n  - tiles:\n      - {{ label: Players, value: players.online, of: players.max }}\nactions:\n  - {{ label: Say, playbook: say.yaml }}\n"
+        );
+        std::fs::write(dir.join("extension.yaml"), manifest).unwrap();
+        std::fs::write(dir.join("icon.svg"), ICON).unwrap();
+        std::fs::write(dir.join("probes/players.sh"), probe_file("Players", "Who's on.", "echo '{\"online\": 1, \"max\": 10}'\n")).unwrap();
+        std::fs::write(dir.join("playbooks/say.yaml"), "- name: Say something\n  hosts: all\n  gather_facts: false\n  tasks:\n    - ansible.builtin.debug: { msg: hello }\n").unwrap();
+    }
+
+    fn extensions_list(r: Option<Response>) -> Vec<ygg_ipc::ExtensionInfo> {
+        match r {
+            Some(Response::Extensions(list)) => list,
+            other => panic!("expected the extensions, got {other:?}"),
+        }
+    }
+
+    fn checked(r: Option<Response>) -> (Option<String>, Vec<String>) {
+        match r {
+            Some(Response::ExtensionChecked { id, problems }) => (id, problems),
+            other => panic!("expected a check, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_good_extension_is_added_and_its_probes_and_playbooks_show() {
+        let (tmp, socket, state) = service().await;
+        let src = tmp.path().join("incoming/game");
+        extension_folder(&src, "game", "");
+        let mut c = Conn::open(&socket).await;
+        assert_eq!(checked(c.ask(Request::CheckExtension { folder: src.clone() }).await), (Some("game".into()), vec![]));
+        assert!(extensions_list(c.ask(Request::Extensions).await).is_empty(), "checking adds nothing");
+
+        assert_eq!(checked(c.ask(Request::AddExtension { folder: src.clone() }).await).1, Vec::<String>::new());
+        let list = extensions_list(c.ask(Request::Extensions).await);
+        assert_eq!(
+            list.iter().map(|e| (e.id.as_str(), e.name.as_str(), e.version.as_str(), e.problem.is_none())).collect::<Vec<_>>(),
+            [("game", "Test game", "0.1.0", true)]
+        );
+        assert!(state.paths.extensions.join("game/extension.yaml").exists(), "it's copied in");
+
+        // Its probe is listed under its name, read-only.
+        let probes = probe_list(c.ask(Request::Probes).await);
+        let players = probes.iter().find(|p| p.id == "game/players").expect("its probe");
+        assert_eq!((players.source, players.extension.as_deref(), players.problem.as_deref()), (ygg_ipc::ProbeSource::Extension, Some("Test game"), None));
+        let text = probe_file("Players", "Who's on.", "echo '{}'\n");
+        assert!(refused(c.ask(Request::SaveProbe { id: "game/players".into(), text }).await).contains("Test game"));
+        assert!(refused(c.ask(Request::DeleteProbe { id: "game/players".into() }).await).contains("Test game"));
+
+        // So is its playbook.
+        let Some(Response::Playbooks(playbooks)) = c.ask(Request::Playbooks).await else { panic!("no playbooks") };
+        let say = playbooks.iter().find(|p| p.path.ends_with("say.yaml")).expect("its playbook");
+        assert!(say.builtin, "read-only");
+        assert_eq!(say.extension.as_deref(), Some("Test game"));
+
+        let (mut viewer, _) = Conn::device(&socket, VIEWER_KEY).await;
+        assert_eq!(extensions_list(viewer.ask(Request::Extensions).await).len(), 1, "every role sees them");
+    }
+
+    #[tokio::test]
+    async fn a_broken_or_newer_extension_says_why_and_shows_nothing() {
+        let (tmp, socket, state) = service().await;
+        let mut c = Conn::open(&socket).await;
+        let root = state.paths.extensions.clone();
+        let edit = |id: &str, from: &str, to: &str| {
+            let file = root.join(id).join("extension.yaml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, text.replace(from, to)).unwrap();
+        };
+        extension_folder(&root.join("newer"), "newer", "");
+        edit("newer", "yggdrasil_extension: 1", "yggdrasil_extension: 2");
+        extension_folder(&root.join("unknown"), "unknown", "colour: green\n");
+        extension_folder(&root.join("scripted"), "scripted", "");
+        std::fs::write(root.join("scripted/icon.svg"), r#"<svg viewBox="0 0 16 16"><script>alert(1)</script></svg>"#).unwrap();
+        extension_folder(&root.join("missing"), "missing", "");
+        edit("missing", "value: players.online", "value: nowhere.online");
+        extension_folder(&root.join("wrong-name"), "other-id", "");
+
+        let list = extensions_list(c.ask(Request::Extensions).await);
+        for (id, why) in [("newer", "newer Yggdrasil"), ("unknown", "colour"), ("scripted", "icon"), ("missing", "nowhere"), ("wrong-name", "folder")] {
+            let e = list.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{id} isn't listed"));
+            assert!(e.problem.as_deref().is_some_and(|p| p.contains(why)), "{id}: {:?}", e.problem);
+        }
+        assert!(probe_list(c.ask(Request::Probes).await).iter().all(|p| p.extension.is_none()), "nothing of a broken extension shows");
+
+        // Adding a broken one is refused with the reason, and nothing is copied in.
+        let src = tmp.path().join("incoming/bad");
+        extension_folder(&src, "bad", "colour: green\n");
+        let (_, problems) = checked(c.ask(Request::AddExtension { folder: src }).await);
+        assert!(problems.iter().any(|p| p.contains("colour")), "{problems:?}");
+        assert!(!root.join("bad").exists());
+    }
+
+    #[tokio::test]
+    async fn removing_an_extension_takes_its_probes_with_it() {
+        let (tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let src = tmp.path().join("incoming/game");
+        extension_folder(&src, "game", "");
+        let mut c = Conn::open(&socket).await;
+        assert!(checked(c.ask(Request::AddExtension { folder: src }).await).1.is_empty());
+        let schedule = ygg_core::probe::ProbeSchedule { hosts: ["192.0.2.10".parse().unwrap()].into(), ..Default::default() };
+        assert!(matches!(c.ask(Request::SetProbeSchedule { id: "game/players".into(), schedule }).await, Some(Response::Done)));
+        assert_eq!(readings(c.ask(Request::CheckProbe { id: "game/players".into() }).await).len(), 1);
+
+        assert!(matches!(c.ask(Request::RemoveExtension { id: "game".into() }).await, Some(Response::Done)));
+        assert!(extensions_list(c.ask(Request::Extensions).await).is_empty());
+        assert!(!probe_list(c.ask(Request::Probes).await).iter().any(|p| p.id.starts_with("game/")));
+        assert!(state.store.readings("game/players").unwrap().is_empty());
+        assert!(state.store.probe_history("game/players", "online", 0).unwrap().is_empty());
+        let schedules: std::collections::BTreeMap<String, ygg_core::probe::ProbeSchedule> =
+            state.store.setting(ygg_core::probe::SCHEDULES_SETTING).unwrap().unwrap_or_default();
+        assert!(schedules.is_empty());
+        assert!(state.paths.extensions.join(".game.removed").exists(), "a hidden copy stays");
+    }
+
+    #[tokio::test]
+    async fn only_the_server_itself_adds_or_removes_extensions() {
+        let (tmp, socket, _state) = service().await;
+        let src = tmp.path().join("incoming/game");
+        extension_folder(&src, "game", "");
+        for key in [VIEWER_KEY, OPERATOR_KEY] {
+            let (mut c, _) = Conn::device(&socket, key).await;
+            refused(c.ask(Request::CheckExtension { folder: src.clone() }).await);
+            refused(c.ask(Request::AddExtension { folder: src.clone() }).await);
+            refused(c.ask(Request::RemoveExtension { id: "game".into() }).await);
         }
     }
 

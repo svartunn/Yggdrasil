@@ -23,4 +23,18 @@ while [ $# -gt 0 ]; do
 done
 systemctl -q is-active yggdrasild ||
     echo "yggdrasil-admin: the service isn't running; start it with: systemctl enable --now yggdrasild" >&2
+
+# An extension's folder is copied, as root, into the extensions folder (hidden,
+# so it isn't taken for an extension), where the service account can read it;
+# the service checks a copy of its own, and this one goes afterwards.
+if [ "${args[0]-}" = extensions ] && { [ "${args[1]-}" = add ] || [ "${args[1]-}" = check ]; } && [ -n "${args[2]-}" ]; then
+    [ -d "${args[2]}" ] || { echo "yggdrasil-admin: there's no folder '${args[2]}'" >&2; exit 2; }
+    stage=$(mktemp -d "${YGG_EXTENSIONS:?}/.incoming.XXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    cp -R -- "${args[2]}/." "$stage/"
+    chown -R ratatoskr:ratatoskr -- "$stage"
+    args[2]=$stage
+    runuser -u ratatoskr -- /usr/bin/yggdrasil "${args[@]}"
+    exit
+fi
 exec runuser -u ratatoskr -- /usr/bin/yggdrasil "${args[@]}"

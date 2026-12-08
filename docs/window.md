@@ -116,22 +116,24 @@ ABOM scans are runs too: "ABOM scan", "ABOM init scan", "ABOM scan after docker-
 ([ADR 0011](adr/0011-probes-are-scripts-streamed-over-ssh.md)), laid out like
 "Built in" on the Schedules page. The built-in health check and ABOM scan come
 first (their timing is their job's; the ABOM scan is recorded on Runs), then
-your probe files from the probes folder, with what their header suggests. A
+your probe files from the probes folder, with what their header suggests, then
+the probes of the server's extensions, each marked "From the Minecraft
+extension." and read-only ([Extensions](workflows/extensions.md)). A
 file with no header, a bad one or a syntax error says why it can't run. Every
 role sees them; a row opens each host's latest reading (its values, or why it
-failed) and its script (`Probes`, `Probe`). Your own probes also say how their
+failed) and its script (`Probes`, `Probe`). Your own probes and extensions' also say how their
 last round went: "12 of 13 hosts answered, 2m ago.", or "No rounds yet.". On
 them, admins also get **Edit** and **Delete…** (asks first; the script is kept
 hidden, and where it runs, its readings and its history go), and **+** by the
 heading starts a new one from a header that passes the check. Saving checks the
 header and the script's syntax and saves only if both pass, keeping the version
-before (`CreateProbe`, `SaveProbe`, `DeleteProbe`). On them, operators and
-admins get **Check now**: a round on its hosts at once, not a run
-(`CheckProbe`). Where your probes run is set on the Schedules page.
+before (`CreateProbe`, `SaveProbe`, `DeleteProbe`). On your own and extensions'
+probes, operators and admins get **Check now**: a round on its hosts at once,
+not a run (`CheckProbe`). Where they run is set on the Schedules page.
 
 | Part | Shows | From |
 |---|---|---|
-| Table | Every playbook in the playbook folders: its title, and its file name (the folders are on the Status page) | `Playbooks` |
+| Table | Every playbook in the playbook folders: its title, and its file name (the folders are on the Status page); then the extensions' playbooks, read-only, the file name followed by the extension's name (`say.yaml (Minecraft extension)`) | `Playbooks` |
 | Run form (the panel on the right) | Limit; **the playbook's own fields**; **Extra variables** with the playbook's list of what it reads; dry run, diffs, sudo, passwords, one switch a line. The form scrolls; **Run** stays at the bottom of the panel | `StartRun` |
 | Edit (run form's header) | The playbook's text in an editor | `ReadPlaybook`, `SavePlaybook` |
 | New playbook… (admins) | A name, which becomes the file name ("Restart Plex server" → `restart-plex-server.yaml`, shown as you type), and the playbook's YAML to paste; saved in the first of your playbook folders only if it passes the check | `CreatePlaybook` |
@@ -311,6 +313,13 @@ hosts" and "Rotate key…" (which asks first). During a rotation it lists the
 hosts waiting to move off the old key, and "Resume rotation" retries them now
 ([ADR 0006](adr/0006-yggdrasils-own-key-and-new-host-keys.md)). Before the key
 exists: "Create key".
+
+**Extensions**, after Ansible: each extension in the server's extensions folder,
+with its version, author and what it's for. One that can't be loaded (its
+manifest, icon, probes or playbooks fail their checks, or it's written for a
+newer Yggdrasil) is gold, with the reason, and counts in the verdict at the top
+(`Extensions`; [Extensions](workflows/extensions.md)). With none, the page says
+how to add one.
 
 ## Servers (the line at the foot of the navigation)
 

@@ -158,6 +158,7 @@ pub struct Snapshot {
     pub runs: Vec<RunRecord>,
     pub playbooks: Vec<PlaybookInfo>,
     pub probes: Vec<ygg_ipc::ProbeInfo>,
+    pub extensions: Vec<ygg_ipc::ExtensionInfo>,
     /// Yggdrasil's own status page.
     pub status: Option<AppStatus>,
     pub schedules: Vec<ScheduleView>,
@@ -557,6 +558,7 @@ pub fn fetch(target: &Target) -> Result<Snapshot, ygg_ipc::Error> {
         runs: c.runs(RUNS_SHOWN)?,
         playbooks: c.playbooks()?,
         probes: c.probes()?,
+        extensions: c.extensions()?,
         status: Some(c.app_status()?),
         schedules: c.schedules()?,
         abom: {

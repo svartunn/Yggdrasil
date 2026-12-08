@@ -18,6 +18,7 @@ ygg-ipc.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+roxmltree = "0.21"
 rustix = { workspace = true, features = ["system"] }
 serde.workspace = true
 serde_json.workspace = true

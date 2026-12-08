@@ -133,6 +133,10 @@ fn content(s: &State, st: &AppStatus, k: &Kit, live: bool) -> El {
     if here > 0 {
         issues.push(format!("{} on this computer {}", theme::count(here, "thing", "things"), if here == 1 { "needs attention" } else { "need attention" }));
     }
+    let broken = s.extensions.iter().filter(|e| e.problem.is_some()).count();
+    if broken > 0 {
+        issues.push(format!("{} can't be loaded", theme::count(broken, "extension", "extensions")));
+    }
     let verdict = if issues.is_empty() {
         text("All checks passed.").font(theme::attention()).color(theme::color(theme::MINT))
     } else {
@@ -222,7 +226,50 @@ fn content(s: &State, st: &AppStatus, k: &Kit, live: bool) -> El {
         .child(service)
         .child(database)
         .child(ansible)
+        .child(extensions(s, k))
         .child(files)
+}
+
+/// The extensions in the server's extensions folder (ADR 0010): each loaded,
+/// or why it isn't.
+fn extensions(s: &State, k: &Kit) -> El {
+    let mut sec = section(k, "extensions", "Extensions");
+    if s.extensions.is_empty() {
+        return sec.child(
+            text("None added. Extensions are added on the server: sudo yggdrasil-admin extensions add <folder>")
+                .font(k.ty.ui)
+                .color(theme::muted())
+                .wrap()
+                .key("no-extensions"),
+        );
+    }
+    for e in &s.extensions {
+        let (dot, ink) = match e.problem {
+            Some(_) => (theme::color(theme::GOLD), theme::color(theme::GOLD)),
+            None => (theme::color(theme::MINT), k.c.text_base),
+        };
+        let what = match (e.version.is_empty(), e.author.is_empty()) {
+            (false, false) => format!("Version {}, by {}", e.version, e.author),
+            (false, true) => format!("Version {}", e.version),
+            _ => String::new(),
+        };
+        let mut block = col().w_full().gap(3.0).py(4.0).child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(rune::el().size(8.0, 8.0).radius(4.0).fill(dot))
+                .child(text(e.name.clone()).font(k.ty.ui).color(ink).w(210.0))
+                .child(text(what).font(k.ty.ui).color(theme::muted()).wrap().shrink()),
+        );
+        block = match &e.problem {
+            Some(problem) => block.child(text(format!("Not loaded: {problem}.")).font(k.ty.text_xsmall).color(k.c.text_base).wrap().pl(18.0)),
+            None if !e.about.is_empty() => block.child(text(e.about.clone()).font(k.ty.text_xsmall).color(theme::muted()).wrap().pl(18.0)),
+            None => block,
+        };
+        sec = sec.child(block.key(format!("extension-{}", e.id)));
+    }
+    sec
 }
 
 /// Yggdrasil's own key (docs/adr/0006): which hosts log in with it, and making,

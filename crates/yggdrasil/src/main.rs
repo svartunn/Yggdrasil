@@ -213,6 +213,16 @@ enum Command {
         #[command(subcommand)]
         cmd: Option<ProbesCmd>,
     },
+    /// List the server's extensions; on the server, add, check or remove one
+    #[command(after_help = "Examples:\n  \
+        yggdrasil extensions                                every extension, loaded or not\n  \
+        sudo yggdrasil-admin extensions check ~/minecraft   check a folder without adding it\n  \
+        sudo yggdrasil-admin extensions add ~/minecraft     add it, or a newer version of it\n  \
+        sudo yggdrasil-admin extensions remove minecraft")]
+    Extensions {
+        #[command(subcommand)]
+        cmd: Option<ExtensionsCmd>,
+    },
     /// List scheduled tasks, or run one now (create and edit them in the window)
     #[command(after_help = "Examples:\n  \
         yggdrasil schedules           list them, with their next time\n  \
@@ -630,14 +640,14 @@ enum RunsCmd {
 
 #[derive(Subcommand)]
 enum ProbesCmd {
-    /// Every probe: the built-ins, then the files in the server's probes folder
+    /// Every probe: the built-ins, the files in the server's probes folder, then the extensions'
     List,
     /// One probe: what it's for, where and how often it runs, its latest readings and its script
     Show {
         /// Its name in the list: `health`, `abom`, or a probe file's name without its extension
         name: String,
     },
-    /// Run one of your probes on its hosts now, and print what each reported
+    /// Run one of your probes (or an extension's) on its hosts now, and print what each reported
     Check {
         /// Its name in the list
         name: String,
@@ -670,6 +680,27 @@ enum ProbesCmd {
         /// How many days back
         #[arg(long, default_value_t = 7)]
         days: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExtensionsCmd {
+    /// Every extension in the server's extensions folder: loaded, or why not
+    List,
+    /// Check an extension's folder on the server without adding it
+    Check {
+        /// The extension's folder: its extension.yaml, icon, probes and playbooks
+        folder: PathBuf,
+    },
+    /// Check an extension's folder on the server and, if it passes, add it (over an earlier version of it)
+    Add {
+        /// The extension's folder: its extension.yaml, icon, probes and playbooks
+        folder: PathBuf,
+    },
+    /// Remove an extension, with its probes' schedules, readings and history; its runs stay
+    Remove {
+        /// Its id, as the list shows it
+        id: String,
     },
 }
 
@@ -1041,6 +1072,7 @@ fn run() -> Result<()> {
         }
         Command::Playbook(cmd) => playbook(&mut connect()?, cmd)?,
         Command::Probes { cmd } => probes(&mut connect()?, cmd.unwrap_or(ProbesCmd::List))?,
+        Command::Extensions { cmd } => extensions(&mut connect()?, cmd.unwrap_or(ExtensionsCmd::List))?,
         Command::Abom { cmd } => {
             // Set by the service when a playbook runs this (bootstrap's init scan):
             // a callback, so it goes to the service on this server.
@@ -1661,6 +1693,7 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
                 let source = match p.source {
                     ygg_ipc::ProbeSource::BuiltIn => "built in",
                     ygg_ipc::ProbeSource::Yours => "yours",
+                    ygg_ipc::ProbeSource::Extension => "extension",
                 };
                 let problem = p.problem.as_deref().map_or_else(String::new, |e| format!("  (can't run: {e})"));
                 out!("{:<width$}  {source:<8}  {}{problem}", p.id, p.name);
@@ -1674,6 +1707,9 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
             out!("{} ({})", p.name, p.id);
             if !p.about.is_empty() {
                 out!("{}", p.about);
+            }
+            if let Some(extension) = &p.extension {
+                out!("From the {extension} extension: read-only here.");
             }
             match (p.job, p.every_secs) {
                 (Some(job), _) => out!(
@@ -1692,7 +1728,7 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
             if let Some(problem) = &p.problem {
                 out!("Can't run: {problem}");
             }
-            if p.source == ygg_ipc::ProbeSource::Yours {
+            if p.source != ygg_ipc::ProbeSource::BuiltIn {
                 let mut on: Vec<String> = p.schedule.groups.iter().map(|g| format!("group {g}")).collect();
                 on.extend(p.schedule.hosts.iter().map(ToString::to_string));
                 out!("{}", if on.is_empty() { "No hosts yet (pick them on the Schedules page), so it doesn't run.".to_owned() } else { format!("Runs on: {}.", on.join(", ")) });
@@ -1720,6 +1756,54 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
             for p in &points {
                 out!("{}  {:<15}  {}", ygg_core::schedule::local_time(p.at), p.ip, p.value);
             }
+        }
+    }
+    Ok(())
+}
+
+fn extensions(client: &mut Client, cmd: ExtensionsCmd) -> Result<()> {
+    match cmd {
+        ExtensionsCmd::List => {
+            let list = client.extensions()?;
+            if list.is_empty() {
+                out!("No extensions. Add one on the server: sudo yggdrasil-admin extensions add <folder>");
+            }
+            let width = list.iter().map(|e| e.id.len()).max().unwrap_or(0);
+            for e in &list {
+                let problem = e.problem.as_deref().map_or_else(String::new, |p| format!("  (not loaded: {p})"));
+                out!("{:<width$}  {:<10}  {}{problem}", e.id, e.version, e.name);
+            }
+        }
+        ExtensionsCmd::Check { folder } | ExtensionsCmd::Add { folder } if !folder.is_dir() => bail!("there's no folder {}", folder.display()),
+        ExtensionsCmd::Check { folder } => {
+            let folder = std::path::absolute(&folder)?;
+            match client.check_extension(folder, false)? {
+                (Some(id), problems) if problems.is_empty() => out!("{id} passes the check."),
+                (_, problems) => {
+                    for p in &problems {
+                        eprintln!("{p}");
+                    }
+                    bail!("it doesn't pass the check");
+                }
+            }
+        }
+        ExtensionsCmd::Add { folder } => {
+            let folder = std::path::absolute(&folder)?;
+            match client.check_extension(folder, true)? {
+                (Some(id), problems) if problems.is_empty() => {
+                    out!("Added {id}: its probes are on the Playbooks page; pick their hosts on the Schedules page.");
+                }
+                (_, problems) => {
+                    for p in &problems {
+                        eprintln!("{p}");
+                    }
+                    bail!("not added: it doesn't pass the check");
+                }
+            }
+        }
+        ExtensionsCmd::Remove { id } => {
+            client.remove_extension(id.clone())?;
+            out!("Removed {id}: its folder is kept, hidden, as .{id}.removed in the extensions folder.");
         }
     }
     Ok(())

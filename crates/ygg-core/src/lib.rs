@@ -12,6 +12,7 @@ pub mod accept;
 pub mod appbom;
 pub mod device;
 pub mod docker;
+pub mod extension;
 pub mod fleet;
 pub mod health;
 pub mod history;

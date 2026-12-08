@@ -33,6 +33,7 @@ use ygg_core::Host;
 use ygg_core::health::{classify_ssh_error, now_unix, short_duration};
 use ygg_core::history::{KEEP_HOURLY_SECS, KEEP_SECS};
 use ygg_core::probe::{EVERY_RANGE, LastRound, MAX_OUTPUT, ProbeSchedule, Reading, SCHEDULES_SETTING, parse_duration};
+use ygg_core::paths::Paths;
 use ygg_core::schedule::SystemJob;
 use ygg_ipc::{ProbeDetail, ProbeInfo, ProbeSource};
 use ygg_store::Store;
@@ -49,14 +50,19 @@ const TICK: Duration = Duration::from_secs(15);
 /// The probe format this service reads (`yggdrasil_probe:`).
 pub const FORMAT: u32 = 1;
 
-/// Every probe: the built-ins, then the probe files in `dir`, by name.
-pub fn catalogue(dir: &Path) -> Vec<ProbeInfo> {
-    BUILT_IN.iter().cloned().chain(files(dir)).map(|p| p.info).collect()
+/// Every probe: the built-ins, then yours (the files in the probes folder) by
+/// name, then the extensions' (`<extension>/<probe>`).
+pub fn catalogue(paths: &Paths) -> Vec<ProbeInfo> {
+    every(paths).map(|p| p.info).collect()
 }
 
 /// One probe and its script, by its name in the list.
-pub fn detail(dir: &Path, id: &str) -> Option<ProbeDetail> {
-    BUILT_IN.iter().cloned().chain(files(dir)).find(|p| p.info.id == id)
+pub fn detail(paths: &Paths, id: &str) -> Option<ProbeDetail> {
+    every(paths).find(|p| p.info.id == id)
+}
+
+fn every(paths: &Paths) -> impl Iterator<Item = ProbeDetail> {
+    BUILT_IN.iter().cloned().chain(files(&paths.probes, "")).chain(crate::extensions::probes(&paths.extensions))
 }
 
 /// Yggdrasil's own probes. Their names are taken: no probe file may use one.
@@ -77,6 +83,7 @@ fn built_in() -> Vec<ProbeDetail> {
             problem: None,
             schedule: ProbeSchedule::default(),
             last_round: None,
+            extension: None,
         },
         script: script.into(),
         readings: Vec::new(),
@@ -102,8 +109,9 @@ fn built_in() -> Vec<ProbeDetail> {
 }
 
 /// The probe files in `dir`: its `.sh` and `.py` files, leaving out hidden ones
-/// (an editor's previous versions).
-fn files(dir: &Path) -> Vec<ProbeDetail> {
+/// (an editor's previous versions), named `<prefix><file name>` (an
+/// extension's are `<extension>/`).
+pub(crate) fn files(dir: &Path, prefix: &str) -> Vec<ProbeDetail> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut found: Vec<ProbeDetail> = entries
         .flatten()
@@ -120,7 +128,7 @@ fn files(dir: &Path) -> Vec<ProbeDetail> {
                 "py" => "python3",
                 _ => return None,
             };
-            Some(load(&path, id, interpreter))
+            Some(load(&path, &format!("{prefix}{id}"), interpreter))
         })
         .collect();
     found.sort_by(|a, b| (&a.info.id, &a.info.interpreter).cmp(&(&b.info.id, &b.info.interpreter)));
@@ -129,7 +137,7 @@ fn files(dir: &Path) -> Vec<ProbeDetail> {
     for p in &mut found {
         let same: Vec<&String> = ids.iter().filter(|id| **id == p.info.id).collect();
         if same.len() > 1 {
-            let id = &p.info.id;
+            let id = p.info.id.strip_prefix(prefix).unwrap_or(&p.info.id);
             p.info.problem = Some(format!("two scripts are called {id} ({id}.py and {id}.sh), and both are for Linux: keep one"));
         }
     }
@@ -152,6 +160,7 @@ fn load(path: &Path, id: &str, interpreter: &str) -> ProbeDetail {
         problem: None,
         schedule: ProbeSchedule::default(),
         last_round: None,
+        extension: None,
     };
     let checked = header(&script, interpreter).and_then(|h| {
         info.name = h.name;
@@ -290,13 +299,13 @@ fn syntax(path: &Path, script: &str, interpreter: &str) -> Result<(), String> {
 
 /// Every probe, with where each of yours runs.
 pub async fn list(state: &State) -> Result<Vec<ProbeInfo>> {
-    let (dir, store) = (state.paths.probes.clone(), state.store.clone());
+    let (paths, store) = (state.paths.clone(), state.store.clone());
     tokio::task::spawn_blocking(move || {
-        let mut list = catalogue(&dir);
+        let mut list = catalogue(&paths);
         let schedules = schedules(&store)?;
         for p in &mut list {
             p.schedule = schedules.get(&p.id).cloned().unwrap_or_default();
-            if p.source == ProbeSource::Yours {
+            if p.source != ProbeSource::BuiltIn {
                 p.last_round = LastRound::of(&store.readings(&p.id)?);
             }
         }
@@ -307,9 +316,9 @@ pub async fn list(state: &State) -> Result<Vec<ProbeInfo>> {
 
 /// One probe, with where it runs and its latest readings.
 pub async fn show(state: &State, id: &str) -> Result<Option<ProbeDetail>> {
-    let (dir, store, id) = (state.paths.probes.clone(), state.store.clone(), id.to_owned());
+    let (paths, store, id) = (state.paths.clone(), state.store.clone(), id.to_owned());
     tokio::task::spawn_blocking(move || {
-        let Some(mut probe) = detail(&dir, &id) else { return Ok(None) };
+        let Some(mut probe) = detail(&paths, &id) else { return Ok(None) };
         probe.info.schedule = schedules(&store)?.remove(&id).unwrap_or_default();
         probe.readings = store.readings(&id)?;
         Ok(Some(probe))
@@ -317,7 +326,7 @@ pub async fn show(state: &State, id: &str) -> Result<Option<ProbeDetail>> {
     .await?
 }
 
-/// Where and how often one of your probes runs, from now on.
+/// Where and how often one of your probes (or an extension's) runs, from now on.
 pub async fn set_schedule(state: &State, id: &str, schedule: ProbeSchedule) -> Result<()> {
     let probe = yours(state, id).await?;
     if let Some(every) = schedule.every_secs {
@@ -337,7 +346,7 @@ pub async fn set_schedule(state: &State, id: &str, schedule: ProbeSchedule) -> R
     .await?
 }
 
-/// A round of one of your probes, now: each of its hosts at once (a few at a
+/// A round of one of your probes (or an extension's), now: each of its hosts at once (a few at a
 /// time), its readings taking the place of the earlier ones. Never two rounds
 /// of one probe together.
 pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
@@ -360,11 +369,11 @@ pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
 /// timing set, it's on, it can run, and its last round was `every` ago (or it
 /// has never run). Answers each round's task without waiting for it.
 pub async fn tick(state: &Arc<State>, now: u64) -> Result<Vec<tokio::task::JoinHandle<()>>> {
-    let (dir, store) = (state.paths.probes.clone(), state.store.clone());
+    let (paths, store) = (state.paths.clone(), state.store.clone());
     let due = tokio::task::spawn_blocking(move || -> Result<Vec<(ProbeDetail, Vec<Host>)>> {
         let (schedules, hosts) = (schedules(&store)?, store.hosts()?);
         let mut due = Vec::new();
-        for probe in files(&dir) {
+        for probe in every(&paths).filter(|p| p.info.source != ProbeSource::BuiltIn) {
             let Some(schedule) = schedules.get(&probe.info.id).filter(|s| !s.off) else { continue };
             let targets: Vec<Host> = schedule.members(&hosts).into_iter().cloned().collect();
             if probe.info.problem.is_some() || targets.is_empty() {
@@ -443,10 +452,10 @@ pub async fn history(state: &State, id: &str, value: &str, since: u64) -> Result
     Ok(tokio::task::spawn_blocking(move || store.probe_history(&id, &value, since)).await??)
 }
 
-/// One of your probes (not a built-in), or why not.
+/// One of your probes or an extension's (not a built-in), or why not.
 async fn yours(state: &State, id: &str) -> Result<ProbeDetail> {
-    let (dir, wanted) = (state.paths.probes.clone(), id.to_owned());
-    let Some(probe) = tokio::task::spawn_blocking(move || detail(&dir, &wanted)).await? else {
+    let (paths, wanted) = (state.paths.clone(), id.to_owned());
+    let Some(probe) = tokio::task::spawn_blocking(move || detail(&paths, &wanted)).await? else {
         bail!("there's no probe called {id}: `yggdrasil probes` lists them");
     };
     if probe.info.source == ProbeSource::BuiltIn {
@@ -534,6 +543,12 @@ pub async fn save(state: &State, id: &str, text: &str, create: bool) -> Result<V
     if let Some(b) = BUILT_IN.iter().find(|b| b.info.id == id) {
         bail!("the {} is built in: it can be read, not changed", b.info.name.to_lowercase());
     }
+    if id.contains('/') {
+        let (paths, wanted) = (state.paths.clone(), id.to_owned());
+        if let Some(p) = tokio::task::spawn_blocking(move || detail(&paths, &wanted)).await? {
+            bail!("{} comes with the {} extension: change it in the extension, then add the extension again", p.info.name, p.info.extension.unwrap_or_default());
+        }
+    }
     ensure!(
         !id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') && !id.starts_with(['-', '_']),
         "a probe's name is lowercase letters, digits, - and _ (like disk-temp), not {id:?}"
@@ -576,7 +591,10 @@ pub async fn save(state: &State, id: &str, text: &str, create: bool) -> Result<V
 /// Deletes one of your probes, keeping its file as a hidden `.<file>.deleted`,
 /// and forgets where it ran, its readings and its history.
 pub async fn delete(state: &State, id: &str) -> Result<()> {
-    yours(state, id).await?;
+    let probe = yours(state, id).await?;
+    if let Some(extension) = probe.info.extension {
+        bail!("{} comes with the {extension} extension: it goes when the extension is removed", probe.info.name);
+    }
     let (dir, store, id) = (state.paths.probes.clone(), state.store.clone(), id.to_owned());
     tokio::task::spawn_blocking(move || -> Result<()> {
         for ext in ["sh", "py"] {

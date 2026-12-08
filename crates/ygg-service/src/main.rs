@@ -10,6 +10,7 @@
 mod abom;
 mod devices;
 mod events;
+mod extensions;
 mod fleet;
 mod health;
 mod hostkeys;

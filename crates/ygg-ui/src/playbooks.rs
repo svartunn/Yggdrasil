@@ -317,7 +317,14 @@ pub fn view(s: &State, k: &Kit) -> PageView {
         let Some(p) = shown(s, i) else { return rows::text(&kit, "") };
         match col {
             "title" => rows::text(&kit, p.title.clone().unwrap_or_else(|| name(p))),
-            _ => rows::muted(&kit, p.path.file_name().map_or_else(|| p.path.display().to_string(), |f| f.to_string_lossy().into_owned())),
+            _ => {
+                let file = p.path.file_name().map_or_else(|| p.path.display().to_string(), |f| f.to_string_lossy().into_owned());
+                // An extension's: read-only, and whose it is.
+                rows::muted(&kit, match &p.extension {
+                    Some(from) => format!("{file} ({from} extension)"),
+                    None => file,
+                })
+            }
         }
     })
     .on_select(|s: &mut State, id, _| {
@@ -441,7 +448,7 @@ fn probe_row(s: &State, k: &Kit, p: &ProbeInfo) -> El {
     if p.on_runs {
         about = about.child(text("Recorded on Runs, with its log.").font(k.ty.ui).color(theme::muted()).key(format!("probe-{}-runs", p.id)));
     }
-    if p.source == ProbeSource::Yours {
+    if p.source != ProbeSource::BuiltIn {
         let last = match p.last_round {
             Some(r) => format!("{} of {} answered, {} ago.", r.answered, crate::theme::count(r.of as usize, "host", "hosts"), short_duration(now_unix().saturating_sub(r.at))),
             None => "No rounds yet.".to_owned(),
@@ -483,7 +490,7 @@ fn probe_row(s: &State, k: &Kit, p: &ProbeInfo) -> El {
         }
         let mut actions = row().gap(8.0);
         // Check now: operators and admins, on a probe of theirs that can run.
-        if p.source == ProbeSource::Yours && p.problem.is_none() && s.can_operate() {
+        if p.source != ProbeSource::BuiltIn && p.problem.is_none() && s.can_operate() {
             let id = p.id.clone();
             let checking = s.probe_checking.as_deref() == Some(p.id.as_str());
             actions = actions.child(
@@ -756,11 +763,18 @@ fn timing(s: &State, p: &ProbeInfo) -> String {
                 SystemJob::Vulns => format!("Built in, with the vulnerability check. {when}."),
             }
         }
-        (ProbeSource::Yours, None) if p.schedule.hosts.is_empty() && p.schedule.groups.is_empty() => {
-            "Yours. No hosts yet, so it doesn't run: pick them on the Schedules page.".into()
-        }
-        (ProbeSource::Yours, None) => format!("Yours. {}", crate::schedules::probe_timing(p)),
         (ProbeSource::BuiltIn, None) => "Built in.".into(),
+        (_, None) => {
+            let whose = match &p.extension {
+                Some(name) => format!("From the {name} extension"),
+                None => "Yours".to_owned(),
+            };
+            if p.schedule.hosts.is_empty() && p.schedule.groups.is_empty() {
+                format!("{whose}. No hosts yet, so it doesn't run: pick them on the Schedules page.")
+            } else {
+                format!("{whose}. {}", crate::schedules::probe_timing(p))
+            }
+        }
     }
 }
 

@@ -7,7 +7,8 @@ is (the page: its name and address, this device and its role; both: the machine'
 name and system), the service
 (version, uptime, process, runs in progress, health interval, **build ID**), the
 database (size, schema, counts), Ansible (`ansible-core` and `ansible.posix`
-versions, checked every 10 minutes; inventory script; playbook folders) and a
+versions, checked every 10 minutes; inventory script; playbook folders), the
+extensions (each one loaded, or why not; the page only) and a
 permission check of the files Yggdrasil depends on, with the command to fix any
 that's wrong. A window whose data is stale, or built from different code than the
 service, says so instead of "All checks passed".
