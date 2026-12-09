@@ -48,7 +48,7 @@ Three locks, each enough on its own to stop a stranger:
 | Role | May | Requests |
 |---|---|---|
 | Viewer | See everything: hosts, health, runs (live too), Security, Docker, schedules, playbooks | reading only |
-| Operator | Also run the playbooks that are there, health checks, ABOM scans, the vulnerability check and schedules; cancel runs | + `StartRun` (playbooks), `HealthCheck`, `CancelRun`, `RunScheduleNow`, `AbomScan`, `VulnCheck` |
+| Operator | Also run the playbooks that are there (setting only each one's own variables: [Trust boundaries](trust-boundaries.md)), health checks, ABOM scans, the vulnerability check and schedules; cancel runs | + `StartRun` (playbooks), `HealthCheck`, `CancelRun`, `RunScheduleNow`, `AbomScan`, `VulnCheck` |
 | Admin | Also change hosts, groups, schedules, playbook text, settings, accepted risks and roles; remove devices; run ad-hoc commands; export the inventory | everything else a device may send |
 | (the server itself) | Anything, including the requests no device may send | the local socket |
 

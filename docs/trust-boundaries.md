@@ -73,8 +73,16 @@ a passphrase (the window's default for a new key) is no use copied without it.
   (Compose project names, folders, container names) are checked before they reach
   Ansible, and anything that looks like an Ansible template (`{`, `}`) is refused.
 - **Typed text is never a template.** A run form's text fields reach Ansible
-  marked unsafe, so `{{ }}` in them is passed on, never evaluated (the Extra
-  variables line goes as typed).
+  marked unsafe, so `{{ }}` in them is passed on, never evaluated (an admin's
+  Extra variables line goes as typed).
+- **Operators set only a playbook's own variables.** Ansible's extra variables
+  can run code on the server and the hosts (its connection settings, a
+  template), so a playbook run from an operator device is of a playbook the
+  Playbooks page lists, its `-e` is JSON naming only the playbook's form fields
+  and the variables its form documents (`vars_help`), every string in it goes
+  marked unsafe, and its limit can't read a file (`@`). Anything else is
+  refused. Admins and the server itself aren't limited (`runner.rs`,
+  `operator_terms`).
 - **Commands are argv, never a shell string** (except the scripts Yggdrasil
   itself sends over SSH: the read-only scans, and the ones that add or remove its
   own key line, which carry only key characters; and the bridge command sshd

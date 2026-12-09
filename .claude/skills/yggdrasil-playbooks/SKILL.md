@@ -140,6 +140,9 @@ Every variable a person would set when running it by hand gets a field or a
 
 - **Fields for what the playbook needs; `vars_help` for settings with
   defaults.** Put the default in the help text, in brackets: `(14)`.
+- **Every variable a run can set is in the form.** From an operator device the
+  service takes only the variables the form names (`fields` and `vars_help`),
+  so a button that sends one (the Docker page's `containers`) must document it.
 - **A fixed set of options is a `choice`**, never free text. Give each choice a
   `help` saying what it runs; the form shows it as "Runs: …".
 - **Fields only some options need get `show_if`.** Hidden fields are neither

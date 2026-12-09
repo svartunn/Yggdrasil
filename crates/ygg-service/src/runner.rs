@@ -21,7 +21,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 use ygg_core::health::now_unix;
-use ygg_core::run::{HostRecap, Outcome, RunEvent, RunId, RunKind, RunRecord, RunStatus};
+use ygg_core::run::{HostRecap, Outcome, RunEvent, RunId, RunKind, RunOptions, RunRecord, RunStatus};
 use ygg_ipc::StartRun;
 
 use crate::State;
@@ -114,15 +114,19 @@ pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u6
     validate(&req)?;
     let mut extension_settings = None;
     if let RunKind::Playbook { path } = &req.kind {
-        let (root, store, path) = (state.paths.extensions.clone(), state.store.clone(), path.clone());
+        let (root, store, playbook) = (state.paths.extensions.clone(), state.store.clone(), path.clone());
         let (access, settings) = tokio::task::spawn_blocking(move || -> Result<_> {
-            Ok((crate::extensions::run_access(&root, &path)?, crate::extensions::run_settings(&root, &store, &path)?))
+            Ok((crate::extensions::run_access(&root, &playbook)?, crate::extensions::run_settings(&root, &store, &playbook)?))
         })
         .await??;
         if !by.allows(access) {
             bail!(by.refusal(access));
         }
         extension_settings = settings;
+        if by.operator() {
+            let listed = crate::server::listed_playbooks(state).await?;
+            operator_terms(&listed, path, &mut req.options)?;
+        }
     }
     let started_by = by.device().map(str::to_owned);
     // The record keeps what was asked for; Ansible gets names turned into IPs,
@@ -195,6 +199,61 @@ pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u6
     state.runner.live.lock().unwrap().insert(id, live.clone());
     tokio::spawn(drive(state.clone(), live, child, record, Parser::new(redact)));
     Ok(id)
+}
+
+/// What an operator device may ask of a playbook run: one the Playbooks page
+/// lists, setting only the playbook's own variables (its form's fields and the
+/// variables its form documents), with every string in them passed marked
+/// unsafe so it's never read as a template, and a limit that doesn't read a
+/// file. Anything else in Ansible's extra variables (its connection settings,
+/// a template) would run code on this server and the hosts. The variables
+/// come back rewritten so.
+fn operator_terms(listed: &[ygg_ipc::PlaybookInfo], path: &Path, options: &mut RunOptions) -> Result<()> {
+    let real = path.canonicalize().ok();
+    let Some(info) = listed.iter().find(|p| real.is_some() && p.path.canonicalize().ok() == real) else {
+        bail!("{} isn't one of the playbooks here: an operator runs those the Playbooks page lists", path.display());
+    };
+    let name = info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let own: Vec<&str> = info.fields.iter().map(|f| f.name.as_str()).chain(info.vars_help.iter().map(|v| v.name.as_str())).collect();
+    let mut rewritten = Vec::new();
+    for e in &options.extra_vars {
+        let Ok(serde_json::Value::Object(vars)) = serde_json::from_str::<serde_json::Value>(e) else {
+            bail!("an operator gives a playbook's variables as JSON, like {{\"name\": \"value\"}}, not {e}");
+        };
+        let mut out = serde_json::Map::new();
+        for (key, value) in vars {
+            if !own.contains(&key.as_str()) {
+                let can = if own.is_empty() { "it has none".to_owned() } else { format!("its own are {}", own.join(", ")) };
+                bail!("{key} isn't one of {name}'s variables, and an operator sets only those: {can}");
+            }
+            out.insert(key, unsafe_strings(value)?);
+        }
+        rewritten.push(serde_json::Value::Object(out).to_string());
+    }
+    if options.limit.as_deref().is_some_and(|l| l.contains('@')) {
+        bail!("an operator's limit can't read a file (@): name the hosts or groups");
+    }
+    options.extra_vars = rewritten;
+    Ok(())
+}
+
+/// A value with every string in it marked unsafe for Ansible
+/// (`{"__ansible_unsafe": "…"}`), so none is ever read as a template. One
+/// already marked stays as it is.
+fn unsafe_strings(value: serde_json::Value) -> Result<serde_json::Value> {
+    use serde_json::Value;
+    Ok(match value {
+        Value::String(s) => serde_json::json!({ "__ansible_unsafe": s }),
+        Value::Array(items) => Value::Array(items.into_iter().map(unsafe_strings).collect::<Result<_>>()?),
+        Value::Object(map) if map.len() == 1 && map.get("__ansible_unsafe").is_some_and(Value::is_string) => Value::Object(map),
+        Value::Object(map) => {
+            if let Some(key) = map.keys().find(|k| k.starts_with("__ansible")) {
+                bail!("{key} is Ansible's own: a value is text, numbers, lists and objects");
+            }
+            Value::Object(map.into_iter().map(|(k, v)| Ok((k, unsafe_strings(v)?))).collect::<Result<_>>()?)
+        }
+        other => other,
+    })
 }
 
 /// A run on the whole inventory (no limit, `all` or `*`) leaves out the hosts
@@ -528,5 +587,77 @@ async fn stop_group(pid: u32, live: Arc<Live>) {
         }
         let _ = kill_process_group(pgid, signal);
         tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ygg_ipc::{PlaybookField, PlaybookInfo, VarHelp};
+
+    #[test]
+    fn an_operator_sets_only_a_playbooks_own_variables_and_never_a_template() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("say.yaml");
+        std::fs::write(&path, "- hosts: all\n").unwrap();
+        let field = PlaybookField { name: "message".into(), label: "Message".into(), help: String::new(), kind: String::new(), required: false, choices: vec![], show_if: None };
+        let listed = [PlaybookInfo {
+            path: path.clone(),
+            title: None,
+            fields: vec![field],
+            asks_password: false,
+            vars_help: vec![VarHelp { name: "targets".into(), help: String::new() }],
+            builtin: false,
+            extension: None,
+        }];
+        let terms = |vars: &[&str], limit: Option<&str>| {
+            let mut options = RunOptions { limit: limit.map(str::to_owned), extra_vars: vars.iter().map(|v| (*v).to_owned()).collect(), ..Default::default() };
+            operator_terms(&listed, &path, &mut options).map(|()| options.extra_vars).map_err(|e| e.to_string())
+        };
+
+        // Its form's fields and documented variables, every string in them marked unsafe, once.
+        assert_eq!(
+            terms(&[r#"{"message": "hi {{ x }}", "targets": ["a", {"b": "c"}, 3]}"#, r#"{"message": {"__ansible_unsafe": "kept"}}"#], Some("192.0.2.10")),
+            Ok(vec![
+                r#"{"message":{"__ansible_unsafe":"hi {{ x }}"},"targets":[{"__ansible_unsafe":"a"},{"b":{"__ansible_unsafe":"c"}},3]}"#.to_owned(),
+                r#"{"message":{"__ansible_unsafe":"kept"}}"#.to_owned(),
+            ])
+        );
+        // Anything else is refused, saying what it may set.
+        let why = terms(&[r#"{"ansible_ssh_common_args": "-o ProxyCommand=id"}"#], None).unwrap_err();
+        assert!(why.contains("ansible_ssh_common_args isn't one of say.yaml's variables") && why.ends_with("message, targets"), "{why}");
+        assert!(terms(&["message=hi"], None).unwrap_err().contains("as JSON"));
+        assert!(terms(&["@/etc/passwd"], None).unwrap_err().contains("as JSON"));
+        assert!(terms(&[r#"{"message": {"__ansible_vault": "x"}}"#], None).unwrap_err().contains("__ansible_vault"));
+        assert!(terms(&[], Some("@/etc/passwd")).unwrap_err().contains("can't read a file"));
+
+        // Only a playbook the Playbooks page lists.
+        let elsewhere = tmp.path().join("other.yaml");
+        std::fs::write(&elsewhere, "- hosts: all\n").unwrap();
+        let why = operator_terms(&listed, &elsewhere, &mut RunOptions::default()).unwrap_err().to_string();
+        assert!(why.contains("isn't one of the playbooks here"), "{why}");
+    }
+
+    /// The Docker page's buttons (an operator's) send only what the Docker
+    /// playbook's form names or documents.
+    #[test]
+    fn the_docker_pages_actions_are_an_operators() {
+        use ygg_core::docker::{Action, ComposeProject, Target, extra_vars};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        let listed = crate::playbooks::find(std::slice::from_ref(&dir));
+        let path = dir.join("docker-container-functions.yaml");
+        let arr = ComposeProject { name: "arr".into(), working_dir: "/srv/arr".into(), config_files: vec!["/srv/arr/compose.yml".into()], last_seen: 0 };
+        let (names, services) = (vec!["sonarr".to_owned(), "radarr".to_owned()], vec![(arr.clone(), vec!["sonarr".to_owned()])]);
+        for (action, target) in [
+            (Action::PullUp, Target::Project(&arr)),
+            (Action::Update, Target::Services(&services)),
+            (Action::Restart, Target::Container("plex")),
+            (Action::Stop, Target::Containers(&names)),
+            (Action::PruneImages, Target::Host),
+        ] {
+            let vars = extra_vars(action, &target).unwrap();
+            let mut options = RunOptions { limit: Some("192.0.2.10".into()), extra_vars: vec![vars.clone()], ..Default::default() };
+            assert!(operator_terms(&listed, &path, &mut options).is_ok(), "{vars}");
+        }
     }
 }

@@ -31,6 +31,12 @@ pub enum Peer {
 }
 
 impl Peer {
+    /// A device that may run playbooks but isn't an admin's: it sets only a
+    /// playbook's own variables.
+    pub(crate) fn operator(&self) -> bool {
+        matches!(self, Peer::Device { role, .. } if *role < Role::Admin)
+    }
+
     pub(crate) fn allows(&self, access: Access) -> bool {
         match self {
             Peer::Local => true,
@@ -417,21 +423,7 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                 Response::Runs(blocking(state, move |s| Ok(s.runs(limit.clamp(1, 1000))?)).await?)
             }
             Request::Run { id } => Response::Run(blocking(state, move |s| Ok(s.run(id)?)).await?),
-            Request::Playbooks => {
-                let dirs = playbooks::all(&playbook_dirs(state).await?);
-                let extensions = state.paths.extensions.clone();
-                Response::Playbooks(
-                    tokio::task::spawn_blocking(move || {
-                        let mut found = playbooks::find(&dirs);
-                        for p in &mut found {
-                            p.builtin = playbooks::is_builtin(&p.path);
-                        }
-                        found.extend(crate::extensions::playbooks(&extensions));
-                        found
-                    })
-                    .await?,
-                )
-            }
+            Request::Playbooks => Response::Playbooks(listed_playbooks(state).await?),
             Request::Probes => Response::Probes(crate::probes::list(state).await?),
             Request::Probe { id } => Response::Probe(crate::probes::show(state, &id).await?.map(Box::new)),
             Request::CheckProbe { id } => Response::Readings(crate::probes::check(state, &id).await?),
@@ -809,6 +801,22 @@ async fn from_extension(state: &Arc<State>, path: &Path, what: &'static str) -> 
 /// Your playbook folders (Yggdrasil's own aren't among them: `playbooks::all` adds those).
 async fn playbook_dirs(state: &Arc<State>) -> Result<Vec<PathBuf>> {
     blocking(state, |s| Ok(playbooks::own(s.setting(playbooks::DIRS_SETTING)?))).await
+}
+
+/// The playbooks the Playbooks page lists: the playbook folders' and the
+/// loaded extensions'.
+pub(crate) async fn listed_playbooks(state: &Arc<State>) -> Result<Vec<ygg_ipc::PlaybookInfo>> {
+    let dirs = playbooks::all(&playbook_dirs(state).await?);
+    let extensions = state.paths.extensions.clone();
+    Ok(tokio::task::spawn_blocking(move || {
+        let mut found = playbooks::find(&dirs);
+        for p in &mut found {
+            p.builtin = playbooks::is_builtin(&p.path);
+        }
+        found.extend(crate::extensions::playbooks(&extensions));
+        found
+    })
+    .await?)
 }
 
 /// Replaces a host's details. The IP is the identity, so it must already exist;
@@ -1521,6 +1529,34 @@ mod tests {
         assert!(refused(c.ask(start(playbooks.join("say.yaml"))).await).contains("isn't a playbook of an extension that loads"));
         assert!(matches!(c.ask(Request::RemoveExtension { id: "game".into() }).await, Some(Response::Done)));
         assert!(refused(c.ask(start(root.join(".game.removed/playbooks/say.yaml"))).await).contains("isn't a playbook of an extension that loads"));
+    }
+
+    #[tokio::test]
+    async fn an_operator_runs_only_listed_playbooks_with_their_own_variables() {
+        use ygg_core::run::{RunKind, RunOptions};
+        use ygg_ipc::StartRun;
+        let (tmp, socket, state) = service().await;
+        state.store.put_host(&Host::new("192.0.2.10".parse().unwrap())).unwrap();
+        let src = tmp.path().join("incoming/game");
+        extension_folder(&src, "game", "");
+        let mut c = Conn::open(&socket).await;
+        assert_eq!(checked(c.ask(Request::AddExtension { folder: src.clone() }).await).1, Vec::<String>::new());
+        let say = state.paths.extensions.join("game/playbooks/say.yaml");
+        let start = |path: &Path, limit: &str, vars: &[&str]| {
+            let options = RunOptions { limit: Some(limit.into()), extra_vars: vars.iter().map(|v| (*v).to_owned()).collect(), ..Default::default() };
+            Request::StartRun(StartRun { kind: RunKind::Playbook { path: path.to_path_buf() }, options, ssh_password: None, become_password: None, retry_of: None })
+        };
+        let (mut operator, _) = Conn::device(&socket, OPERATOR_KEY).await;
+
+        // Ansible's own settings, or a template, would run anything on this server.
+        let why = refused(operator.ask(start(&say, "192.0.2.10", &[r#"{"ansible_ssh_common_args": "-o ProxyCommand=id"}"#])).await);
+        assert!(why.contains("isn't one of say.yaml's variables, and an operator sets only those: it has none"), "{why}");
+        assert!(refused(operator.ask(start(&say, "192.0.2.10", &["x={{ lookup('pipe', 'id') }}"])).await).contains("as JSON"));
+        assert!(refused(operator.ask(start(&say, "@/etc/passwd", &[])).await).contains("can't read a file"));
+        // Nor any file that isn't one of the playbooks here.
+        let why = refused(operator.ask(start(&src.join("playbooks/say.yaml"), "192.0.2.10", &[])).await);
+        assert!(why.contains("isn't one of the playbooks here"), "{why}");
+        assert!(state.store.runs(10).unwrap().is_empty(), "nothing started");
     }
 
     #[tokio::test]

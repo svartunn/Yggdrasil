@@ -28,7 +28,7 @@ asked for. Outside a terminal nothing is asked.
 | `yggdrasil health [check [ip] \| show <ip>]` | `Health`, `HealthCheck` |
 | `yggdrasil health probe` | none (prints the probe command) |
 | `yggdrasil health report <ip>` | `HealthReport` (JSON on stdin) |
-| `yggdrasil run <playbook> [-l -e -t -C -D -b -k -K -v]` | `StartRun`, `FollowRun` (+ password retry) |
+| `yggdrasil run <playbook> [-l -e -t -C -D -b -k -K -v]` | `StartRun`, `FollowRun` (+ password retry). From an operator device, `-e` is JSON naming only the playbook's own variables (`-e '{"message": "hi"}'`) |
 | `yggdrasil adhoc <pattern> -m <module> [-a …]` | `StartRun` (ad-hoc), `FollowRun` |
 | `yggdrasil runs [show\|log\|cancel\|retry <id>]` | `Runs`, `FollowRun`, `CancelRun`; `retry`: `Run`, then `StartRun` with the same settings on the hosts that failed or were unreachable |
 | `yggdrasil playbook list \| dirs [add\|rm]` | `Playbooks`, `PlaybookDirs`, `SetPlaybookDirs` |

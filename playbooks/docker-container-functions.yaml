@@ -83,6 +83,8 @@
           help: 'Its compose files, as JSON: {"compose_files": ["/srv/app/compose.yml"]}'
         - name: compose_updates
           help: 'For update, services in several projects at once, as JSON: {"compose_updates": [{"project": "arr", "dir": "/srv/arr", "files": ["/srv/arr/compose.yml"], "services": ["sonarr"]}]}'
+        - name: containers
+          help: 'For start, stop and restart, several containers as a list: {"containers": ["sonarr", "radarr"]}'
 
     compose_actions: [up, down, pull-up, rebuild, update]
     container_actions: [start, stop, restart]
