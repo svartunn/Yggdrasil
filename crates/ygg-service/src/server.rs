@@ -1635,8 +1635,9 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/minecraft")
     }
 
-    /// What a server of 1.20.3 or newer answers to `tick query`.
-    const TICK_QUERY: &str = "The game is running normally\nTarget tick rate: 20.0 per second.\nAverage time per tick: 1.4ms (Target: 50.0ms)\nPercentiles: P50: 1.2ms P95: 2.6ms P99: 4.1ms, sample: 100";
+    /// What a vanilla server answers to `tick query` (1.20.3 and newer), as
+    /// one checked over RCON did: its messages run together.
+    const TICK_QUERY: &str = "The game is running normallyTarget tick rate: 20.0 per second.\nAverage time per tick: 1.4ms (Target: 50.0ms)Percentiles: P50: 1.2ms P95: 2.6ms P99: 4.1ms. Sample: 100";
 
     /// A stand-in for a Minecraft server's RCON on 127.0.0.1, answering as
     /// vanilla does: it logs in with `password`, answers `list` and `tick query`
