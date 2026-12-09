@@ -112,7 +112,7 @@ impl Live {
 /// and gets the extension's settings.
 pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u64>, by: &Peer) -> Result<RunId> {
     validate(&req)?;
-    let mut extension_settings = None;
+    let (mut extension_settings, mut operator_vars) = (None, None);
     if let RunKind::Playbook { path } = &req.kind {
         let (root, store, playbook) = (state.paths.extensions.clone(), state.store.clone(), path.clone());
         let (access, settings) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -125,13 +125,17 @@ pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u6
         extension_settings = settings;
         if by.operator() {
             let listed = crate::server::listed_playbooks(state).await?;
-            operator_terms(&listed, path, &mut req.options)?;
+            operator_vars = Some(operator_terms(&listed, path, &req.options)?);
         }
     }
     let started_by = by.device().map(str::to_owned);
     // The record keeps what was asked for; Ansible gets names turned into IPs,
-    // and an extension's settings first, so the run's own -e can override one.
+    // an operator's variables marked unsafe, and an extension's settings
+    // first, so the run's own -e can override one.
     let (asked_kind, asked_options) = (req.kind.clone(), req.options.clone());
+    if let Some(vars) = operator_vars {
+        req.options.extra_vars = vars;
+    }
     if let Some(vars) = extension_settings {
         req.options.extra_vars.insert(0, vars);
     }
@@ -206,9 +210,9 @@ pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u6
 /// variables its form documents), with every string in them passed marked
 /// unsafe so it's never read as a template, and a limit that doesn't read a
 /// file. Anything else in Ansible's extra variables (its connection settings,
-/// a template) would run code on this server and the hosts. The variables
-/// come back rewritten so.
-fn operator_terms(listed: &[ygg_ipc::PlaybookInfo], path: &Path, options: &mut RunOptions) -> Result<()> {
+/// a template) would run code on this server and the hosts. Answers the
+/// variables rewritten so, for Ansible.
+fn operator_terms(listed: &[ygg_ipc::PlaybookInfo], path: &Path, options: &RunOptions) -> Result<Vec<String>> {
     let real = path.canonicalize().ok();
     let Some(info) = listed.iter().find(|p| real.is_some() && p.path.canonicalize().ok() == real) else {
         bail!("{} isn't one of the playbooks here: an operator runs those the Playbooks page lists", path.display());
@@ -233,8 +237,7 @@ fn operator_terms(listed: &[ygg_ipc::PlaybookInfo], path: &Path, options: &mut R
     if options.limit.as_deref().is_some_and(|l| l.contains('@')) {
         bail!("an operator's limit can't read a file (@): name the hosts or groups");
     }
-    options.extra_vars = rewritten;
-    Ok(())
+    Ok(rewritten)
 }
 
 /// A value with every string in it marked unsafe for Ansible
@@ -611,8 +614,8 @@ mod tests {
             extension: None,
         }];
         let terms = |vars: &[&str], limit: Option<&str>| {
-            let mut options = RunOptions { limit: limit.map(str::to_owned), extra_vars: vars.iter().map(|v| (*v).to_owned()).collect(), ..Default::default() };
-            operator_terms(&listed, &path, &mut options).map(|()| options.extra_vars).map_err(|e| e.to_string())
+            let options = RunOptions { limit: limit.map(str::to_owned), extra_vars: vars.iter().map(|v| (*v).to_owned()).collect(), ..Default::default() };
+            operator_terms(&listed, &path, &options).map_err(|e| e.to_string())
         };
 
         // Its form's fields and documented variables, every string in them marked unsafe, once.
@@ -634,7 +637,7 @@ mod tests {
         // Only a playbook the Playbooks page lists.
         let elsewhere = tmp.path().join("other.yaml");
         std::fs::write(&elsewhere, "- hosts: all\n").unwrap();
-        let why = operator_terms(&listed, &elsewhere, &mut RunOptions::default()).unwrap_err().to_string();
+        let why = operator_terms(&listed, &elsewhere, &RunOptions::default()).unwrap_err().to_string();
         assert!(why.contains("isn't one of the playbooks here"), "{why}");
     }
 
@@ -656,8 +659,8 @@ mod tests {
             (Action::PruneImages, Target::Host),
         ] {
             let vars = extra_vars(action, &target).unwrap();
-            let mut options = RunOptions { limit: Some("192.0.2.10".into()), extra_vars: vec![vars.clone()], ..Default::default() };
-            assert!(operator_terms(&listed, &path, &mut options).is_ok(), "{vars}");
+            let options = RunOptions { limit: Some("192.0.2.10".into()), extra_vars: vec![vars.clone()], ..Default::default() };
+            assert!(operator_terms(&listed, &path, &options).is_ok(), "{vars}");
         }
     }
 }
