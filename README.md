@@ -105,6 +105,7 @@ installed and a Podman container of your Fedora release if not.
 | `crates/ygg-ui` | The window |
 | `crates/ygg-core`, `ygg-ipc`, `ygg-store`, `ygg-inventory`, `ygg-secrets` | Shared types, the protocol and SSH transport, the database, inventory files, secrets |
 | `playbooks/` | The playbooks that ship with Yggdrasil |
+| `examples/extensions/` | Example extensions, not packaged: Minecraft |
 | `contrib/` | RPM packaging and the desktop entry |
 | `docs/` | Documentation |
 

@@ -12,6 +12,11 @@ playbooks run like your own, with Yggdrasil's login on your hosts, so adding an
 extension means trusting it as you would a playbook. Every window shows the
 extensions the server has: devices install nothing.
 
+The repository has a complete one, not packaged:
+[`examples/extensions/minecraft`](../../examples/extensions/minecraft/README.md),
+which reads a Minecraft Java server's players and tick time over RCON on the
+game host itself.
+
 ## The folder
 
 ```text

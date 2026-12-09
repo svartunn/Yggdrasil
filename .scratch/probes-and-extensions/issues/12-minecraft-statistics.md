@@ -10,10 +10,14 @@ Part of the probes and extensions spec (`../spec.md`).
 
 **Blocked by:** 10 (Tables and charts on extension pages)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `yggdrasil-admin extensions check` passes on the extension's folder.
-- [ ] Tests run the scripts for real against a fake RCON server (seam 3): login with the password from a test `server.properties`, `list`, `/tick query`, the broadcast flag, and "not answering" when nothing listens.
-- [ ] Nothing in the extension names anyone's hosts, users or folders; suggestions come from what Yggdrasil finds.
-- [ ] Yggdrasil never writes to the game server's files.
+- [x] `yggdrasil-admin extensions check` passes on the extension's folder.
+- [x] Tests run the scripts for real against a fake RCON server (seam 3): login with the password from a test `server.properties`, `list`, `/tick query`, the broadcast flag, and "not answering" when nothing listens.
+- [x] Nothing in the extension names anyone's hosts, users or folders; suggestions come from what Yggdrasil finds.
+- [x] Yggdrasil never writes to the game server's files.
 - [ ] Checked on the owner's Minecraft server only with their permission.
+
+## Comments
+
+- 2026-12-08: Done on branch `probes-and-extensions`, in `examples/extensions/minecraft/` (not packaged; its README says what the game host needs). `probes/players.py` (every 5 minutes) reads `server.properties` as Java does (escapes, continued lines), logs in to RCON on 127.0.0.1 (or `server-ip` when it's set) and prints `online`, `max`, `names`, `mspt` (null without `tick query`) and `broadcast`; while the server is stopped its reading fails with "not answering on port N". The RCON client sends one packet at a time, as vanilla needs, and puts a long answer's 4096-byte pieces together (a request the server doesn't know marks the end). `probes/find-server.py` (settings-only) finds Java processes whose working folder holds a `server.properties`, skipping ones in containers, and prints the first one's `folder`, `rcon` and `port`. The names follow the docs' example (`players.online`, `find-server.folder`). Seam 3 is two service tests that add the real folder (the check passes), set its settings and run both probes through the local stand-in against a fake vanilla RCON: login with a Java-escaped password, `list` (today's and the old format, colour codes, 400 players in pieces), `tick query`, broadcast on and off, a refused password, "not answering", RCON off, and the folder left as it was; the fake hangs up on a client that sends two packets at once, as vanilla does. `yggdrasil extensions check` and `add` were also run on a throwaway local service. Not done yet: the check on the owner's server, which waits for their permission.

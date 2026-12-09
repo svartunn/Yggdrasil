@@ -1630,6 +1630,194 @@ mod tests {
         assert!(matches!(viewer.ask(Request::ExtensionPage { id: "game".into() }).await, Some(Response::ExtensionPage(Some(_)))), "every role sees the page");
     }
 
+    /// The Minecraft extension in the repository.
+    fn minecraft() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/minecraft")
+    }
+
+    /// What a server of 1.20.3 or newer answers to `tick query`.
+    const TICK_QUERY: &str = "The game is running normally\nTarget tick rate: 20.0 per second.\nAverage time per tick: 1.4ms (Target: 50.0ms)\nPercentiles: P50: 1.2ms P95: 2.6ms P99: 4.1ms, sample: 100";
+
+    /// A stand-in for a Minecraft server's RCON on 127.0.0.1, answering as
+    /// vanilla does: it logs in with `password`, answers `list` and `tick query`
+    /// (unknown to an older server: `tick: None`), sends a long answer in pieces
+    /// of 4096 bytes, and answers a type it doesn't know with "Unknown request".
+    /// Like vanilla, it hangs up on a client that sends two packets at once. It
+    /// keeps the commands it was sent.
+    struct FakeRcon {
+        port: u16,
+        commands: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl FakeRcon {
+        fn start(password: &str, list: &str, tick: Option<&str>) -> FakeRcon {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (password, list, tick, kept) = (password.to_owned(), list.to_owned(), tick.map(str::to_owned), commands.clone());
+            std::thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    let _ = rcon_session(conn, &password, &list, tick.as_deref(), &kept);
+                }
+            });
+            FakeRcon { port, commands }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    fn rcon_session(mut conn: std::net::TcpStream, password: &str, list: &str, tick: Option<&str>, kept: &std::sync::Mutex<Vec<String>>) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        fn send(conn: &mut std::net::TcpStream, id: i32, kind: i32, body: &[u8]) -> std::io::Result<()> {
+            let mut packet = i32::try_from(body.len() + 10).unwrap().to_le_bytes().to_vec();
+            packet.extend(id.to_le_bytes());
+            packet.extend(kind.to_le_bytes());
+            packet.extend(body);
+            packet.extend([0, 0]);
+            conn.write_all(&packet)
+        }
+        let mut logged_in = false;
+        loop {
+            let mut size = [0; 4];
+            conn.read_exact(&mut size)?;
+            let mut data = vec![0; usize::try_from(i32::from_le_bytes(size)).unwrap()];
+            conn.read_exact(&mut data)?;
+            // A second packet sent with it would arrive within moments.
+            conn.set_read_timeout(Some(std::time::Duration::from_millis(20)))?;
+            let two_at_once = conn.peek(&mut [0]).is_ok_and(|n| n > 0);
+            conn.set_read_timeout(None)?;
+            if two_at_once {
+                kept.lock().unwrap().push("(two packets at once)".into());
+                return Ok(());
+            }
+            let id = i32::from_le_bytes(data[..4].try_into().unwrap());
+            let kind = i32::from_le_bytes(data[4..8].try_into().unwrap());
+            let body = String::from_utf8_lossy(&data[8..]).trim_end_matches('\0').to_owned();
+            match kind {
+                3 => {
+                    logged_in = body == password;
+                    send(&mut conn, if logged_in { id } else { -1 }, 2, b"")?;
+                }
+                2 if !logged_in => send(&mut conn, -1, 2, b"")?,
+                2 => {
+                    kept.lock().unwrap().push(body.clone());
+                    let answer = match (body.as_str(), tick) {
+                        ("list", _) => list.to_owned(),
+                        ("tick query", Some(tick)) => tick.to_owned(),
+                        _ => format!("Unknown or incomplete command, see below for error{body}<--[HERE]"),
+                    };
+                    let mut pieces: Vec<&[u8]> = answer.as_bytes().chunks(4096).collect();
+                    if pieces.is_empty() {
+                        pieces.push(b"");
+                    }
+                    for piece in pieces {
+                        send(&mut conn, id, 0, piece)?;
+                    }
+                }
+                other => send(&mut conn, id, 0, format!("Unknown request {other:x}").as_bytes())?,
+            }
+        }
+    }
+
+    /// The Minecraft extension's players probe, read now on its host: its values, or why not.
+    async fn minecraft_players(c: &mut Conn) -> Result<serde_json::Value, String> {
+        let got = readings(c.ask(Request::CheckProbe { id: "minecraft/players".into() }).await);
+        assert_eq!(got.len(), 1, "one host");
+        match (&got[0].values, &got[0].error) {
+            (Some(values), None) => Ok(serde_json::Value::Object(values.clone())),
+            (_, error) => Err(error.clone().unwrap_or_default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_minecraft_extension_reads_players_and_tick_time_over_rcon() {
+        let (tmp, socket, state) = service().await;
+        let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        state.store.put_host(&Host::new(ip)).unwrap();
+        let mut c = Conn::open(&socket).await;
+        assert_eq!(checked(c.ask(Request::AddExtension { folder: minecraft() }).await), (Some("minecraft".into()), vec![]), "it passes the checks");
+
+        // The server's folder, with the password escaped as Java writes it.
+        let server = tmp.path().join("server");
+        std::fs::create_dir_all(&server).unwrap();
+        let password = "pa:ss=word!";
+        let write = |port: u16, extra: &str| {
+            let text = format!("#Minecraft server properties\nenable-rcon=true\nrcon.port={port}\nrcon.password=pa\\:ss\\=word\\!\n{extra}");
+            std::fs::write(server.join("server.properties"), &text).unwrap();
+            text
+        };
+        let settings = ygg_core::extension::ExtensionSettings {
+            hosts: [ip].into(),
+            values: [("server_folder".to_owned(), server.display().to_string())].into(),
+            ..Default::default()
+        };
+        assert!(matches!(c.ask(Request::SetExtensionSettings { id: "minecraft".into(), settings }).await, Some(Response::Done)));
+
+        // A server of today, with ops seeing RCON commands in chat (the default).
+        let rcon = FakeRcon::start(password, "There are 2 of a max of 20 players online: Alex, Sam", Some(TICK_QUERY));
+        write(rcon.port, "");
+        let today = serde_json::json!({"online": 2, "max": 20, "names": ["Alex", "Sam"], "mspt": 1.4, "broadcast": true});
+        assert_eq!(minecraft_players(&mut c).await, Ok(today));
+        assert_eq!(rcon.commands(), ["list", "tick query"], "it only reads");
+
+        // An older server, without tick query, colouring its answer; broadcasting off.
+        let rcon = FakeRcon::start(password, "There are 1/20 players online:\n\u{a7}aAlex\u{a7}r", None);
+        write(rcon.port, "broadcast-rcon-to-ops=false\n");
+        let older = serde_json::json!({"online": 1, "max": 20, "names": ["Alex"], "mspt": null, "broadcast": false});
+        assert_eq!(minecraft_players(&mut c).await, Ok(older));
+
+        // A long list comes in pieces, asked for one packet at a time.
+        let names: Vec<String> = (1..=400).map(|i| format!("player{i:03}")).collect();
+        let rcon = FakeRcon::start(password, &format!("There are 400 of a max of 500 players online: {}", names.join(", ")), Some(TICK_QUERY));
+        write(rcon.port, "");
+        let many = minecraft_players(&mut c).await.unwrap();
+        assert_eq!((&many["online"], &many["names"]), (&serde_json::json!(400), &serde_json::json!(names)));
+        assert_eq!(rcon.commands(), ["list", "tick query"]);
+
+        // Why it can't: the wrong password, a stopped server, RCON off.
+        let rcon = FakeRcon::start("another password", "", None);
+        write(rcon.port, "");
+        assert!(minecraft_players(&mut c).await.is_err_and(|e| e.contains("refused the password")));
+        let stopped = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        write(stopped, "");
+        let why = minecraft_players(&mut c).await.unwrap_err();
+        assert!(why.ends_with(&format!("not answering on port {stopped}")), "{why}");
+        let last = write(stopped, "enable-rcon=false\n");
+        assert!(minecraft_players(&mut c).await.is_err_and(|e| e.contains("enable-rcon=true")));
+
+        // It never wrote to the server's folder.
+        let files: Vec<_> = std::fs::read_dir(&server).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(files, ["server.properties"]);
+        assert_eq!(std::fs::read_to_string(server.join("server.properties")).unwrap(), last);
+    }
+
+    #[tokio::test]
+    async fn the_minecraft_extension_suggests_the_running_servers_folder() {
+        use std::os::unix::process::CommandExt;
+        let (tmp, socket, state) = service().await;
+        let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        state.store.put_host(&Host::new(ip)).unwrap();
+        let mut c = Conn::open(&socket).await;
+        assert_eq!(checked(c.ask(Request::AddExtension { folder: minecraft() }).await).1, Vec::<String>::new());
+        let server = tmp.path().join("server");
+        std::fs::create_dir_all(&server).unwrap();
+        std::fs::write(server.join("server.properties"), "enable-rcon=true\nrcon.port=25599\n").unwrap();
+
+        // A Java process running in it, as the server does.
+        let mut java = std::process::Command::new("sleep").arg("30").arg0("java").current_dir(&server).spawn().unwrap();
+        let asked = c.ask(Request::ExtensionSuggestions { id: "minecraft".into(), hosts: vec![ip] }).await;
+        java.kill().unwrap();
+        java.wait().unwrap();
+        let Some(Response::ExtensionSuggestions(s)) = asked else { panic!("no suggestions") };
+        let folder = server.canonicalize().unwrap().display().to_string();
+        assert_eq!(s.values, [ygg_ipc::ValueSuggestion { setting: "server_folder".into(), ip, value: folder.clone() }]);
+        let found = state.store.readings("minecraft/find-server").unwrap();
+        let values = found[0].values.as_ref().map(|v| serde_json::Value::Object(v.clone()));
+        assert_eq!(values, Some(serde_json::json!({"folder": folder, "rcon": true, "port": 25599})));
+    }
+
     #[tokio::test]
     async fn how_often_a_probe_runs_is_checked() {
         let (_tmp, socket, state) = service().await;

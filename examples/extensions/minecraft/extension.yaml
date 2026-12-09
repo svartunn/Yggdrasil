@@ -1,0 +1,24 @@
+# Who's playing on a Minecraft Java server and how it's keeping up, read over
+# RCON on the game host itself. An example, not packaged: see README.md.
+yggdrasil_extension: 1
+id: minecraft
+name: Minecraft
+version: 0.1.0
+author: Yggdrasil
+about: Who's playing on a Minecraft Java server and how it's keeping up, read over RCON on the game host itself.
+icon: icon.svg
+hosts:
+  listening: [25575]            # RCON's default port
+settings:
+  - name: server_folder
+    label: Server folder
+    help: "The folder the server runs in, with its server.properties. Each reading takes the RCON port and password from there, on the host; Yggdrasil stores neither."
+    required: true
+    suggest: find-server.folder
+page:
+  - notice: { when: players.broadcast, text: "Ops see Yggdrasil's commands in their game chat: broadcast-rcon-to-ops is on in server.properties." }
+  - tiles:
+      - { label: Players online, value: players.online, of: players.max }
+      - { label: Milliseconds per tick, value: players.mspt }
+  - table: { label: Who's online, rows: players.names }
+  - chart: { label: Players online, value: players.online, days: 7 }
