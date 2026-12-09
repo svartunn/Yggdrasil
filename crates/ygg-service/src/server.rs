@@ -1866,16 +1866,128 @@ mod tests {
         let found = state.store.readings("minecraft/find-server").unwrap();
         let values = found[0].values.as_ref().map(|v| serde_json::Value::Object(v.clone()));
         assert_eq!(values, Some(serde_json::json!({"folder": folder, "rcon": true, "port": 25599})));
+
+        // One a launcher renamed is found by its program.
+        let program = tmp.path().join("java");
+        std::fs::copy(["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).expect("sleep"), &program).unwrap();
+        let mut renamed = std::process::Command::new(&program).arg("30").arg0("minecraft-server").current_dir(&server).spawn().unwrap();
+        let asked = c.ask(Request::ExtensionSuggestions { id: "minecraft".into(), hosts: vec![ip] }).await;
+        renamed.kill().unwrap();
+        renamed.wait().unwrap();
+        let Some(Response::ExtensionSuggestions(s)) = asked else { panic!("no suggestions") };
+        assert_eq!(s.values, [ygg_ipc::ValueSuggestion { setting: "server_folder".into(), ip, value: folder }]);
     }
 
     #[test]
-    fn the_minecraft_probe_and_playbooks_share_one_rcon_client() {
-        let shared = |file: &str| {
+    fn the_minecraft_scripts_share_their_common_code() {
+        let part = |file: &str, start: &str, end: &str| {
             let text = std::fs::read_to_string(minecraft().join(file)).unwrap();
-            let (start, end) = (text.find("# ---- the RCON client:").expect("its start"), text.find("# ---- end of the RCON client ----").expect("its end"));
+            let (start, end) = (text.find(start).unwrap_or_else(|| panic!("{file}: {start}")), text.find(end).unwrap_or_else(|| panic!("{file}: {end}")));
             text[start..end].to_owned()
         };
-        assert_eq!(shared("probes/players.py"), shared("playbooks/files/rcon.py"), "change both, or neither");
+        let finding = |file: &str| part(file, "# ---- finding the server:", "# ---- end of finding the server ----");
+        let client = |file: &str| part(file, "# ---- the RCON client:", "# ---- end of the RCON client ----");
+        assert_eq!(finding("probes/find-server.py"), finding("probes/players.py"), "change all three, or none");
+        assert_eq!(finding("probes/players.py"), finding("playbooks/files/rcon.py"), "change all three, or none");
+        assert_eq!(client("probes/players.py"), client("playbooks/files/rcon.py"), "change both, or neither");
+    }
+
+    /// A stand-in for the RCON of a Minecraft server in a container: it
+    /// answers a few commands, keeps them in `commands`, and says it's
+    /// listening with a `ready` file, both in its folder.
+    const FAKE_RCON_PY: &str = r#"# A stand-in for a Minecraft server's RCON: answers a few commands, one connection at a time.
+import socket, struct, sys
+port, password = int(sys.argv[1]), sys.argv[2]
+answers = {
+    "list": "There are 1 of a max of 10 players online: Alex",
+    "tick query": "The game is running normallyTarget tick rate: 20.0 per second.\nAverage time per tick: 2.5ms (Target: 50.0ms)",
+    "say hello from the host": "",
+}
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", port))
+listener.listen()
+open("ready", "w").close()
+
+def exactly(conn, size):
+    data = b""
+    while len(data) < size:
+        more = conn.recv(size - len(data))
+        if not more:
+            raise EOFError
+        data += more
+    return data
+
+def send(conn, ident, kind, body):
+    data = struct.pack("<ii", ident, kind) + body.encode() + b"\0\0"
+    conn.sendall(struct.pack("<i", len(data)) + data)
+
+while True:
+    conn, _ = listener.accept()
+    authed = False
+    try:
+        while True:
+            (size,) = struct.unpack("<i", exactly(conn, 4))
+            data = exactly(conn, size)
+            ident, kind = struct.unpack("<ii", data[:8])
+            body = data[8:].rstrip(b"\0").decode()
+            if kind == 3:
+                authed = body == password
+                send(conn, ident if authed else -1, 2, "")
+            elif kind == 2 and authed:
+                with open("commands", "a") as f:
+                    f.write(body + "\n")
+                send(conn, ident, 0, answers.get(body, "Unknown or incomplete command, see below for error"))
+            else:
+                send(conn, ident, 0, "Unknown request %x" % kind)
+    except EOFError:
+        conn.close()
+"#;
+
+    /// A server in a container, with mounts and a network of its own: its
+    /// folder mounted elsewhere inside, RCON on its own 127.0.0.1 and not
+    /// published. Made without root, in a user namespace of the test's own,
+    /// where the scripts run as its root, as Yggdrasil's login is on a host.
+    #[test]
+    fn the_minecraft_scripts_reach_a_server_in_a_container() {
+        let can = std::process::Command::new("sh").args(["-c", "command -v ip >/dev/null && unshare -Urn true"]).status();
+        if !can.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: this machine can't make user namespaces (unshare -Urn), or has no `ip`");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, inside) = (tmp.path().join("server"), tmp.path().join("inside"));
+        std::fs::create_dir_all(&server).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(server.join("server.properties"), "enable-rcon=true\nrcon.port=25575\nrcon.password=s3cret\n").unwrap();
+        std::fs::write(tmp.path().join("fake_rcon.py"), FAKE_RCON_PY).unwrap();
+        let script = r#"
+            set -e
+            unshare -m -n bash -c 'mount --bind "$1/server" "$1/inside" && ip link set lo up && cd "$1/inside" && exec -a java python3 "$1/fake_rcon.py" 25575 s3cret' _ "$T" &
+            fake=$!
+            trap 'kill $fake' EXIT
+            timeout 10 bash -c 'until [ -e "$1/server/ready" ]; do :; done' _ "$T"
+            python3 "$X/probes/find-server.py"
+            python3 "$X/probes/players.py" "$T/server"
+            python3 - "$T/server" say "hello from the host" < "$X/playbooks/files/rcon.py"
+        "#;
+        let out = std::process::Command::new("unshare")
+            .args(["-Ur", "bash", "-c", script])
+            .env("T", tmp.path())
+            .env("X", minecraft().canonicalize().unwrap())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        let lines: Vec<&str> = stdout.lines().collect();
+        // Suggested: the host's copy of the folder the server works in.
+        let found: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(found["folder"].as_str(), Some(server.canonicalize().unwrap().to_str().unwrap()), "{stdout}");
+        // Read and sent over RCON inside the container's own network.
+        let read: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(read, serde_json::json!({"online": 1, "max": 10, "names": ["Alex"], "mspt": 2.5, "broadcast": true}));
+        let sent = std::fs::read_to_string(server.join("commands")).unwrap();
+        assert_eq!(sent.lines().collect::<Vec<_>>(), ["list", "tick query", "say hello from the host"]);
     }
 
     /// How a run of one of the Minecraft extension's playbooks went on its host.

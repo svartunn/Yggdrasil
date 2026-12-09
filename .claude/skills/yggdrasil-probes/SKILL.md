@@ -130,7 +130,7 @@ is the worked example: follow its shapes.
   - stream helpers from `playbooks/files/` with
     `stdin: "{{ lookup('ansible.builtin.file', '<file>') }}"`. Code that a
     probe also needs is copied into it (probes are single files): keep the
-    copies the same with a test (`the_minecraft_probe_and_playbooks_share_one_rcon_client`).
+    copies the same with a test (`the_minecraft_scripts_share_their_common_code`).
 - **Check and test** (live commands on the host):
   1. Each probe as in section 4; `ansible-playbook --syntax-check -i localhost, <file>`
      on each playbook.

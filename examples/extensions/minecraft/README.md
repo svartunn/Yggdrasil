@@ -23,6 +23,14 @@ running Java server.
 - Yggdrasil's login able to read the server's folder and see its process
   (root can).
 
+How the server is started doesn't matter: a systemd service, `screen` or
+`tmux`, a panel, a plain shell. Yggdrasil needs only its folder and RCON on the
+host. A server in a container (Docker or Podman) needs nothing published:
+Yggdrasil reaches its RCON inside the container's own network, still on the
+host, which takes root (as Yggdrasil's login usually is). Its folder is then the
+host's copy of the server's data folder, its bind mount or volume, which
+Settings suggests.
+
 ## What it does
 
 - **Players and tick time** (`probes/players.py`, every 5 minutes): reads the
@@ -33,8 +41,10 @@ running Java server.
   newer) and whether `broadcast-rcon-to-ops` is on. While the server is
   stopped, its reading fails with "not answering".
 - **Find the server** (`probes/find-server.py`, when Settings opens): the
-  folder of a running Java server that holds a `server.properties`, and its
-  RCON port.
+  folder of a running Java server that holds a `server.properties` (for one in
+  a container, the host's copy of it), and its RCON port. A server's process
+  is found by its command or its program being Java, so a launcher that
+  renames it doesn't hide it.
 - **Its page**: players online out of the most allowed, milliseconds per tick,
   who's online, a 7-day chart of players online, and a notice while
   `broadcast-rcon-to-ops` is on (ops then see the commands Yggdrasil sends in
