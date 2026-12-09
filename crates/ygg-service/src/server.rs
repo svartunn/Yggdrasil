@@ -1764,7 +1764,7 @@ mod tests {
 
         // An older server, without tick query, colouring its answer; broadcasting off.
         let rcon = FakeRcon::start(password, "There are 1/20 players online:\n\u{a7}aAlex\u{a7}r", None);
-        write(rcon.port, "broadcast-rcon-to-ops=false\n");
+        write(rcon.port, "broadcast-rcon-to-ops=false\nserver-ip=127.0.0.1\n");
         let older = serde_json::json!({"online": 1, "max": 20, "names": ["Alex"], "mspt": null, "broadcast": false});
         assert_eq!(minecraft_players(&mut c).await, Ok(older));
 
@@ -1776,10 +1776,13 @@ mod tests {
         assert_eq!((&many["online"], &many["names"]), (&serde_json::json!(400), &serde_json::json!(names)));
         assert_eq!(rcon.commands(), ["list", "tick query"]);
 
-        // Why it can't: the wrong password, a stopped server, RCON off.
+        // Why it can't: the wrong password, a stopped server, RCON off, and a
+        // server-ip that isn't this host's (RCON never leaves the host).
         let rcon = FakeRcon::start("another password", "", None);
         write(rcon.port, "");
         assert!(minecraft_players(&mut c).await.is_err_and(|e| e.contains("refused the password")));
+        write(rcon.port, "server-ip=192.0.2.1\n");
+        assert!(minecraft_players(&mut c).await.is_err_and(|e| e.ends_with("server-ip in server.properties, 192.0.2.1, isn't an address of this host")));
         let stopped = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         write(stopped, "");
         let why = minecraft_players(&mut c).await.unwrap_err();

@@ -27,7 +27,8 @@ running Java server.
 
 - **Players and tick time** (`probes/players.py`, every 5 minutes): reads the
   RCON port and password from `server.properties`, asks the server for `list`
-  and `tick query` over RCON on the host, and reports the players online, the
+  and `tick query` over RCON on the host (at 127.0.0.1, or at its `server-ip`
+  when that's one of the host's own addresses), and reports the players online, the
   most allowed, who they are, the milliseconds per tick (Minecraft 1.20.3 and
   newer) and whether `broadcast-rcon-to-ops` is on. While the server is
   stopped, its reading fails with "not answering".

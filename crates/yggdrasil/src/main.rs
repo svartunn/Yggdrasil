@@ -1791,7 +1791,7 @@ fn extensions(client: &mut Client, cmd: ExtensionsCmd) -> Result<()> {
             let folder = std::path::absolute(&folder)?;
             match client.check_extension(folder, true)? {
                 (Some(id), problems) if problems.is_empty() => {
-                    out!("Added {id}: its probes are on the Playbooks page; pick their hosts on the Schedules page.");
+                    out!("Added {id}: pick its hosts and settings in Settings on its page.");
                 }
                 (_, problems) => {
                     for p in &problems {

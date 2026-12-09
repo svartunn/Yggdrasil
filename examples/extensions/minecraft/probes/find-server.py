@@ -22,8 +22,6 @@ import json
 import os
 import re
 
-YGG = globals().get("YGG") or {"host": "127.0.0.1", "name": "here"}
-
 
 def java(pid):
     """Whether a process is Java, by its command's name."""

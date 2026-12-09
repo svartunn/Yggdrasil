@@ -10,7 +10,8 @@
 #
 # Read-only. Takes the RCON port and password from server.properties in the
 # server folder (the extension's server_folder setting), asks the server over
-# RCON on this host for `list` and `tick query`, and prints:
+# RCON on this host (127.0.0.1, or its server-ip when that's one of this host's
+# addresses) for `list` and `tick query`, and prints:
 #
 #   {"online": 2, "max": 20, "names": ["Alex", "Sam"], "mspt": 1.4, "broadcast": true}
 #
@@ -175,6 +176,18 @@ def on(value):
     return value.strip().lower() == "true"
 
 
+def own(address):
+    """Whether every address a name stands for is this host's own (it can be
+    bound to here), so RCON there never leaves the host."""
+    try:
+        for family, kind, proto, _, sockaddr in socket.getaddrinfo(address, 0, type=socket.SOCK_STREAM):
+            with socket.socket(family, kind, proto) as s:
+                s.bind(sockaddr)
+        return True
+    except OSError:
+        return False
+
+
 LIST = re.compile(r"There are (\d+)\s*(?:of a max of|out of maximum|/)\s*(\d+) players online:?(.*)", re.S)
 TICK = re.compile(r"Average time per tick: ([0-9]+(?:\.[0-9]+)?) ?ms")
 COLOUR = re.compile("§.", re.S)     # the § codes some servers colour answers with
@@ -195,9 +208,12 @@ if not on(props.get("enable-rcon", "false")):
 password = props.get("rcon.password", "")
 if not password:
     fail("RCON is off: server.properties has no rcon.password")
-port = props.get("rcon.port", "").strip()
-port = int(port) if re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) < 65536 else 25575
+number = props.get("rcon.port", "").strip()
+port = int(number) if re.fullmatch(r"[0-9]{1,5}", number) and 0 < int(number) < 65536 else 25575
+# The server listens for RCON on its server-ip when it has one.
 address = props.get("server-ip", "").strip() or "127.0.0.1"
+if not own(address):
+    fail("server-ip in server.properties, %s, isn't an address of this host" % address)
 where = "port %d" % port if address == "127.0.0.1" else "%s port %d" % (address, port)
 
 try:
