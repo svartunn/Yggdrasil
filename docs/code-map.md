@@ -4,7 +4,7 @@ Part of [How Yggdrasil works](how-it-works.md). **Generated** by `scripts/code-m
 from [Graphify](https://github.com/Graphify-Labs/graphify)'s graph of the code (a local
 parse; nothing sent anywhere); don't edit it by hand, run the script again.
 
-3576 nodes and 9613 connections in the graph; each file lists
+3618 nodes and 9656 connections in the graph; each file lists
 its 6 most connected types and functions (tests left out), most connected first.
 
 ## Crates

@@ -14,6 +14,7 @@
   # Root logins don't need sudo (and a bare container may not have it).
   become: "{{ (ansible_user | default('root')) != 'root' }}"
   vars:
+    server_folder: ""           # the extension's setting: Yggdrasil passes it in
     player: ""
     yggdrasil_form:
       fields:
@@ -37,9 +38,20 @@
         quiet: true
       run_once: true
 
-  roles:
-    - role: rcon
+  tasks:
+    # The command is written out here, so nothing passed to a run (an extra
+    # variable) can change which command it sends: only the form's values.
+    # Each word goes as one argument, never through a shell.
+    - name: Send it over RCON on the host
+      ansible.builtin.command:
+        argv: [python3, "-", "{{ server_folder }}", whitelist, remove, "{{ player }}"]
+        stdin: "{{ lookup('ansible.builtin.file', 'rcon.py') }}"
+      register: rcon_sent
+      failed_when: false
+      changed_when: rcon_sent.rc == 0 and rcon_sent.stdout is not search('Player is not whitelisted|That player does not exist')
+
+    - name: Report the server's answer
+      ansible.builtin.include_role:
+        name: rcon_answer
       vars:
-        rcon_words: [whitelist, remove, "{{ player }}"]
-        rcon_unchanged: [Player is not whitelisted]
         rcon_failed: [That player does not exist]

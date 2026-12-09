@@ -1028,7 +1028,7 @@ pub fn run(s: &mut State, path: std::path::PathBuf) {
     // Hidden ones (their `show_if` isn't met) are neither checked nor sent.
     // Typed text is marked unsafe, so Ansible passes it on as it is and never
     // reads `{{ }}` in it as a template; picked values (a key, one of the
-    // playbook's choices) go as they are.
+    // playbook's choices) go as they are. A choice with no choices is a text box.
     let fields = s.playbooks.iter().find(|p| p.path == path).map(|p| p.fields.clone()).unwrap_or_default();
     let mut vars = serde_json::Map::new();
     for field in fields.iter().filter(|field| field.shown(|n| value_of(s, n))) {
@@ -1039,7 +1039,8 @@ pub fn run(s: &mut State, path: std::path::PathBuf) {
             }
             continue;
         };
-        let value = if matches!(field.kind.as_str(), "ssh_key" | "choice") { value.into() } else { serde_json::json!({ "__ansible_unsafe": value }) };
+        let picked = field.kind == "ssh_key" || (field.kind == "choice" && !field.choices.is_empty());
+        let value = if picked { value.into() } else { serde_json::json!({ "__ansible_unsafe": value }) };
         vars.insert(field.name.clone(), value);
     }
     let mut extra_vars = if vars.is_empty() { Vec::new() } else { vec![serde_json::Value::Object(vars).to_string()] };

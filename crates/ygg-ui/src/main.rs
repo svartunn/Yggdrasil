@@ -3356,6 +3356,8 @@ mod tests {
                 ygg_ipc::PlaybookField { kind: "choice".into(), choices: vec![choice("up", "Up"), choice("restart", "Restart")], ..field("docker_action", "Action") },
                 ygg_ipc::PlaybookField { show_if: when(&["up"]), ..field("compose_project", "Compose project") },
                 ygg_ipc::PlaybookField { show_if: when(&["restart"]), ..field("container", "Container") },
+                // A choice with nothing to choose is a text box: typed, so marked unsafe.
+                ygg_ipc::PlaybookField { kind: "choice".into(), required: false, ..field("tag", "Tag") },
             ],
             asks_password: false,
             vars_help: vec![ygg_ipc::VarHelp { name: "compose_dir".into(), help: "Where to run it".into() }],
@@ -3392,12 +3394,15 @@ mod tests {
         click(&mut rt, "run");
         assert!(rt.state.form.error.as_deref().is_some_and(|e| e.contains("`oops` isn't key=value")));
 
-        rt.update(|s, _| s.form.extra = TextEdit::new("compose_dir=/srv/docker"));
+        rt.update(|s, _| {
+            s.form.extra = TextEdit::new("compose_dir=/srv/docker");
+            s.form.fields.insert("tag".into(), TextEdit::new("{{ v1 }}"));
+        });
         click(&mut rt, "run");
         let start = started(&rx).expect("Run didn't start");
         assert_eq!(
             start.options.extra_vars,
-            [r#"{"compose_project":{"__ansible_unsafe":"docker"},"docker_action":"up"}"#, r#"{"compose_dir":"/srv/docker"}"#],
+            [r#"{"compose_project":{"__ansible_unsafe":"docker"},"docker_action":"up","tag":{"__ansible_unsafe":"{{ v1 }}"}}"#, r#"{"compose_dir":"/srv/docker"}"#],
             "the hidden container field isn't sent; typed variables come last"
         );
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Sends one command to the Minecraft server's RCON on this host and prints the
-# server's answer. The Minecraft extension's playbooks stream it in (the rcon
-# role), so it's never stored on the host:
+# server's answer. The Minecraft extension's playbooks stream it in, so it's
+# never stored on the host:
 #
 #   python3 - <server folder> <word>... < rcon.py
 #
@@ -18,7 +18,7 @@ import struct
 import sys
 
 
-# ---- the RCON client: the same in probes/players.py and playbooks/roles/rcon/files/rcon.py (a test checks) ----
+# ---- the RCON client: the same in probes/players.py and playbooks/files/rcon.py (a test checks) ----
 
 def fail(why):
     print(why, file=sys.stderr)

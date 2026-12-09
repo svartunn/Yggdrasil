@@ -32,7 +32,7 @@ import sys
 YGG = globals().get("YGG") or {"host": "127.0.0.1", "name": "here", "server_folder": (sys.argv[1:] or [""])[0]}
 
 
-# ---- the RCON client: the same in probes/players.py and playbooks/roles/rcon/files/rcon.py (a test checks) ----
+# ---- the RCON client: the same in probes/players.py and playbooks/files/rcon.py (a test checks) ----
 
 def fail(why):
     print(why, file=sys.stderr)

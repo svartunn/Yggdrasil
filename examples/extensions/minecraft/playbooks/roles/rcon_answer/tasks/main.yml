@@ -1,0 +1,24 @@
+---
+# Reports the server's answer to the command a Minecraft playbook just sent
+# over RCON (registered as rcon_sent), and fails the host after the report
+# when it didn't happen. The command itself is written out in each playbook,
+# so nothing passed to a run can change which command it sends.
+#
+#   rcon_done    what to report when the server answers nothing (say)
+#   rcon_failed  answers that mean it didn't happen
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Would send: ' ~ rcon_sent.cmd[3:] | select | join(' ') if ansible_check_mode
+         else 'Not sent: ' ~ rcon_sent.stderr | trim | split('\n') | last if rcon_sent.rc != 0
+         else rcon_sent.stdout | trim or rcon_done | default('Done.') }}
+
+- name: Fail when it didn't happen
+  ansible.builtin.fail:
+    msg: >-
+      {{ rcon_sent.stderr | trim | split('\n') | last if rcon_sent.rc != 0
+         else 'The server answered: ' ~ rcon_sent.stdout | trim }}
+  when:
+    - not ansible_check_mode
+    - rcon_sent.rc != 0 or rcon_failed | default([]) | select('in', rcon_sent.stdout) | list | length > 0

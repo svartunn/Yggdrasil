@@ -51,7 +51,7 @@ running Java server.
 Nothing here writes anything, to the server's files or anywhere else (the
 server writes its whitelist and world itself). The password is read on the
 host each time and never leaves it; Yggdrasil stores none. The RCON client
-(`playbooks/roles/rcon/files/rcon.py`, also inside `probes/players.py`) is
+(`playbooks/files/rcon.py`, also inside `probes/players.py`) is
 streamed in with each probe and playbook and never stored on the host. Player
 names and messages reach it as separate arguments, never through a shell, and
 never as templates.

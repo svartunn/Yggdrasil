@@ -1839,7 +1839,7 @@ mod tests {
             let (start, end) = (text.find("# ---- the RCON client:").expect("its start"), text.find("# ---- end of the RCON client ----").expect("its end"));
             text[start..end].to_owned()
         };
-        assert_eq!(shared("probes/players.py"), shared("playbooks/roles/rcon/files/rcon.py"), "change both, or neither");
+        assert_eq!(shared("probes/players.py"), shared("playbooks/files/rcon.py"), "change both, or neither");
     }
 
     /// How a run of one of the Minecraft extension's playbooks went on its host.
@@ -1853,8 +1853,9 @@ mod tests {
 
     /// One of the Minecraft extension's playbooks, run for real on this machine
     /// (`-c local`) with the extension's setting and the form's fields as the
-    /// service and the window pass them: each value marked unsafe.
-    fn minecraft_playbook(dir: &Path, file: &str, folder: &Path, fields: &[(&str, &str)]) -> Ran {
+    /// service and the window pass them (each value marked unsafe), then the
+    /// Extra variables line as typed, if any.
+    fn minecraft_playbook(dir: &Path, file: &str, folder: &Path, fields: &[(&str, &str)], extra: Option<&str>) -> Ran {
         let settings = serde_json::json!({ "server_folder": { "__ansible_unsafe": folder.display().to_string() } });
         let typed: serde_json::Map<String, serde_json::Value> =
             fields.iter().map(|(name, value)| ((*name).to_owned(), serde_json::json!({ "__ansible_unsafe": value }))).collect();
@@ -1863,6 +1864,7 @@ mod tests {
             .args(["-i", "localhost,", "-c", "local", "--limit=localhost"])
             .arg(format!("--extra-vars={settings}"))
             .arg(format!("--extra-vars={}", serde_json::Value::Object(typed)))
+            .args(extra.map(|e| format!("--extra-vars={e}")))
             .current_dir(dir)
             .env("ANSIBLE_STDOUT_CALLBACK", "ansible.posix.jsonl")
             .env("ANSIBLE_NOCOLOR", "1")
@@ -1875,8 +1877,8 @@ mod tests {
         for event in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
             let host = &event["hosts"]["localhost"];
             match event["task"]["name"].as_str() {
-                Some("rcon : Report") => ran.report = host["msg"].as_str().unwrap_or_default().to_owned(),
-                Some("rcon : Send it over RCON on the host") => ran.changed = host["changed"] == true,
+                Some("rcon_answer : Report") => ran.report = host["msg"].as_str().unwrap_or_default().to_owned(),
+                Some("Send it over RCON on the host") => ran.changed = host["changed"] == true,
                 _ => {}
             }
         }
@@ -1917,6 +1919,7 @@ mod tests {
             ("kick Nobody", "No player was found"),
             ("whitelist add Alex", "Added Alex to the whitelist"),
             ("whitelist remove Sam", "Player is not whitelisted"),
+            ("say hello", ""),
             ("save-all flush", "Saving the game (this may take a moment!)Saved the game"),
             ("time set day", "Set the time to 1000"),
         ]);
@@ -1928,32 +1931,35 @@ mod tests {
         }
 
         let ran = |ok, changed, report: &str| Ran { ok, changed, report: report.to_owned() };
-        /// A playbook, the server folder it's given, its form's fields, and how it should go.
-        type Case<'a> = (&'a str, &'a Path, Vec<(&'a str, &'a str)>, Ran);
+        /// A playbook, the server folder it's given, its form's fields, an
+        /// Extra variables line, and how it should go.
+        type Case<'a> = (&'a str, &'a Path, Vec<(&'a str, &'a str)>, Option<&'a str>, Ran);
         let cases: Vec<Case> = vec![
             // Text goes as it is: never a template, never through a shell.
-            ("say.yaml", &server, vec![("message", odd)], ran(true, true, &format!("Said: {odd}"))),
-            ("kick.yaml", &server, vec![("player", "Alex"), ("reason", "Taking a break")], ran(true, true, "Kicked Alex: Taking a break")),
-            ("kick.yaml", &server, vec![("player", "Nobody")], ran(false, false, "No player was found")),
+            ("say.yaml", &server, vec![("message", odd)], None, ran(true, true, &format!("Said: {odd}"))),
+            // An extra variable can't make an operator's Say into a console.
+            ("say.yaml", &server, vec![("message", "hello")], Some(r#"{"rcon_words": ["op", "Mallory"]}"#), ran(true, true, "Said: hello")),
+            ("kick.yaml", &server, vec![("player", "Alex"), ("reason", "Taking a break")], None, ran(true, true, "Kicked Alex: Taking a break")),
+            ("kick.yaml", &server, vec![("player", "Nobody")], None, ran(false, false, "No player was found")),
             // A name that isn't one never reaches the server.
-            ("kick.yaml", &server, vec![("player", "@a")], ran(false, false, "")),
-            ("whitelist-add.yaml", &server, vec![("player", "Alex")], ran(true, true, "Added Alex to the whitelist")),
-            ("whitelist-remove.yaml", &server, vec![("player", "Sam")], ran(true, false, "Player is not whitelisted")),
-            ("save.yaml", &server, vec![], ran(true, true, "Saving the game (this may take a moment!)Saved the game")),
-            ("console.yaml", &server, vec![("console_command", "time set day")], ran(true, true, "Set the time to 1000")),
-            ("console.yaml", &server, vec![("console_command", "bogus")], ran(false, false, "Unknown or incomplete command, see below for errorbogus<--[HERE]")),
-            ("save.yaml", &stopped, vec![], ran(false, false, &format!("Not sent: not answering on port {gone}"))),
+            ("kick.yaml", &server, vec![("player", "@a")], None, ran(false, false, "")),
+            ("whitelist-add.yaml", &server, vec![("player", "Alex")], None, ran(true, true, "Added Alex to the whitelist")),
+            ("whitelist-remove.yaml", &server, vec![("player", "Sam")], None, ran(true, false, "Player is not whitelisted")),
+            ("save.yaml", &server, vec![], None, ran(true, true, "Saving the game (this may take a moment!)Saved the game")),
+            ("console.yaml", &server, vec![("console_command", "time set day")], None, ran(true, true, "Set the time to 1000")),
+            ("console.yaml", &server, vec![("console_command", "bogus")], None, ran(false, false, "Unknown or incomplete command, see below for errorbogus<--[HERE]")),
+            ("save.yaml", &stopped, vec![], None, ran(false, false, &format!("Not sent: not answering on port {gone}"))),
         ];
         // Each is a few seconds of Ansible: run them side by side.
         std::thread::scope(|scope| {
-            let runs: Vec<_> = cases.iter().map(|(file, folder, fields, _)| scope.spawn(|| minecraft_playbook(&dir, file, folder, fields))).collect();
-            for (run, (file, _, fields, want)) in runs.into_iter().zip(&cases) {
+            let runs: Vec<_> = cases.iter().map(|(file, folder, fields, extra, _)| scope.spawn(|| minecraft_playbook(&dir, file, folder, fields, *extra))).collect();
+            for (run, (file, _, fields, _, want)) in runs.into_iter().zip(&cases) {
                 assert_eq!(&run.join().unwrap(), want, "{file} {fields:?}");
             }
         });
         let mut sent = rcon.commands();
         sent.sort();
-        let mut want = vec![said.as_str(), "kick Alex Taking a break", "kick Nobody", "whitelist add Alex", "whitelist remove Sam", "save-all flush", "time set day", "bogus"];
+        let mut want = vec![said.as_str(), "say hello", "kick Alex Taking a break", "kick Nobody", "whitelist add Alex", "whitelist remove Sam", "save-all flush", "time set day", "bogus"];
         want.sort_unstable();
         assert_eq!(sent, want, "each sent once, one packet at a time");
     }
