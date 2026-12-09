@@ -1590,6 +1590,14 @@ mod tests {
         assert_eq!(page.settings.values.get("greeting").map(String::as_str), Some("hi"));
         assert!(page.readings.iter().any(|r| r.probe == "game/echo" && r.ip == ip));
 
+        // Its playbooks get them too, each marked so Ansible never reads it as a template.
+        let say = state.paths.extensions.join("game/playbooks/say.yaml");
+        let given = crate::extensions::run_settings(&state.paths.extensions, &state.store, &say).unwrap();
+        assert_eq!(given.as_deref(), Some(r#"{"greeting":{"__ansible_unsafe":"hi"},"mode":{"__ansible_unsafe":"loud"}}"#));
+        let elsewhere = tmp.path().join("elsewhere.yaml");
+        std::fs::write(&elsewhere, "- hosts: all\n").unwrap();
+        assert_eq!(crate::extensions::run_settings(&state.paths.extensions, &state.store, &elsewhere).unwrap(), None, "any other playbook");
+
         // A probe that only suggests settings isn't scheduled.
         let find = probes.iter().find(|p| p.id == "game/find").unwrap();
         assert!(find.settings_only && !echo.settings_only);
@@ -1640,9 +1648,10 @@ mod tests {
     const TICK_QUERY: &str = "The game is running normallyTarget tick rate: 20.0 per second.\nAverage time per tick: 1.4ms (Target: 50.0ms)Percentiles: P50: 1.2ms P95: 2.6ms P99: 4.1ms. Sample: 100";
 
     /// A stand-in for a Minecraft server's RCON on 127.0.0.1, answering as
-    /// vanilla does: it logs in with `password`, answers `list` and `tick query`
-    /// (unknown to an older server: `tick: None`), sends a long answer in pieces
-    /// of 4096 bytes, and answers a type it doesn't know with "Unknown request".
+    /// vanilla does: it logs in with `password`, gives each command in
+    /// `answers` its answer (anything else is a command it doesn't know, as
+    /// `tick query` is to an older server), sends a long answer in pieces of
+    /// 4096 bytes, and answers a type it doesn't know with "Unknown request".
     /// Like vanilla, it hangs up on a client that sends two packets at once. It
     /// keeps the commands it was sent.
     struct FakeRcon {
@@ -1651,14 +1660,15 @@ mod tests {
     }
 
     impl FakeRcon {
-        fn start(password: &str, list: &str, tick: Option<&str>) -> FakeRcon {
+        fn start(password: &str, answers: &[(&str, &str)]) -> FakeRcon {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let (password, list, tick, kept) = (password.to_owned(), list.to_owned(), tick.map(str::to_owned), commands.clone());
+            let answers: Vec<(String, String)> = answers.iter().map(|(c, a)| ((*c).to_owned(), (*a).to_owned())).collect();
+            let (password, kept) = (password.to_owned(), commands.clone());
             std::thread::spawn(move || {
                 for conn in listener.incoming().flatten() {
-                    let _ = rcon_session(conn, &password, &list, tick.as_deref(), &kept);
+                    let _ = rcon_session(conn, &password, &answers, &kept);
                 }
             });
             FakeRcon { port, commands }
@@ -1669,7 +1679,7 @@ mod tests {
         }
     }
 
-    fn rcon_session(mut conn: std::net::TcpStream, password: &str, list: &str, tick: Option<&str>, kept: &std::sync::Mutex<Vec<String>>) -> std::io::Result<()> {
+    fn rcon_session(mut conn: std::net::TcpStream, password: &str, answers: &[(String, String)], kept: &std::sync::Mutex<Vec<String>>) -> std::io::Result<()> {
         use std::io::{Read, Write};
         fn send(conn: &mut std::net::TcpStream, id: i32, kind: i32, body: &[u8]) -> std::io::Result<()> {
             let mut packet = i32::try_from(body.len() + 10).unwrap().to_le_bytes().to_vec();
@@ -1704,11 +1714,10 @@ mod tests {
                 2 if !logged_in => send(&mut conn, -1, 2, b"")?,
                 2 => {
                     kept.lock().unwrap().push(body.clone());
-                    let answer = match (body.as_str(), tick) {
-                        ("list", _) => list.to_owned(),
-                        ("tick query", Some(tick)) => tick.to_owned(),
-                        _ => format!("Unknown or incomplete command, see below for error{body}<--[HERE]"),
-                    };
+                    let answer = answers
+                        .iter()
+                        .find(|(command, _)| *command == body)
+                        .map_or_else(|| format!("Unknown or incomplete command, see below for error{body}<--[HERE]"), |(_, answer)| answer.clone());
                     let mut pieces: Vec<&[u8]> = answer.as_bytes().chunks(4096).collect();
                     if pieces.is_empty() {
                         pieces.push(b"");
@@ -1757,21 +1766,22 @@ mod tests {
         assert!(matches!(c.ask(Request::SetExtensionSettings { id: "minecraft".into(), settings }).await, Some(Response::Done)));
 
         // A server of today, with ops seeing RCON commands in chat (the default).
-        let rcon = FakeRcon::start(password, "There are 2 of a max of 20 players online: Alex, Sam", Some(TICK_QUERY));
+        let rcon = FakeRcon::start(password, &[("list", "There are 2 of a max of 20 players online: Alex, Sam"), ("tick query", TICK_QUERY)]);
         write(rcon.port, "");
         let today = serde_json::json!({"online": 2, "max": 20, "names": ["Alex", "Sam"], "mspt": 1.4, "broadcast": true});
         assert_eq!(minecraft_players(&mut c).await, Ok(today));
         assert_eq!(rcon.commands(), ["list", "tick query"], "it only reads");
 
         // An older server, without tick query, colouring its answer; broadcasting off.
-        let rcon = FakeRcon::start(password, "There are 1/20 players online:\n\u{a7}aAlex\u{a7}r", None);
+        let rcon = FakeRcon::start(password, &[("list", "There are 1/20 players online:\n\u{a7}aAlex\u{a7}r")]);
         write(rcon.port, "broadcast-rcon-to-ops=false\nserver-ip=127.0.0.1\n");
         let older = serde_json::json!({"online": 1, "max": 20, "names": ["Alex"], "mspt": null, "broadcast": false});
         assert_eq!(minecraft_players(&mut c).await, Ok(older));
 
         // A long list comes in pieces, asked for one packet at a time.
         let names: Vec<String> = (1..=400).map(|i| format!("player{i:03}")).collect();
-        let rcon = FakeRcon::start(password, &format!("There are 400 of a max of 500 players online: {}", names.join(", ")), Some(TICK_QUERY));
+        let long = format!("There are 400 of a max of 500 players online: {}", names.join(", "));
+        let rcon = FakeRcon::start(password, &[("list", &long), ("tick query", TICK_QUERY)]);
         write(rcon.port, "");
         let many = minecraft_players(&mut c).await.unwrap();
         assert_eq!((&many["online"], &many["names"]), (&serde_json::json!(400), &serde_json::json!(names)));
@@ -1779,7 +1789,7 @@ mod tests {
 
         // Why it can't: the wrong password, a stopped server, RCON off, and a
         // server-ip that isn't this host's (RCON never leaves the host).
-        let rcon = FakeRcon::start("another password", "", None);
+        let rcon = FakeRcon::start("another password", &[]);
         write(rcon.port, "");
         assert!(minecraft_players(&mut c).await.is_err_and(|e| e.contains("refused the password")));
         write(rcon.port, "server-ip=192.0.2.1\n");
@@ -1820,6 +1830,132 @@ mod tests {
         let found = state.store.readings("minecraft/find-server").unwrap();
         let values = found[0].values.as_ref().map(|v| serde_json::Value::Object(v.clone()));
         assert_eq!(values, Some(serde_json::json!({"folder": folder, "rcon": true, "port": 25599})));
+    }
+
+    #[test]
+    fn the_minecraft_probe_and_playbooks_share_one_rcon_client() {
+        let shared = |file: &str| {
+            let text = std::fs::read_to_string(minecraft().join(file)).unwrap();
+            let (start, end) = (text.find("# ---- the RCON client:").expect("its start"), text.find("# ---- end of the RCON client ----").expect("its end"));
+            text[start..end].to_owned()
+        };
+        assert_eq!(shared("probes/players.py"), shared("playbooks/roles/rcon/files/rcon.py"), "change both, or neither");
+    }
+
+    /// How a run of one of the Minecraft extension's playbooks went on its host.
+    #[derive(Debug, PartialEq)]
+    struct Ran {
+        ok: bool,
+        changed: bool,
+        /// Its Report line, as the run log shows it.
+        report: String,
+    }
+
+    /// One of the Minecraft extension's playbooks, run for real on this machine
+    /// (`-c local`) with the extension's setting and the form's fields as the
+    /// service and the window pass them: each value marked unsafe.
+    fn minecraft_playbook(dir: &Path, file: &str, folder: &Path, fields: &[(&str, &str)]) -> Ran {
+        let settings = serde_json::json!({ "server_folder": { "__ansible_unsafe": folder.display().to_string() } });
+        let typed: serde_json::Map<String, serde_json::Value> =
+            fields.iter().map(|(name, value)| ((*name).to_owned(), serde_json::json!({ "__ansible_unsafe": value }))).collect();
+        let out = std::process::Command::new("ansible-playbook")
+            .arg(dir.join(file))
+            .args(["-i", "localhost,", "-c", "local", "--limit=localhost"])
+            .arg(format!("--extra-vars={settings}"))
+            .arg(format!("--extra-vars={}", serde_json::Value::Object(typed)))
+            .current_dir(dir)
+            .env("ANSIBLE_STDOUT_CALLBACK", "ansible.posix.jsonl")
+            .env("ANSIBLE_NOCOLOR", "1")
+            .env("ANSIBLE_RETRY_FILES_ENABLED", "0")
+            .env("ANSIBLE_LOCALHOST_WARNING", "0")
+            .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
+            .output()
+            .expect("ansible-playbook runs");
+        let mut ran = Ran { ok: out.status.success(), changed: false, report: String::new() };
+        for event in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+            let host = &event["hosts"]["localhost"];
+            match event["task"]["name"].as_str() {
+                Some("rcon : Report") => ran.report = host["msg"].as_str().unwrap_or_default().to_owned(),
+                Some("rcon : Send it over RCON on the host") => ran.changed = host["changed"] == true,
+                _ => {}
+            }
+        }
+        ran
+    }
+
+    #[tokio::test]
+    async fn the_minecraft_extensions_playbooks_send_their_commands_over_rcon() {
+        let (tmp, socket, state) = service().await;
+        let mut c = Conn::open(&socket).await;
+        assert_eq!(checked(c.ask(Request::AddExtension { folder: minecraft() }).await).1, Vec::<String>::new(), "its playbooks pass the syntax check");
+        let dir = state.paths.extensions.join("minecraft/playbooks");
+
+        // Each shows its form, and Console is an admin's.
+        let Some(Response::Playbooks(list)) = c.ask(Request::Playbooks).await else { panic!("no playbooks") };
+        let form = |file: &str| -> Vec<String> {
+            let p = list.iter().find(|p| p.path.ends_with(file)).unwrap_or_else(|| panic!("no {file}"));
+            p.fields.iter().map(|f| f.name.clone()).collect()
+        };
+        for (file, fields, access) in [
+            ("say.yaml", &["message"][..], Access::Operate),
+            ("kick.yaml", &["player", "reason"], Access::Operate),
+            ("whitelist-add.yaml", &["player"], Access::Operate),
+            ("whitelist-remove.yaml", &["player"], Access::Operate),
+            ("save.yaml", &[], Access::Operate),
+            ("console.yaml", &["console_command"], Access::Admin),
+        ] {
+            assert_eq!(form(file), fields, "{file}");
+            assert_eq!(crate::extensions::run_access(&state.paths.extensions, &dir.join(file)).unwrap(), access, "{file}");
+        }
+
+        // A server with RCON on, and one that's stopped.
+        let odd = "Back in {{ 6 * 7 }} minutes, it's \"fine\" $(id)";
+        let said = format!("say {odd}");
+        let rcon = FakeRcon::start("s3cret", &[
+            (said.as_str(), ""),
+            ("kick Alex Taking a break", "Kicked Alex: Taking a break"),
+            ("kick Nobody", "No player was found"),
+            ("whitelist add Alex", "Added Alex to the whitelist"),
+            ("whitelist remove Sam", "Player is not whitelisted"),
+            ("save-all flush", "Saving the game (this may take a moment!)Saved the game"),
+            ("time set day", "Set the time to 1000"),
+        ]);
+        let (server, stopped) = (tmp.path().join("server"), tmp.path().join("stopped"));
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for (folder, port) in [(&server, rcon.port), (&stopped, gone)] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("server.properties"), format!("enable-rcon=true\nrcon.port={port}\nrcon.password=s3cret\n")).unwrap();
+        }
+
+        let ran = |ok, changed, report: &str| Ran { ok, changed, report: report.to_owned() };
+        /// A playbook, the server folder it's given, its form's fields, and how it should go.
+        type Case<'a> = (&'a str, &'a Path, Vec<(&'a str, &'a str)>, Ran);
+        let cases: Vec<Case> = vec![
+            // Text goes as it is: never a template, never through a shell.
+            ("say.yaml", &server, vec![("message", odd)], ran(true, true, &format!("Said: {odd}"))),
+            ("kick.yaml", &server, vec![("player", "Alex"), ("reason", "Taking a break")], ran(true, true, "Kicked Alex: Taking a break")),
+            ("kick.yaml", &server, vec![("player", "Nobody")], ran(false, false, "No player was found")),
+            // A name that isn't one never reaches the server.
+            ("kick.yaml", &server, vec![("player", "@a")], ran(false, false, "")),
+            ("whitelist-add.yaml", &server, vec![("player", "Alex")], ran(true, true, "Added Alex to the whitelist")),
+            ("whitelist-remove.yaml", &server, vec![("player", "Sam")], ran(true, false, "Player is not whitelisted")),
+            ("save.yaml", &server, vec![], ran(true, true, "Saving the game (this may take a moment!)Saved the game")),
+            ("console.yaml", &server, vec![("console_command", "time set day")], ran(true, true, "Set the time to 1000")),
+            ("console.yaml", &server, vec![("console_command", "bogus")], ran(false, false, "Unknown or incomplete command, see below for errorbogus<--[HERE]")),
+            ("save.yaml", &stopped, vec![], ran(false, false, &format!("Not sent: not answering on port {gone}"))),
+        ];
+        // Each is a few seconds of Ansible: run them side by side.
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = cases.iter().map(|(file, folder, fields, _)| scope.spawn(|| minecraft_playbook(&dir, file, folder, fields))).collect();
+            for (run, (file, _, fields, want)) in runs.into_iter().zip(&cases) {
+                assert_eq!(&run.join().unwrap(), want, "{file} {fields:?}");
+            }
+        });
+        let mut sent = rcon.commands();
+        sent.sort();
+        let mut want = vec![said.as_str(), "kick Alex Taking a break", "kick Nobody", "whitelist add Alex", "whitelist remove Sam", "save-all flush", "time set day", "bogus"];
+        want.sort_unstable();
+        assert_eq!(sent, want, "each sent once, one packet at a time");
     }
 
     #[tokio::test]

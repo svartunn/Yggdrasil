@@ -1,0 +1,44 @@
+---
+# Sends any command to the Minecraft server, as typed in its console, over
+# RCON on the game host itself: the Minecraft extension's Console, for admins
+# only. What it changes depends on the command; Yggdrasil itself changes
+# nothing on the host.
+#
+#   yggdrasil run console -l 192.0.2.10 -e '{"console_command": "time set day"}'
+#
+# Fails when the server doesn't know the command or its arguments.
+
+- name: Send a command to the Minecraft server
+  hosts: all
+  gather_facts: false
+  # Root logins don't need sudo (and a bare container may not have it).
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    console_command: ""
+    yggdrasil_form:
+      fields:
+        - name: console_command
+          label: Command
+          required: true
+          help: "As typed in the server console, without the /: time set day"
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the game host with -l, e.g. -l 192.0.2.10"
+        quiet: true
+      run_once: true
+
+    - name: Check there's a command
+      ansible.builtin.assert:
+        that: console_command | trim | length > 0
+        fail_msg: Give the command to send, as typed in the server console.
+        quiet: true
+      run_once: true
+
+  roles:
+    - role: rcon
+      vars:
+        rcon_words: ["{{ console_command }}"]
+        rcon_failed: [Unknown or incomplete command, Incorrect argument for command]

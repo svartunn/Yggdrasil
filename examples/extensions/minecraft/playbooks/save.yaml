@@ -1,0 +1,27 @@
+---
+# Saves the Minecraft world to disk now (save-all flush), over RCON on the
+# game host itself: the Minecraft extension's Save. Done when the server says
+# it's saved, so it suits a schedule before a backup. The server writes its
+# world itself; Yggdrasil changes nothing on the host.
+#
+#   yggdrasil run save -l 192.0.2.10
+
+- name: Save the Minecraft world
+  hosts: all
+  gather_facts: false
+  # Root logins don't need sudo (and a bare container may not have it).
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the game host with -l, e.g. -l 192.0.2.10"
+        quiet: true
+      run_once: true
+
+  roles:
+    - role: rcon
+      vars:
+        rcon_words: [save-all, flush]
+        rcon_failed: [Unable to save the game]

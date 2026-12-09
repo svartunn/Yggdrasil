@@ -14,8 +14,8 @@ extensions the server has: devices install nothing.
 
 The repository has a complete one, not packaged:
 [`examples/extensions/minecraft`](../../examples/extensions/minecraft/README.md),
-which reads a Minecraft Java server's players and tick time over RCON on the
-game host itself.
+which reads a Minecraft Java server's players and tick time and sends its
+everyday commands, over RCON on the game host itself.
 
 ## The folder
 
@@ -170,6 +170,11 @@ Every probe of the extension gets every setting, after its own `host` and
 input like the rest of a probe's settings, never on a command line
 ([Probes](probes.md#what-it-gets-and-what-it-prints)). They're stored in the setting
 `extension_settings` ([data](../data.md)); removing the extension removes them.
+
+Every run of one of its playbooks gets them too, wherever it starts (an action,
+the Playbooks page, a schedule, a retry, `yggdrasil run`): as extra variables of
+the same names (`{{ server_folder }}`), each marked unsafe so Ansible never
+evaluates `{{ }}` in one, ahead of the run's own `-e`, which can override one.
 
 Code: `ygg-core/src/extension.rs` (the manifest and its settings),
 `ygg-service/src/extensions.rs` (loading, the checks, adding and removing, the

@@ -218,6 +218,11 @@ update fail at its final ABOM scan (2026-11-30).
 - **Extra vars from the Docker page and elsewhere are built in Rust**
   (`ygg-core/src/docker.rs` `extra_vars`) and reject `{`/`}`. Keep that for any
   new code that builds `-e` from host data.
+- **Typed form values are values.** The window sends a field's typed text
+  marked unsafe (`{"__ansible_unsafe": …}`), so a `{{` in it is never
+  evaluated. Pass it on as it is (an `argv` item, `stdin`), never into a shell.
+  An extension's playbooks get its settings the same way, as extra variables
+  of their names.
 - **Passwords only via prompt** (`-k`/`-K`, the form's password fields), passed
   through the environment and redacted from logs. Never a variable, never a file.
 - **Schedules run unattended**: a playbook meant for schedules must work with

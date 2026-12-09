@@ -1,0 +1,47 @@
+---
+# Kicks a player off the Minecraft server, over RCON on the game host itself:
+# the Minecraft extension's Kick. They can join again. Changes nothing on the
+# host (the RCON client is streamed in, never stored there).
+#
+#   yggdrasil run kick -l 192.0.2.10 -e '{"player": "Alex", "reason": "Back after the restart"}'
+#
+# Fails when no player of that name is online.
+
+- name: Kick a player off the Minecraft server
+  hosts: all
+  gather_facts: false
+  # Root logins don't need sudo (and a bare container may not have it).
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    player: ""
+    reason: ""
+    yggdrasil_form:
+      fields:
+        - name: player
+          label: Player
+          required: true
+          help: Their name in the game.
+        - name: reason
+          label: Reason
+          help: Shown to them as they're kicked (optional).
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the game host with -l, e.g. -l 192.0.2.10"
+        quiet: true
+      run_once: true
+
+    - name: Check the player's name
+      ansible.builtin.assert:
+        that: player is match('^[A-Za-z0-9_]{1,16}$')
+        fail_msg: "A player's name is 1 to 16 letters, digits and _, so {{ player }} isn't one."
+        quiet: true
+      run_once: true
+
+  roles:
+    - role: rcon
+      vars:
+        rcon_words: [kick, "{{ player }}", "{{ reason }}"]
+        rcon_failed: [No player was found]

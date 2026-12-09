@@ -32,7 +32,29 @@ import sys
 YGG = globals().get("YGG") or {"host": "127.0.0.1", "name": "here", "server_folder": (sys.argv[1:] or [""])[0]}
 
 
-# ---- server.properties ----
+# ---- the RCON client: the same in probes/players.py and playbooks/roles/rcon/files/rcon.py (a test checks) ----
+
+def fail(why):
+    print(why, file=sys.stderr)
+    sys.exit(1)
+
+
+def on(value):
+    """A true or false setting, as Java reads it."""
+    return value.strip().lower() == "true"
+
+
+def own(address):
+    """Whether every address a name stands for is this host's own (it can be
+    bound to here), so RCON there never leaves the host."""
+    try:
+        for family, kind, proto, _, sockaddr in socket.getaddrinfo(address, 0, type=socket.SOCK_STREAM):
+            with socket.socket(family, kind, proto) as s:
+                s.bind(sockaddr)
+        return True
+    except OSError:
+        return False
+
 
 def read_properties(path):
     """A Java properties file, read as the server reads it: key=value, key:value
@@ -84,7 +106,6 @@ def unescape(text):
     return re.sub(r"\\(u[0-9a-fA-F]{4}|.)", one, text, flags=re.S)
 
 
-# ---- RCON client ----
 # The packet format the server speaks: a little-endian length, then an id, a
 # type and a body ending in two zero bytes. One request at a time: the
 # server reads a packet at a time and hangs up on a client that sends two at
@@ -93,6 +114,7 @@ def unescape(text):
 LOGIN, COMMAND = 3, 2
 PIECE = 4096          # the server sends a longer answer in pieces of this many bytes
 TIMEOUT = 5           # seconds to wait for each answer
+COLOUR = re.compile("\u00a7.", re.S)     # the § codes some servers colour answers with
 
 
 class Refused(Exception):
@@ -163,71 +185,50 @@ class Rcon:
     def close(self):
         self.conn.close()
 
-# ---- end of the RCON client ----
 
-
-def fail(why):
-    print(why, file=sys.stderr)
-    sys.exit(1)
-
-
-def on(value):
-    """A true or false setting, as Java reads it."""
-    return value.strip().lower() == "true"
-
-
-def own(address):
-    """Whether every address a name stands for is this host's own (it can be
-    bound to here), so RCON there never leaves the host."""
+def answers(folder, commands):
+    """server.properties in the server folder, and the server's answer to each
+    command over RCON on this host (127.0.0.1, or its server-ip when that's
+    one of this host's addresses). Fails, saying why, when it can't."""
+    folder = (folder or "").strip()
+    if not folder:
+        fail("no server folder: an admin sets it in the extension's Settings")
+    path = os.path.join(folder, "server.properties")
     try:
-        for family, kind, proto, _, sockaddr in socket.getaddrinfo(address, 0, type=socket.SOCK_STREAM):
-            with socket.socket(family, kind, proto) as s:
-                s.bind(sockaddr)
-        return True
+        props = read_properties(path)
+    except FileNotFoundError:
+        fail("there's no server.properties in %s" % folder)
+    except OSError as e:
+        fail("can't read %s: %s" % (path, e.strerror))
+    if not on(props.get("enable-rcon", "false")):
+        fail("RCON is off: the server needs enable-rcon=true in server.properties, then a restart")
+    password = props.get("rcon.password", "")
+    if not password:
+        fail("RCON is off: server.properties has no rcon.password")
+    number = props.get("rcon.port", "").strip()
+    port = int(number) if re.fullmatch(r"[0-9]{1,5}", number) and 0 < int(number) < 65536 else 25575
+    # The server listens for RCON on its server-ip when it has one.
+    address = props.get("server-ip", "").strip() or "127.0.0.1"
+    if not own(address):
+        fail("server-ip in server.properties, %s, isn't an address of this host" % address)
+    try:
+        rcon = Rcon(address, port, password)
+        try:
+            return props, [COLOUR.sub("", rcon.ask(c)) for c in commands]
+        finally:
+            rcon.close()
+    except Refused:
+        fail("RCON refused the password in server.properties (the server reads it when it starts)")
     except OSError:
-        return False
+        fail("not answering on %s" % ("port %d" % port if address == "127.0.0.1" else "%s port %d" % (address, port)))
+
+# ---- end of the RCON client ----
 
 
 LIST = re.compile(r"There are (\d+)\s*(?:of a max of|out of maximum|/)\s*(\d+) players online:?(.*)", re.S)
 TICK = re.compile(r"Average time per tick: ([0-9]+(?:\.[0-9]+)?) ?ms")
-COLOUR = re.compile("§.", re.S)     # the § codes some servers colour answers with
 
-folder = (YGG.get("server_folder") or "").strip()
-if not folder:
-    fail("no server folder: an admin sets it in the extension's Settings")
-path = os.path.join(folder, "server.properties")
-try:
-    props = read_properties(path)
-except FileNotFoundError:
-    fail("there's no server.properties in %s" % folder)
-except OSError as e:
-    fail("can't read %s: %s" % (path, e.strerror))
-
-if not on(props.get("enable-rcon", "false")):
-    fail("RCON is off: the server needs enable-rcon=true in server.properties, then a restart")
-password = props.get("rcon.password", "")
-if not password:
-    fail("RCON is off: server.properties has no rcon.password")
-number = props.get("rcon.port", "").strip()
-port = int(number) if re.fullmatch(r"[0-9]{1,5}", number) and 0 < int(number) < 65536 else 25575
-# The server listens for RCON on its server-ip when it has one.
-address = props.get("server-ip", "").strip() or "127.0.0.1"
-if not own(address):
-    fail("server-ip in server.properties, %s, isn't an address of this host" % address)
-where = "port %d" % port if address == "127.0.0.1" else "%s port %d" % (address, port)
-
-try:
-    rcon = Rcon(address, port, password)
-    try:
-        players = COLOUR.sub("", rcon.ask("list"))
-        tick = COLOUR.sub("", rcon.ask("tick query"))
-    finally:
-        rcon.close()
-except Refused:
-    fail("RCON refused the password in server.properties (the server reads it when it starts)")
-except OSError:
-    fail("not answering on %s" % where)
-
+props, (players, tick) = answers(YGG.get("server_folder"), ["list", "tick query"])
 found = LIST.search(players)
 if not found:
     fail("the server's answer to list doesn't read: %s" % " ".join(players.split())[:200])

@@ -1,0 +1,37 @@
+---
+# Says a message to everyone on the Minecraft server, over RCON on the game
+# host itself: the Minecraft extension's Say. Changes nothing on the host (the
+# RCON client is streamed in, never stored there).
+#
+#   yggdrasil run say -l 192.0.2.10 -e '{"message": "Back in five minutes"}'
+#
+# Run with no message, as a schedule runs it, it says its default: a warning
+# before a nightly stop.
+
+- name: Say something on the Minecraft server
+  hosts: all
+  gather_facts: false
+  # Root logins don't need sudo (and a bare container may not have it).
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    message: The server stops in 5 minutes.
+    yggdrasil_form:
+      fields:
+        - name: message
+          label: Message
+          required: true
+          help: "Everyone in the game sees it, marked [Rcon]. A schedule says: The server stops in 5 minutes."
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the game host with -l, e.g. -l 192.0.2.10"
+        quiet: true
+      run_once: true
+
+  roles:
+    - role: rcon
+      vars:
+        rcon_words: [say, "{{ message }}"]
+        rcon_done: "Said: {{ message }}"

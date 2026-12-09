@@ -6,9 +6,13 @@ Part of the probes and extensions spec (`../spec.md`).
 
 **Blocked by:** 11 (Extension actions), 12 (Minecraft statistics)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Each playbook passes the syntax check and shows its form; Console is admin-only.
-- [ ] Each sends the right command and shows the server's reply in the run log, tested against the fake RCON server (seam 3).
-- [ ] Player names and messages pass through as values and are never run by a shell.
+- [x] Each playbook passes the syntax check and shows its form; Console is admin-only.
+- [x] Each sends the right command and shows the server's reply in the run log, tested against the fake RCON server (seam 3).
+- [x] Player names and messages pass through as values and are never run by a shell.
 - [ ] Checked on the owner's Minecraft server only with their permission.
+
+## Comments
+
+- 2026-12-08: Done on branch `probes-and-extensions`. Six playbooks in `examples/extensions/minecraft/playbooks/` (say, kick, whitelist-add, whitelist-remove, save, console), each a form and a few checks around a shared `rcon` role, which streams `files/rcon.py` into `python3 -` with the command's words as separate argv items (no shell) and reports the server's answer. `rcon.py` repeats the probe's RCON client word for word between marked lines (`players.py` now keeps everything shared there, including the checks of `server.properties`), and a test keeps the two the same. Two changes outside the extension, both needed for "pass through as values": the window now sends a form's typed text marked unsafe (`{"__ansible_unsafe": …}`), since ansible-core 2.20 was found to evaluate `{{ }}` in a plain JSON `-e`; and the service gives every run of an extension's playbook the extension's settings the same way, ahead of the run's own `-e` (the spec has the playbooks use "the configured server folder", which only the probes got). Player names are checked (1–16 letters, digits, `_`), so `@a` never reaches the server. Vanilla's answers decide the outcome: "No player was found", "That player does not exist", an unknown command and a failed save fail the host after the report; "already whitelisted" and "not whitelisted" are unchanged. Save is `save-all flush`, so it ends when the world is on disk. Schedules have no per-step variables, so Say has a default message for unattended runs ("The server stops in 5 minutes."), named in its field's help. `--check` reports "Would send: …". Seam 3: the service test adds the real folder (syntax checks pass), checks each form and Console's admin role, then runs ten cases for real with `ansible-playbook -c local`, side by side, against the fake RCON: a message with `{{ 6 * 7 }}`, quotes and `$(id)` arrives as typed, `@a` isn't sent, refusals fail, a stopped server says "Not sent: not answering on port N". Not done yet: the check on the owner's server, which waits for their permission (these change the game).

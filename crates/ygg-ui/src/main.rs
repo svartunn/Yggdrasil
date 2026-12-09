@@ -2641,7 +2641,7 @@ mod tests {
         settle(&mut rt);
         let start = rx.try_iter().find_map(|c| if let Cmd::Start(start) = c { Some(start) } else { None }).expect("a run");
         assert!(matches!(&start.kind, RunKind::Playbook { path } if path == std::path::Path::new("/ext/game/playbooks/say.yaml")), "{:?}", start.kind);
-        assert_eq!((start.options.limit.as_deref(), start.options.extra_vars.as_slice()), (Some("192.0.2.10"), [r#"{"message":"hello"}"#.to_owned()].as_slice()));
+        assert_eq!((start.options.limit.as_deref(), start.options.extra_vars.as_slice()), (Some("192.0.2.10"), [r#"{"message":{"__ansible_unsafe":"hello"}}"#.to_owned()].as_slice()));
         assert!(rt.state.extension_action.is_none(), "the form closes once the run is asked for");
 
         // Elsewhere too, an admin's action is for admins: no Run on the Playbooks page.
@@ -3325,7 +3325,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
         click(&mut rt, "run");
         let start = started(&rx).expect("Run didn't start");
-        assert_eq!(start.options.extra_vars, [r#"{"ansible_user":"admin","ssh_key":"truenas"}"#]);
+        // Typed text goes marked unsafe (never read as a template); a picked key as it is.
+        assert_eq!(start.options.extra_vars, [r#"{"ansible_user":{"__ansible_unsafe":"admin"},"ssh_key":"truenas"}"#]);
         assert_eq!(start.options.limit.as_deref(), Some("198.51.100.221"));
     }
 
@@ -3396,7 +3397,7 @@ mod tests {
         let start = started(&rx).expect("Run didn't start");
         assert_eq!(
             start.options.extra_vars,
-            [r#"{"compose_project":"docker","docker_action":"up"}"#, r#"{"compose_dir":"/srv/docker"}"#],
+            [r#"{"compose_project":{"__ansible_unsafe":"docker"},"docker_action":"up"}"#, r#"{"compose_dir":"/srv/docker"}"#],
             "the hidden container field isn't sent; typed variables come last"
         );
     }

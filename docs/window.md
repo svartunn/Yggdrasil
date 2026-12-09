@@ -204,9 +204,11 @@ vars:
 
 Each field is read on its own, so one broken entry doesn't hide the rest.
 
-**What Run sends.** Filled-in, shown fields go as one JSON `--extra-vars`. Then
-the **Extra variables** line, if any, as a second one, so it wins (a later `-e`
-beats an earlier one). That line takes what `-e` takes: `key=value` pairs
+**What Run sends.** Filled-in, shown fields go as one JSON `--extra-vars`. Typed
+text goes marked unsafe (`{"message": {"__ansible_unsafe": "…"}}`), so Ansible
+passes it on as it is and never evaluates `{{ }}` in it; a picked key or choice
+goes as it is. Then the **Extra variables** line, if any, as a second one, so it
+wins (a later `-e` beats an earlier one), exactly as typed. That line takes what `-e` takes: `key=value` pairs
 separated by spaces (values are text), or a JSON object for values with spaces,
 lists or numbers (`{"docker_update_skip": ["docker"]}`). Anything else is refused
 with the reason, and nothing starts. The line is cleared when another playbook is

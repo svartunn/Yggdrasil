@@ -29,7 +29,7 @@ on every host. So the question for each door is who gets through and with what.
 | Paths a client sends | Admins | A host's SSH key must be a file in the service account's `~/.ssh`; playbooks are read and saved only in the playbook folders | `devices.rs` (`check_key_path`), `playbooks.rs` |
 | Playbook text | Admins | Parsed as YAML and `ansible-playbook --syntax-check` before saving; the previous version kept | `ygg-service/src/playbooks.rs` |
 | Ansible's inventory, playbook callbacks | Ansible and playbooks on the server | Server only: refused from any device | `Request::access` |
-| Extensions | Root on the server (`yggdrasil-admin extensions add`) | Server only. A copy is checked (manifest, icon, probes, playbooks) and moved in only if it passes; plain files and folders only, no links; the icon may only be plain shapes, so it can't run, load or link anything; values are shown as plain text. Its hosts and settings are set by admins, and the settings reach its probes as named values on standard input, quoted, never in a command line. Its probes and playbooks run with Yggdrasil's login, so adding one is trusting it like a playbook | `ygg-service/src/extensions.rs`, [ADR 0010](adr/0010-extensions-are-declarative-and-live-on-the-server.md) |
+| Extensions | Root on the server (`yggdrasil-admin extensions add`) | Server only. A copy is checked (manifest, icon, probes, playbooks) and moved in only if it passes; plain files and folders only, no links; the icon may only be plain shapes, so it can't run, load or link anything; values are shown as plain text. Its hosts and settings are set by admins, and the settings reach its probes as named values on standard input, quoted, never in a command line, and its playbooks as extra variables marked unsafe, never evaluated as templates. Its probes and playbooks run with Yggdrasil's login, so adding one is trusting it like a playbook | `ygg-service/src/extensions.rs`, [ADR 0010](adr/0010-extensions-are-declarative-and-live-on-the-server.md) |
 | The device's own files | That device's user | `servers.json` 0600 in a 0700 folder; the shared SSH connection's folder used only if it's 0700 and the user's own | `ygg-ipc/src/transport.rs` |
 | `ssh`'s command line on a device | Whatever's saved in `servers.json` | Server names and `user@host` checked so nothing reads as an option, and `--` before the host; keys only (`PasswordAuthentication=no`), and nothing may ask anything except, in a terminal, the device key's passphrase | `transport.rs` (`SshServer::validate`, `command`) |
 | A server's host key, on a device | You, on the window's Servers page | The fingerprint you compared with the server's console; scanned again before trusting; a different key already trusted is never replaced | `ygg-ui/src/ssh_local.rs` |
@@ -72,6 +72,9 @@ a passphrase (the window's default for a new key) is no use copied without it.
 - **Nothing from a host is trusted as a command.** Values that come from scans
   (Compose project names, folders, container names) are checked before they reach
   Ansible, and anything that looks like an Ansible template (`{`, `}`) is refused.
+- **Typed text is never a template.** A run form's text fields reach Ansible
+  marked unsafe, so `{{ }}` in them is passed on, never evaluated (the Extra
+  variables line goes as typed).
 - **Commands are argv, never a shell string** (except the scripts Yggdrasil
   itself sends over SSH: the read-only scans, and the ones that add or remove its
   own key line, which carry only key characters; and the bridge command sshd

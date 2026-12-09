@@ -108,19 +108,29 @@ impl Live {
 /// If Ansible can't be started, the run is recorded as `Error` and the id is
 /// still returned, so the caller sees why when it follows the run. The record
 /// keeps the schedule or the device that started it (neither: someone on the
-/// server itself). An extension's playbook needs the role its actions name.
+/// server itself). An extension's playbook needs the role its actions name,
+/// and gets the extension's settings.
 pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u64>, by: &Peer) -> Result<RunId> {
     validate(&req)?;
+    let mut extension_settings = None;
     if let RunKind::Playbook { path } = &req.kind {
-        let (root, path) = (state.paths.extensions.clone(), path.clone());
-        let access = tokio::task::spawn_blocking(move || crate::extensions::run_access(&root, &path)).await??;
+        let (root, store, path) = (state.paths.extensions.clone(), state.store.clone(), path.clone());
+        let (access, settings) = tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok((crate::extensions::run_access(&root, &path)?, crate::extensions::run_settings(&root, &store, &path)?))
+        })
+        .await??;
         if !by.allows(access) {
             bail!(by.refusal(access));
         }
+        extension_settings = settings;
     }
     let started_by = by.device().map(str::to_owned);
-    // The record keeps what was asked for; Ansible gets names turned into IPs.
+    // The record keeps what was asked for; Ansible gets names turned into IPs,
+    // and an extension's settings first, so the run's own -e can override one.
     let (asked_kind, asked_options) = (req.kind.clone(), req.options.clone());
+    if let Some(vars) = extension_settings {
+        req.options.extra_vars.insert(0, vars);
+    }
     let left_out = leave_out_unmonitored(state, &mut req).await?;
     let translated = by_name(state, &mut req).await?;
 

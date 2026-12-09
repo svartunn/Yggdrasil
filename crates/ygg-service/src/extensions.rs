@@ -67,22 +67,46 @@ pub fn playbook_dirs(root: &Path) -> Vec<PathBuf> {
     all(root).into_iter().filter(|e| e.info.problem.is_none()).map(|e| root.join(&e.info.id).join("playbooks")).collect()
 }
 
-/// Who may run a playbook: an extension's needs the least role of the actions
-/// that run it (an operator's when none does), and one in the extensions
-/// folder that isn't a playbook of an extension that loads isn't run at all.
-/// Anything else is any playbook's.
-pub fn run_access(root: &Path, path: &Path) -> Result<Access> {
-    let (Ok(inside), Ok(path)) = (root.canonicalize(), path.canonicalize()) else { return Ok(Access::Operate) };
+/// The extension a playbook is part of: its id, its manifest and the
+/// playbook's real path. `None` outside the extensions folder; refused inside
+/// it for anything that isn't a playbook of an extension that loads (a broken
+/// one, the copy a removal keeps), so that's never run.
+fn playbook_owner(root: &Path, path: &Path) -> Result<Option<(String, Manifest, PathBuf)>> {
+    let (Ok(inside), Ok(path)) = (root.canonicalize(), path.canonicalize()) else { return Ok(None) };
     let Some(id) = path.strip_prefix(&inside).ok().and_then(|p| p.components().next()).and_then(|c| c.as_os_str().to_str()) else {
-        return Ok(Access::Operate);
+        return Ok(None);
     };
     let extension = find(root, id).filter(|e| e.playbooks.iter().any(|p| p.path.canonicalize().is_ok_and(|p| p == path)));
     let Some(Extension { manifest: Some(manifest), .. }) = extension else {
         bail!("{} isn't a playbook of an extension that loads: `yggdrasil extensions` lists them", path.display());
     };
+    Ok(Some((id.to_owned(), manifest, path)))
+}
+
+/// Who may run a playbook: an extension's needs the least role of the actions
+/// that run it (an operator's when none does), and one in the extensions
+/// folder that isn't a playbook of an extension that loads isn't run at all.
+/// Anything else is any playbook's.
+pub fn run_access(root: &Path, path: &Path) -> Result<Access> {
+    let Some((_, manifest, path)) = playbook_owner(root, path)? else { return Ok(Access::Operate) };
     let file = path.file_name().and_then(|f| f.to_str());
     let least = manifest.actions.iter().filter(|a| Some(a.playbook.as_str()) == file).map(|a| a.role).min().unwrap_or(Role::Operator);
     Ok(if least == Role::Admin { Access::Admin } else { Access::Operate })
+}
+
+/// What a run of an extension's playbook gets of its settings: one `-e` with
+/// each setting's value by name (empty when it isn't set), each marked unsafe
+/// so Ansible passes it on as it is and never reads `{{ }}` in it as a
+/// template. `None` for any other playbook, or an extension without settings.
+pub fn run_settings(root: &Path, store: &Store, path: &Path) -> Result<Option<String>> {
+    let Some((id, manifest, _)) = playbook_owner(root, path)? else { return Ok(None) };
+    if manifest.settings.is_empty() {
+        return Ok(None);
+    }
+    let saved = settings(store)?;
+    let vars: serde_json::Map<String, serde_json::Value> =
+        probe_settings(&manifest, saved.get(&id)).into_iter().map(|(name, value)| (name, serde_json::json!({ "__ansible_unsafe": value }))).collect();
+    Ok(Some(serde_json::Value::Object(vars).to_string()))
 }
 
 /// The extension with this id, when it loads.

@@ -39,7 +39,19 @@ running Java server.
   who's online, a 7-day chart of players online, and a notice while
   `broadcast-rcon-to-ops` is on (ops then see the commands Yggdrasil sends in
   their game chat).
+- **Its actions**, buttons on its page, each a playbook with its own form:
+  **Say**, **Kick**, **Whitelist add**, **Whitelist remove** and **Save** (the
+  world, `save-all flush`) for operators, and **Console** (any command, as typed
+  in the server console) for admins. Each sends its one command over RCON on
+  the host and shows the server's answer on the Runs page; one the server turns
+  down (no such player online, an unknown command) fails the run. They can be
+  scheduled like any playbook: Say with no message, as a schedule runs it, says
+  "The server stops in 5 minutes."
 
-Neither probe writes anything, to the server's files or anywhere else. The
-password is read on the host for each reading and never leaves it; Yggdrasil
-stores none.
+Nothing here writes anything, to the server's files or anywhere else (the
+server writes its whitelist and world itself). The password is read on the
+host each time and never leaves it; Yggdrasil stores none. The RCON client
+(`playbooks/roles/rcon/files/rcon.py`, also inside `probes/players.py`) is
+streamed in with each probe and playbook and never stored on the host. Player
+names and messages reach it as separate arguments, never through a shell, and
+never as templates.

@@ -1,0 +1,41 @@
+---
+# Sends one command to the Minecraft server's RCON on the host itself, with
+# the RCON client (files/rcon.py) streamed in and never stored there, and
+# reports the server's answer. Each playbook sets:
+#
+#   rcon_words      the command and its arguments, each passed on as it is
+#                   (never through a shell) and joined with spaces
+#   rcon_done       what to report when the server answers nothing (say)
+#   rcon_unchanged  answers that mean there was nothing to do
+#   rcon_failed     answers that mean it didn't happen: the host fails after
+#                   the report
+#
+# server_folder, the server's folder, is the extension's setting, which
+# Yggdrasil passes to its playbooks.
+
+- name: Send it over RCON on the host
+  ansible.builtin.command:
+    argv: "{{ ['python3', '-', server_folder] + rcon_words }}"
+    stdin: "{{ lookup('ansible.builtin.file', 'rcon.py') }}"
+  register: rcon_sent
+  failed_when: false
+  changed_when:
+    - rcon_sent.rc == 0
+    - rcon_unchanged | select('in', rcon_sent.stdout) | list | length == 0
+    - rcon_failed | select('in', rcon_sent.stdout) | list | length == 0
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Would send: ' ~ rcon_words | select | join(' ') if ansible_check_mode
+         else 'Not sent: ' ~ rcon_sent.stderr | trim | split('\n') | last if rcon_sent.rc != 0
+         else rcon_sent.stdout | trim or rcon_done }}
+
+- name: Fail when it didn't happen
+  ansible.builtin.fail:
+    msg: >-
+      {{ rcon_sent.stderr | trim | split('\n') | last if rcon_sent.rc != 0
+         else 'The server answered: ' ~ rcon_sent.stdout | trim }}
+  when:
+    - not ansible_check_mode
+    - rcon_sent.rc != 0 or rcon_failed | select('in', rcon_sent.stdout) | list | length > 0

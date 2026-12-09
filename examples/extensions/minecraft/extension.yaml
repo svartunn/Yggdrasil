@@ -22,3 +22,10 @@ page:
       - { label: Milliseconds per tick, value: players.mspt }
   - table: { label: Who's online, rows: players.names }
   - chart: { label: Players online, value: players.online, days: 7 }
+actions:
+  - { label: Say, playbook: say.yaml }
+  - { label: Kick, playbook: kick.yaml }
+  - { label: Whitelist add, playbook: whitelist-add.yaml }
+  - { label: Whitelist remove, playbook: whitelist-remove.yaml }
+  - { label: Save, playbook: save.yaml }
+  - { label: Console, playbook: console.yaml, role: admin }
