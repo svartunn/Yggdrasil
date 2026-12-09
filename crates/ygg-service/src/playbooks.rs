@@ -364,4 +364,201 @@ mod tests {
         assert_eq!(p.fields[3].kind, "", "a choice with no choices is a text field");
         assert_eq!(p.vars_help, [VarHelp { name: "compose_dir".into(), help: "Where to run it".into() }]);
     }
+
+    use std::path::Path;
+
+    /// sshd's settings in a folder of their own, with the real `sshd` reading
+    /// them (a host key of their own lets it run without root), and the
+    /// accounts the script looks at.
+    struct Sshd {
+        dir: tempfile::TempDir,
+    }
+
+    impl Sshd {
+        /// `None` where there's no sshd or ssh-keygen to test with.
+        fn new(config: &str) -> Option<Sshd> {
+            let sshd = Path::new("/usr/sbin/sshd");
+            let dir = tempfile::tempdir().unwrap();
+            let keygen = std::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", ""]).arg("-f").arg(dir.path().join("hostkey")).status();
+            if !sshd.exists() || !keygen.is_ok_and(|s| s.success()) {
+                eprintln!("skipped: no sshd or ssh-keygen here");
+                return None;
+            }
+            let d = dir.path();
+            std::fs::create_dir_all(d.join("sshd_config.d")).unwrap();
+            std::fs::write(d.join("sshd_config"), config.replace("{dir}", &d.display().to_string())).unwrap();
+            for user in ["alice", "bob"] {
+                std::fs::create_dir_all(d.join(format!("home/{user}/.ssh"))).unwrap();
+            }
+            let home = |u: &str| d.join("home").join(u).display().to_string();
+            std::fs::write(
+                d.join("passwd"),
+                format!("root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::{}:/bin/bash\nbob:x:1001:1001::{}:/bin/bash\nsvc:x:900:900::/var/lib/svc:/sbin/nologin\n", home("alice"), home("bob")),
+            )
+            .unwrap();
+            std::fs::write(d.join("shadow"), "root:$6$r:1::::::\nalice:$6$a:1::::::\nbob:$6$b:1::::::\nsvc:!!:1::::::\n").unwrap();
+            std::fs::write(d.join("home/alice/.ssh/authorized_keys"), "ssh-ed25519 AAAA alice@laptop\n").unwrap();
+            std::fs::write(d.join("home/bob/.ssh/authorized_keys"), "# no key yet\n\n").unwrap();
+            Some(Sshd { dir })
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        /// The script, as the playbook runs it: what it said (or why it
+        /// stopped) and its exit code.
+        fn run(&self, mode: &str, keyless: &str) -> (i32, String) {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks/roles/ssh_passwords/files/ssh-passwords.sh");
+            let out = std::process::Command::new("sh")
+                .arg("-s")
+                .args(["--", mode, keyless])
+                .stdin(std::fs::File::open(script).unwrap())
+                .env("SSHD_CONFIG", self.path("sshd_config"))
+                .env("SSHD_DROPINS", self.path("sshd_config.d"))
+                .env("SSHD_HOSTKEY", self.path("hostkey"))
+                .env("PASSWD_FILE", self.path("passwd"))
+                .env("SHADOW_FILE", self.path("shadow"))
+                .env("SSHD_RELOAD", format!("echo reloaded >> '{}'", self.path("reloads").display()))
+                .output()
+                .unwrap();
+            let said = if out.status.success() { out.stdout } else { out.stderr };
+            (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&said).trim().to_owned())
+        }
+
+        /// sshd's own answer.
+        fn effective(&self, key: &str) -> String {
+            let out = std::process::Command::new("/usr/sbin/sshd")
+                .arg("-T")
+                .arg("-f")
+                .arg(self.path("sshd_config"))
+                .arg("-h")
+                .arg(self.path("hostkey"))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.lines().find_map(|l| l.strip_prefix(&format!("{key} ")).map(str::to_owned)).unwrap_or_default()
+        }
+
+        fn reloads(&self) -> usize {
+            std::fs::read_to_string(self.path("reloads")).map(|t| t.lines().count()).unwrap_or(0)
+        }
+    }
+
+    const INCLUDE: &str = "Include {dir}/sshd_config.d/*.conf\n";
+
+    #[test]
+    fn password_logins_are_judged_by_sshds_own_settings_never_a_commented_line() {
+        // The stock file's commented-out line sets nothing: OpenSSH's default (yes) applies.
+        let Some(sshd) = Sshd::new(&format!("{INCLUDE}#PasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM yes\n")) else { return };
+        let (code, said) = sshd.run("check", "stop");
+        assert_eq!(code, 0);
+        assert!(said.starts_with("Password logins are on (PasswordAuthentication left at OpenSSH's default, yes, as a commented-out line sets nothing)."), "{said}");
+        assert!(said.ends_with("as they have no key: bob."), "root signs in with a key only already, svc can't log in: {said}");
+        assert_eq!(sshd.effective("passwordauthentication"), "yes", "the check changed nothing");
+
+        // Bob would lose SSH access: stop, unless told to go ahead.
+        let (code, said) = sshd.run("off", "stop");
+        assert_eq!((code, said.as_str()), (5, "Not turned off: these accounts sign in with a password and have no SSH key, so they'd lose SSH access: bob. Give them a key first, or choose to turn passwords off anyway."));
+        assert_eq!((sshd.effective("passwordauthentication").as_str(), sshd.reloads()), ("yes", 0));
+        let (code, said) = sshd.run("off", "anyway");
+        assert_eq!(code, 0, "{said}");
+        assert!(said.starts_with(&format!("Turned password logins off in {}, and reloaded sshd;", sshd.path("sshd_config.d/00-yggdrasil-passwords.conf").display())), "{said}");
+        assert!(said.ends_with("can't sign in over SSH now: bob."), "{said}");
+        assert_eq!((sshd.effective("passwordauthentication").as_str(), sshd.effective("kbdinteractiveauthentication").as_str(), sshd.reloads()), ("no", "no", 1));
+
+        // Done is done.
+        assert_eq!(sshd.run("off", "stop"), (0, "Password logins are off already (PasswordAuthentication no): only keys sign in.".to_owned()));
+        assert_eq!(sshd.reloads(), 1);
+    }
+
+    #[test]
+    fn turning_password_logins_off_names_the_line_and_undoes_what_doesnt_take() {
+        // A drop-in that allows them, as cloud-init's does: Yggdrasil's own file comes first.
+        let Some(sshd) = Sshd::new(&format!("{INCLUDE}UsePAM yes\n")) else { return };
+        std::fs::write(sshd.path("home/bob/.ssh/authorized_keys"), "ssh-ed25519 BBBB bob@laptop\n").unwrap();
+        std::fs::write(sshd.path("sshd_config.d/50-cloud-init.conf"), "# comment\nPasswordAuthentication yes\n").unwrap();
+        let (_, said) = sshd.run("check", "stop");
+        let cloud = sshd.path("sshd_config.d/50-cloud-init.conf");
+        assert!(said.contains(&format!("PasswordAuthentication yes in {}, line 2", cloud.display())), "{said}");
+        assert!(said.contains("KbdInteractiveAuthentication left at OpenSSH's default, yes, with PAM asking for the password"), "{said}");
+        assert!(said.ends_with("locks nobody out: every account that signs in with a password has an SSH key."), "{said}");
+        assert_eq!(sshd.run("off", "stop").0, 0);
+        assert_eq!(sshd.effective("passwordauthentication"), "no");
+        std::fs::remove_file(sshd.path("sshd_config.d/00-yggdrasil-passwords.conf")).unwrap();
+
+        // One that sorts before Yggdrasil's wins: the change is undone, and says which.
+        std::fs::write(sshd.path("sshd_config.d/00-aaa.conf"), "PasswordAuthentication yes\n").unwrap();
+        let (code, said) = sshd.run("off", "stop");
+        assert_eq!(code, 4);
+        assert!(said.starts_with("Another setting keeps password logins on (PasswordAuthentication yes in") && said.contains("00-aaa.conf, line 1") && said.ends_with("so the change was undone."), "{said}");
+        assert!(!sshd.path("sshd_config.d/00-yggdrasil-passwords.conf").exists(), "undone");
+        assert_eq!(sshd.reloads(), 1, "only the change that took reloaded sshd");
+    }
+
+    #[test]
+    fn turning_password_logins_off_without_an_include_or_when_every_login_needs_one() {
+        // No Include of sshd_config.d: the settings go first in sshd_config, the file as it was kept.
+        let original = "PasswordAuthentication yes\nUsePAM no\n";
+        let Some(sshd) = Sshd::new(original) else { return };
+        std::fs::write(sshd.path("home/bob/.ssh/authorized_keys"), "ssh-ed25519 BBBB bob@laptop\n").unwrap();
+        let (code, said) = sshd.run("off", "stop");
+        assert_eq!(code, 0, "{said}");
+        assert!(said.starts_with(&format!("Turned password logins off in {},", sshd.path("sshd_config").display())), "{said}");
+        assert_eq!(std::fs::read_to_string(sshd.path("sshd_config.yggdrasil-passwords-before")).unwrap(), original);
+        assert_eq!(sshd.effective("passwordauthentication"), "no");
+
+        // Every way in needs a password too: off would lock everyone out.
+        let Some(sshd) = Sshd::new(&format!("{INCLUDE}PasswordAuthentication yes\nAuthenticationMethods publickey,password\n")) else { return };
+        let (code, said) = sshd.run("off", "anyway");
+        assert_eq!(code, 6, "{said}");
+        assert!(said.contains("AuthenticationMethods publickey,password"), "{said}");
+        assert_eq!(sshd.effective("passwordauthentication"), "yes");
+    }
+
+    #[test]
+    fn the_password_logins_playbook_says_what_it_would_do_then_does_it() {
+        let Some(sshd) = Sshd::new(&format!("{INCLUDE}#PasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM yes\n")) else { return };
+        std::fs::write(sshd.path("home/bob/.ssh/authorized_keys"), "ssh-ed25519 BBBB bob@laptop\n").unwrap();
+        let playbooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        // The playbook on this machine (-c local), its script pointed at the
+        // test's sshd settings; `true` stands in for the CLI that asks for the scan.
+        let run = |check: bool| {
+            let out = std::process::Command::new("ansible-playbook")
+                .arg(playbooks.join("turn-off-ssh-password-logins.yaml"))
+                .args(["-i", "localhost,", "-c", "local", "--limit=localhost"])
+                .args(check.then_some("--check"))
+                .current_dir(&playbooks)
+                .env("ANSIBLE_STDOUT_CALLBACK", "ansible.posix.jsonl")
+                .env("ANSIBLE_LOCALHOST_WARNING", "0")
+                .env("ANSIBLE_RETRY_FILES_ENABLED", "0")
+                .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
+                .env("SSHD_CONFIG", sshd.path("sshd_config"))
+                .env("SSHD_DROPINS", sshd.path("sshd_config.d"))
+                .env("SSHD_HOSTKEY", sshd.path("hostkey"))
+                .env("PASSWD_FILE", sshd.path("passwd"))
+                .env("SHADOW_FILE", sshd.path("shadow"))
+                .env("SSHD_RELOAD", "true")
+                .env("YGG_CLI", "true")
+                .output()
+                .expect("ansible-playbook runs");
+            let (mut report, mut scanned) = (String::new(), false);
+            for event in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+                match event["task"]["name"].as_str() {
+                    Some("ssh_passwords : Report") => report = event["hosts"]["localhost"]["msg"].as_str().unwrap_or_default().to_owned(),
+                    Some("abom_scan : Scan with ABOM") => scanned = true,
+                    _ => {}
+                }
+            }
+            (out.status.success(), report, scanned)
+        };
+        let (ok, report, scanned) = run(true);
+        assert!(ok && !scanned, "a dry run changes nothing: {report}");
+        assert!(report.starts_with("Password logins are on (PasswordAuthentication left at OpenSSH's default, yes, as a commented-out line sets nothing)."), "{report}");
+        assert_eq!(sshd.effective("passwordauthentication"), "yes");
+        let (ok, report, scanned) = run(false);
+        assert!(ok && scanned, "a change is scanned: {report}");
+        assert!(report.starts_with("Turned password logins off in"), "{report}");
+        assert_eq!(sshd.effective("passwordauthentication"), "no");
+    }
 }

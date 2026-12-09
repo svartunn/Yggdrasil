@@ -1,0 +1,4 @@
+---
+# stop: change nothing while an account that signs in with a password has no
+# SSH key; anyway: turn password logins off regardless.
+ssh_passwords_keyless: stop

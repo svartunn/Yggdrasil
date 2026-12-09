@@ -157,7 +157,7 @@ pub struct State {
     /// An extension's Settings, while open.
     pub extension_settings: Option<extensions::SettingsForm>,
     /// The extension action whose run form is open.
-    pub extension_action: Option<extensions::ActionForm>,
+    pub run_dialog: Option<playbooks::RunDialog>,
     /// The probe whose script is open, and the script once it's here.
     pub probe_open: Option<String>,
     pub probe_script: Option<Result<ygg_ipc::ProbeDetail, String>>,
@@ -1150,7 +1150,7 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         extension_host: None,
         extension_host_open: false,
         extension_settings: None,
-        extension_action: None,
+        run_dialog: None,
         probe_open: None,
         probe_script: None,
         probe_hosts_form: None,
@@ -1492,6 +1492,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     status::dialogs(s, &k, &mut layer);
     schedules::dialogs(s, &k, &mut layer);
     extensions::dialogs(s, &k, &mut layer);
+    playbooks::run_dialog(s, &k, &mut layer);
     // The navigation rail sits beside the split, not in it: the split's own
     // sidebar can only be open or hidden, not shrunk to icons.
     let window = row().key("window").w_full().h_full().child(nav::rail(s, &k, cx.titlebar_inset())).child(split.build(&k).grow(1.0).min_w(0.0));
@@ -2329,6 +2330,98 @@ mod tests {
         assert!(helps.iter().any(|h| h.contains("Reboot:") && h.contains("TrueNAS:")));
     }
 
+    /// The Security page on one host whose SSH allows password logins, with
+    /// Yggdrasil's playbook that turns them off on the server.
+    fn password_finding_state(role: ygg_core::device::Role) -> (State, mpsc::Receiver<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        s.error = None;
+        s.loaded = true;
+        s.cmd = Some(tx);
+        s.me = (Some("laptop".into()), role);
+        s.page = Page::Abom;
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        s.hosts = vec![Host::new(ip)];
+        let abom = ygg_core::abom::Abom {
+            ip,
+            scanned_at: 0,
+            error: None,
+            hostname: None,
+            os: None,
+            kernel: None,
+            arch: None,
+            virtualization: None,
+            package_manager: None,
+            packages: vec![],
+            ports: vec![],
+            kernel_installed: None,
+            ssh: Some(ygg_core::abom::SshConfig {
+                source: "sshd -T".into(),
+                password_authentication: Some("yes".into()),
+                permit_root_login: Some("prohibit-password".into()),
+                password_set_by: Some(String::new()),
+                ..Default::default()
+            }),
+            firewall: None,
+            certs: vec![],
+            notes: vec![],
+            docker: None,
+            os_id: None,
+            os_version_id: None,
+            advisories: None,
+            running_kernel_package: None,
+        };
+        s.abom = vec![abom.summary()];
+        s.abom_detail = Some(abom);
+        s.abom_table.select(ip.to_string());
+        s.playbooks = vec![PlaybookInfo {
+            path: "/usr/share/yggdrasil/playbooks/turn-off-ssh-password-logins.yaml".into(),
+            title: Some("Turn off SSH password logins".into()),
+            fields: vec![ygg_ipc::PlaybookField {
+                name: "keyless_accounts".into(),
+                label: "Accounts without a key".into(),
+                help: String::new(),
+                kind: "choice".into(),
+                required: false,
+                choices: ["stop", "anyway"].map(|v| ygg_ipc::FieldChoice { value: v.into(), label: v.into(), help: String::new() }).to_vec(),
+                show_if: None,
+            }],
+            asks_password: false,
+            vars_help: vec![],
+            builtin: true,
+            extension: None,
+        }];
+        (s, rx)
+    }
+
+    #[test]
+    fn a_password_finding_says_why_and_offers_its_fix_to_operators() {
+        use ygg_core::device::Role;
+        let (s, _rx) = password_finding_state(Role::Viewer);
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t.contains("PasswordAuthentication is yes: no line sets it (commented-out ones don't count), so OpenSSH's default applies")), "{t:?}");
+        assert!(rt.find("finding-ssh-passwords/fix-finding/button").is_none(), "viewers run nothing");
+
+        let (s, rx) = password_finding_state(Role::Operator);
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "finding-ssh-passwords/fix-finding/button");
+        settle(&mut rt);
+        // Its own run form, for this host, with Dry run there to try it first.
+        assert!(texts(&rt).iter().any(|t| t == "Turn off SSH password logins"));
+        assert!(texts(&rt).iter().any(|t| t == "Dry run (check)"));
+        assert_eq!(rt.state.form.limit.text, "192.0.2.10");
+        rt.update(|s, _| s.form.check = true);
+        click(&mut rt, "run-dialog-run");
+        settle(&mut rt);
+        let start = rx.try_iter().find_map(|c| if let Cmd::Start(start) = c { Some(start) } else { None }).expect("a run");
+        assert!(matches!(&start.kind, RunKind::Playbook { path } if path.ends_with("turn-off-ssh-password-logins.yaml")), "{:?}", start.kind);
+        assert_eq!((start.options.limit.as_deref(), start.options.check), (Some("192.0.2.10"), true));
+        assert!(rt.state.run_dialog.is_none());
+    }
+
     #[test]
     fn built_in_schedules_change_their_timing() {
         use ygg_core::schedule::{SystemJob, SystemTiming};
@@ -2633,16 +2726,16 @@ mod tests {
         settle(&mut rt);
         assert!(texts(&rt).iter().any(|t| t == "Say"), "titled by the action");
         assert_eq!(rt.state.form.limit.text, "192.0.2.10");
-        click(&mut rt, "ext-action-run");
+        click(&mut rt, "run-dialog-run");
         settle(&mut rt);
         assert!(texts(&rt).iter().any(|t| t == "Message is needed to run this."), "{:?}", texts(&rt));
         type_into(&mut rt, "field-message", "hello");
-        click(&mut rt, "ext-action-run");
+        click(&mut rt, "run-dialog-run");
         settle(&mut rt);
         let start = rx.try_iter().find_map(|c| if let Cmd::Start(start) = c { Some(start) } else { None }).expect("a run");
         assert!(matches!(&start.kind, RunKind::Playbook { path } if path == std::path::Path::new("/ext/game/playbooks/say.yaml")), "{:?}", start.kind);
         assert_eq!((start.options.limit.as_deref(), start.options.extra_vars.as_slice()), (Some("192.0.2.10"), [r#"{"message":{"__ansible_unsafe":"hello"}}"#.to_owned()].as_slice()));
-        assert!(rt.state.extension_action.is_none(), "the form closes once the run is asked for");
+        assert!(rt.state.run_dialog.is_none(), "the form closes once the run is asked for");
 
         // Elsewhere too, an admin's action is for admins: no Run on the Playbooks page.
         rt.update(|s, _| {

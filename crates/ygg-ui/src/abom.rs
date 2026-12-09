@@ -384,6 +384,27 @@ fn ssh_rows(k: &Kit, ssh: &SshConfig) -> Vec<El> {
     ]
 }
 
+/// Yggdrasil's playbook that turns SSH password logins off: the password findings' fix.
+pub const PASSWORDS_PLAYBOOK: &str = "turn-off-ssh-password-logins.yaml";
+
+/// A finding's fix, where Yggdrasil has one and this window may run it: for
+/// the password findings, the playbook that turns password logins off, its
+/// run form opened for this host (with Dry run there to try it first).
+fn fix_button(s: &State, k: &Kit, ip: std::net::IpAddr, finding: &str) -> El {
+    let fixable = matches!(finding, "ssh-passwords" | "ssh-root-password");
+    let playbook = s.playbooks.iter().find(|p| p.builtin && p.path.file_name().is_some_and(|n| n == PASSWORDS_PLAYBOOK));
+    let (true, true, Some(p)) = (fixable, s.can_operate(), playbook) else { return rune::el().key("fix-finding") };
+    let (label, path) = (p.title.clone().unwrap_or_else(|| "Turn off SSH password logins".into()), p.path.clone());
+    let button = Button::new("Turn off…")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State| crate::playbooks::open_run_dialog(s, label.clone(), path.clone(), ip))
+        .build(k)
+        .help("Turn off SSH password logins on this host (its form has Dry run, to see what it would do first)")
+        .key("button");
+    row().key("fix-finding").child(button)
+}
+
 /// Findings, then SSH, firewall, kernel, certificates and open ports.
 fn security_panel(s: &State, a: &Abom, k: &Kit) -> El {
     let (gold, mint, base, muted) = (theme::color(theme::GOLD), theme::color(theme::MINT), k.c.text_base, theme::muted());
@@ -415,6 +436,7 @@ fn security_panel(s: &State, a: &Abom, k: &Kit) -> El {
                 .gap(8.0)
                 .items_start()
                 .child(dot_line(k, gold, base, f.text.clone()).grow(1.0).shrink())
+                .child(fix_button(s, k, a.ip, &f.key))
                 .child(crate::accepted::button(s, k, "accept-finding".into(), a.ip, ygg_core::accept::finding(&f.key), f.text.clone())),
         );
     }

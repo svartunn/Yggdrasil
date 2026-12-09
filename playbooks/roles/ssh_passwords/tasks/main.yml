@@ -1,0 +1,27 @@
+---
+# Turns SSH password logins off on the host, or in a dry run (--check) says
+# what that would do and who it would lock out, with files/ssh-passwords.sh
+# streamed in (nothing is left on the host): sshd's own settings decide, the
+# change is Yggdrasil's own file, checked before sshd reloads and undone if it
+# doesn't take. Registers ssh_passwords, changed when it turned them off.
+
+- name: Turn password logins off (a dry run only reads)
+  ansible.builtin.command:
+    argv: [sh, -s, --, "{{ 'check' if ansible_check_mode else 'off' }}", "{{ ssh_passwords_keyless }}"]
+    stdin: "{{ lookup('ansible.builtin.file', 'ssh-passwords.sh') }}"
+  register: ssh_passwords
+  check_mode: false  # in a dry run the script only reads
+  failed_when: false
+  changed_when: ssh_passwords.rc == 0 and ssh_passwords.stdout is match('Turned')
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ ssh_passwords.stdout | trim if ssh_passwords.rc == 0
+         else ssh_passwords.stderr | trim | split('\n') | last }}
+
+- name: Stop where it couldn't
+  ansible.builtin.fail:
+    msg: >-
+      {{ ssh_passwords.stderr | trim | split('\n') | last }}
+  when: ssh_passwords.rc != 0

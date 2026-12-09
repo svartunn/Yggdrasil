@@ -158,7 +158,7 @@ The largest record (arr's is 824 packages and 23 ports):
  "ssh": {"source": "sshd -T", "permit_root_login": "without-password",
          "password_authentication": "yes", "kbd_interactive_authentication": "no",
          "pubkey_authentication": "yes", "permit_empty_passwords": "no",
-         "x11_forwarding": "yes", "ports": [22]},
+         "x11_forwarding": "yes", "ports": [22], "use_pam": "yes", "password_set_by": ""},
  "firewall": {"kind": "firewalld",
               "details": ["Zone: public", "Allowed services: cockpit dhcpv6-client ssh"]},
  "certs": [{"port": 9090, "subject": "O=9797…, CN=docker1", "issuer": "O=9797…, CN=docker1",

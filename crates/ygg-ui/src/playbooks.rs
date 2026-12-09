@@ -11,7 +11,7 @@ use ygg_core::schedule::{SystemJob, describe};
 use ygg_ipc::{Password, PlaybookInfo, ProbeDetail, ProbeInfo, ProbeSource, StartRun};
 
 use crate::data::Cmd;
-use crate::{PageView, State, rows, theme};
+use crate::{PageView, RunForm, State, rows, theme};
 
 fn name(p: &PlaybookInfo) -> String {
     p.path.file_stem().map_or_else(|| p.path.display().to_string(), |s| s.to_string_lossy().into_owned())
@@ -1021,6 +1021,60 @@ pub fn fields(card: El, s: &State, k: &Kit, p: &PlaybookInfo, layer: &mut Vec<El
         card = card.child(text(e.clone()).font(k.ty.ui).color(theme::color(theme::EMBER)).wrap().key("run-error"));
     }
     card
+}
+
+/// A playbook's run form in a dialog of its own, for one host (an
+/// extension's action, a finding's fix): its values are `State::form`, as on
+/// the Playbooks page.
+pub struct RunDialog {
+    pub label: String,
+    pub path: std::path::PathBuf,
+    /// Which opening this is (it keys the scroll area, so each starts at the top).
+    pub opened: u64,
+}
+
+/// Opens a playbook's run form in a dialog, with its limit set to one host.
+pub fn open_run_dialog(s: &mut State, label: String, path: std::path::PathBuf, ip: std::net::IpAddr) {
+    let asks = s.playbooks.iter().find(|p| p.path == path).is_some_and(|p| p.asks_password);
+    s.form = RunForm { limit: TextEdit::new(ip.to_string()), ask_pass: asks, ..RunForm::default() };
+    s.run_dialog = Some(RunDialog { label, path, opened: crate::opening() });
+}
+
+/// The run dialog, when one is open: the playbook's form as on the Playbooks
+/// page, and Run.
+pub fn run_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(RunDialog { label, path, opened }) = &s.run_dialog else { return };
+    let Some(p) = s.playbooks.iter().find(|p| &p.path == path) else { return };
+    // Its lists open above the dialog.
+    let mut lists = Vec::new();
+    let form = fields(col().w_full().gap(14.0), s, k, p, &mut lists);
+    let path = path.clone();
+    let buttons = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.run_dialog = None).build(k).key("run-dialog-cancel"))
+        .child(
+            Button::new("Run")
+                .variant(ButtonVariant::Contrast)
+                .on_press(move |s: &mut State| {
+                    run(s, path.clone());
+                    if s.form.error.is_none() {
+                        s.run_dialog = None;
+                    }
+                })
+                .build(k)
+                .key("run-dialog-run"),
+        );
+    let body = col()
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(14.0)
+        .child(col().key(format!("run-dialog-fields-{opened}")).w_full().max_h(480.0).scroll(ScrollSpec { stick_bottom: false }).child(form))
+        .child(buttons);
+    Dialog::new("run-dialog", label.clone()).open(true).fit().width(560.0).on_close(|s: &mut State| s.run_dialog = None).child(body).build(k, layer);
+    layer.extend(lists);
 }
 
 pub fn run(s: &mut State, path: std::path::PathBuf) {

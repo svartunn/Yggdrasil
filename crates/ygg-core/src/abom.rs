@@ -102,6 +102,13 @@ pub struct SshConfig {
     /// scans from before it was recorded (counted as on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_pam: Option<String>,
+    /// Where PasswordAuthentication's value comes from: the file and line that
+    /// set it ("/etc/ssh/sshd_config.d/50-cloud-init.conf, line 3"), or empty
+    /// when no line does and OpenSSH's default applies. `None` when the scan
+    /// couldn't tell (the files weren't readable, or scans from before it was
+    /// recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_set_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -189,11 +196,18 @@ impl Abom {
                 out.push(warn("ssh-root-password", "SSH lets root sign in with a password".into()));
             }
             if passwords {
-                // Which setting allows it: PasswordAuthentication no isn't enough on its own.
+                // Which setting allows it (PasswordAuthentication no isn't enough
+                // on its own), and where it comes from when the scan could tell.
+                let password_why = match ssh.password_set_by.as_deref() {
+                    Some("") => "PasswordAuthentication is yes: no line sets it (commented-out ones don't count), so OpenSSH's default applies".to_owned(),
+                    Some(at) => format!("PasswordAuthentication is yes in {at}"),
+                    None => "PasswordAuthentication is yes".to_owned(),
+                };
                 let why = match (password, keyboard) {
-                    (true, true) => "PasswordAuthentication and KbdInteractiveAuthentication are yes",
-                    (true, false) => "PasswordAuthentication is yes",
-                    _ => "KbdInteractiveAuthentication is yes, and PAM asks for the password",
+                    (true, true) if ssh.password_set_by.is_some() => format!("{password_why}; KbdInteractiveAuthentication is yes too"),
+                    (true, true) => "PasswordAuthentication and KbdInteractiveAuthentication are yes".to_owned(),
+                    (true, false) => password_why,
+                    _ => "KbdInteractiveAuthentication is yes, and PAM asks for the password".to_owned(),
                 };
                 out.push(warn("ssh-passwords", format!("SSH allows password logins, not just keys ({why})")));
             }
@@ -409,6 +423,14 @@ mod tests {
         let f = a.findings(now);
         assert!(f.iter().any(|f| f.text == "SSH lets root sign in with a password"));
         assert!(f.iter().any(|f| f.text == "SSH allows password logins, not just keys (PasswordAuthentication is yes)"));
+        // Where it comes from, when the scan could tell: a line, or OpenSSH's default.
+        let why = |set_by: &str| {
+            let mut a = a.clone();
+            a.ssh.as_mut().unwrap().password_set_by = Some(set_by.into());
+            a.findings(now).into_iter().find(|f| f.key == "ssh-passwords").map(|f| f.text).unwrap_or_default()
+        };
+        assert_eq!(why(""), "SSH allows password logins, not just keys (PasswordAuthentication is yes: no line sets it (commented-out ones don't count), so OpenSSH's default applies)");
+        assert_eq!(why("/etc/ssh/sshd_config.d/50-cloud-init.conf, line 1"), "SSH allows password logins, not just keys (PasswordAuthentication is yes in /etc/ssh/sshd_config.d/50-cloud-init.conf, line 1)");
 
         // Keyboard-interactive is a password login only through PAM.
         let ssh = |kbd: &str, pam: Option<&str>| {

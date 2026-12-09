@@ -429,6 +429,17 @@ ABOM scan and checks the packages against OSV.dev and Fedora's advisories.
 An accepted risk stops alerting until it expires or is revoked. It can cover one
 host, every host in a group, or every host.
 
+**SSH password logins.** A host whose SSH server allows password logins gets a
+finding that says why: the file and line that allow them, or that no line sets
+them, so OpenSSH's default (yes) applies; a commented-out line doesn't count.
+**Turn off…** on it (operators and admins) opens Yggdrasil's playbook for it,
+for that host. Try it with **Dry run** first: it says what it would change and
+whether anyone would lose SSH access, as an account that signs in with a
+password and has no key would. It changes nothing in that case unless you
+choose to go ahead. Otherwise it turns password logins off in a file of its own
+(delete it and reload sshd to undo), checks sshd takes it, and scans the host
+again.
+
 ## Docker
 
 **Docker** shows each host's containers and Compose projects, with newer images

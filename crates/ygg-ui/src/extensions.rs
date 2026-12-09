@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rune::{El, Icon, ScrollSpec, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, Kit, RadioGroup, RadioItem, Select, SelectAppearance, TextInput};
@@ -23,7 +23,7 @@ use ygg_ipc::{ExtensionInfo, ExtensionPage, PlaybookInfo, Suggestions};
 use crate::data::Cmd;
 use crate::hosts::short_name;
 use crate::overview::{Line, line_chart};
-use crate::{Page, PageView, RunForm, State, banner, field, section, theme};
+use crate::{Page, PageView, State, banner, field, section, theme};
 
 /// For an extension without an icon of its own: a puzzle piece.
 pub static PLAIN: Icon = Icon {
@@ -285,15 +285,6 @@ pub fn run_access(s: &State, path: &Path) -> ygg_ipc::Access {
     if least == Some(Role::Admin) { ygg_ipc::Access::Admin } else { ygg_ipc::Access::Operate }
 }
 
-/// An extension action whose run form is open (its values are `State::form`,
-/// as on the Playbooks page).
-pub struct ActionForm {
-    pub label: String,
-    pub path: PathBuf,
-    /// Which opening this is (it keys the scroll area, so each starts at the top).
-    pub opened: u64,
-}
-
 /// Its actions this window's role may use: a button each, which opens its
 /// playbook's run form for the host shown.
 fn action_buttons(s: &State, k: &Kit, page: &ExtensionPage) -> Option<El> {
@@ -320,9 +311,8 @@ pub fn open_action(s: &mut State, i: usize) {
     let hosts = page_hosts(s, page);
     let (Some(host), Some(a)) = (shown_host(s, &hosts), page.manifest.actions.get(i)) else { return };
     let Some(p) = action_playbook(s, page, a) else { return };
-    let (limit, label, path, asks) = (host.ip.to_string(), a.label.clone(), p.path.clone(), p.asks_password);
-    s.form = RunForm { limit: TextEdit::new(limit), ask_pass: asks, ..RunForm::default() };
-    s.extension_action = Some(ActionForm { label, path, opened: crate::opening() });
+    let (label, path, ip) = (a.label.clone(), p.path.clone(), host.ip);
+    crate::playbooks::open_run_dialog(s, label, path, ip);
 }
 
 /// One part of the page, as it stands on one host; `None` when it shows nothing.
@@ -540,50 +530,7 @@ fn save(s: &mut State) {
 }
 
 pub fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    action_dialog(s, k, layer);
     settings_dialog(s, k, layer);
-}
-
-/// An action's run form: its playbook's, as on the Playbooks page.
-fn action_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let Some(ActionForm { label, path, opened }) = &s.extension_action else { return };
-    let Some(p) = s.playbooks.iter().find(|p| &p.path == path) else { return };
-    // Its lists open above the dialog.
-    let mut lists = Vec::new();
-    let form = crate::playbooks::fields(col().w_full().gap(14.0), s, k, p, &mut lists);
-    let path = path.clone();
-    let buttons = row()
-        .w_full()
-        .gap(8.0)
-        .justify_end()
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| s.extension_action = None)
-                .build(k)
-                .key("ext-action-cancel"),
-        )
-        .child(
-            Button::new("Run")
-                .variant(ButtonVariant::Contrast)
-                .on_press(move |s: &mut State| {
-                    crate::playbooks::run(s, path.clone());
-                    if s.form.error.is_none() {
-                        s.extension_action = None;
-                    }
-                })
-                .build(k)
-                .key("ext-action-run"),
-        );
-    let body = col()
-        .w_full()
-        .px(16.0)
-        .pb(16.0)
-        .gap(14.0)
-        .child(col().key(format!("ext-action-fields-{opened}")).w_full().max_h(480.0).scroll(ScrollSpec { stick_bottom: false }).child(form))
-        .child(buttons);
-    Dialog::new("ext-action", label.clone()).open(true).fit().width(560.0).on_close(|s: &mut State| s.extension_action = None).child(body).build(k, layer);
-    layer.extend(lists);
 }
 
 fn settings_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {

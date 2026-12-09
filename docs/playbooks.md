@@ -27,11 +27,14 @@ can't be changed or deleted ([The window](window.md#playbooks)).
 | `docker-container-functions.yaml` | Docker Functions | One Docker/Compose action ([Docker actions](workflows/docker.md#docker-actions-docker-page)), on one container or several. From the Playbooks page: an Action dropdown, then Compose project (and Services, for Update services) or Containers | `-l` (one host), `docker_action`, and `compose_project` (its folder and files are looked up with `docker compose ls --all` unless `compose_dir` is given), `container` (commas for several) or `containers`; for `update`, `services` or the Docker page's `compose_updates` |
 | `update-running-docker-containers.yaml` | Update Docker containers | Updates every running Compose project ([Docker updates](workflows/docker.md#docker-updates-scheduled)) | `-l` |
 | `health-hosts-fallback.yaml` | Host health check (fallback) | The service's health check through Ansible, stored like the service's own ([Health checks](workflows/health-checks.md)) | optional `-l` |
+| `turn-off-ssh-password-logins.yaml` | Turn off SSH password logins | Turns `PasswordAuthentication` (and keyboard-interactive) off in Yggdrasil's own sshd file, judged by `sshd -T` (a commented-out line sets nothing; OpenSSH's default is yes). Changes nothing when it would lock someone out: an account with a password and no SSH key (unless `keyless_accounts` is `anyway`), or logins that need a password as well. Checked with `sshd -t`, read back, undone if it doesn't take; a security scan follows. A dry run says what it would do, and whom it would lock out. The Security page's **Turn off…** on a password finding opens it | `-l`; optional `keyless_accounts` (`stop`, `anyway`) |
 | `health-docker-containers.yaml` | Docker container health | Read-only: problem containers (unhealthy, crash-looping, errored, out of memory), self-restarts, newer images on the registry ([Docker health](workflows/docker.md#docker-health-read-only)). Hosts without Docker, or with it turned off, just say so | optional `-l`, `docker_health_check_images` |
 
 Roles: `ssh_access` (install a key and check it), `updates` (apt/dnf list and
 install; sudo only for non-root logins), `abom_scan` (ask Yggdrasil to scan this
-host), `docker_update` ([Docker updates](workflows/docker.md#docker-updates-scheduled)).
+host), `docker_update` ([Docker updates](workflows/docker.md#docker-updates-scheduled)),
+`ssh_passwords` (turn SSH password logins off, with `files/ssh-passwords.sh`
+streamed in).
 
 **Waits that have limits** (nothing else does; a run can take as long as it takes):
 

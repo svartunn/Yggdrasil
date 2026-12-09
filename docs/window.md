@@ -269,7 +269,7 @@ security alerts only.
 | Yggdrasil row | First row: Yggdrasil itself. Its details list every library (source in the Arch column) and its tools, and its libraries' vulnerability result | `AppBom` |
 | Summary line | Hosts scanned, oldest scan, ports open, findings | `AbomList` |
 | Table | Type, OS, kernel, packages, open ports, findings, **Scan** (Scanning / Scan problem / how long ago) | `AbomList` + running scan runs |
-| Details | Findings, SSH server, firewall, kernel, certificates, open ports; every package, searchable; Scan log; Scan this host | `AbomHost` |
+| Details | Findings, SSH server, firewall, kernel, certificates, open ports; every package, searchable; Scan log; Scan this host. A password finding has **Turn off…** (operators and admins), which opens the run form of `turn-off-ssh-password-logins.yaml` for the host, Dry run included | `AbomHost`, `StartRun` |
 
 **Vulnerabilities tab** ([Vulnerability check](workflows/vulnerability-check.md))
 

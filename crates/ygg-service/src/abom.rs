@@ -94,6 +94,14 @@ else
   echo "source config files"
   for f in /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config; do [ -r "$f" ] && { echo "@file $f"; cat "$f"; }; done
 fi
+# Where PasswordAuthentication comes from: each file read, in sshd's order, and
+# its first line that sets it outside a Match block (commented-out lines set nothing).
+echo "@@sshd-lines"
+for f in /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config; do
+  [ -r "$f" ] || continue
+  echo "read $f"
+  awk -v f="$f" '{ l = tolower($0) } l ~ /^[ \t]*match([ \t]|$)/ { m = 1 } !m && l ~ /^[ \t]*passwordauthentication([ \t]|=)/ { print "set " f ":" FNR ":" $0; exit }' "$f"
+done
 echo "@@firewall"
 for s in firewalld ufw nftables pve-firewall iptables; do echo "$s $(systemctl is-active "$s" 2>/dev/null)"; done
 grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf && echo "ufw-enabled"
@@ -422,6 +430,7 @@ fn parse(out: &str, abom: &mut Abom) {
     let mut ports = BTreeSet::new();
     let mut kernels = Vec::new();
     let mut sshd = Vec::new();
+    let mut sshd_lines = Vec::new();
     let mut firewall = Vec::new();
     let mut certs = Vec::new();
     let mut docker = Vec::new();
@@ -438,6 +447,7 @@ fn parse(out: &str, abom: &mut Abom) {
                 "ports" => "ports",
                 "kernels" => "kernels",
                 "sshd" => "sshd",
+                "sshd-lines" => "sshd-lines",
                 "firewall" => "firewall",
                 "certs" => "certs",
                 "docker" => "docker",
@@ -488,6 +498,7 @@ fn parse(out: &str, abom: &mut Abom) {
             }
             "kernels" => kernels.push(line),
             "sshd" => sshd.push(line),
+            "sshd-lines" => sshd_lines.push(line),
             "firewall" => firewall.push(line),
             "certs" => certs.push(line),
             "docker" => docker.push(line),
@@ -530,6 +541,9 @@ fn parse(out: &str, abom: &mut Abom) {
 
     abom.kernel_installed = newest_kernel(&kernels);
     abom.ssh = parse_sshd(&sshd);
+    if let Some(ssh) = &mut abom.ssh {
+        ssh.password_set_by = password_set_by(&sshd_lines, ssh.password_authentication.as_deref());
+    }
     match &abom.ssh {
         None if !sshd.is_empty() => abom.notes.push("SSH server settings weren't readable without root".into()),
         Some(s) if s.source != "sshd -T" => {
@@ -678,6 +692,7 @@ fn parse_sshd(lines: &[&str]) -> Option<SshConfig> {
         ports.push(22);
     }
     Some(SshConfig {
+        password_set_by: None,
         source,
         permit_root_login: get("permitrootlogin", "prohibit-password"),
         password_authentication: get("passwordauthentication", "yes"),
@@ -688,6 +703,25 @@ fn parse_sshd(lines: &[&str]) -> Option<SshConfig> {
         use_pam: get("usepam", "no"),
         ports,
     })
+}
+
+/// Where PasswordAuthentication's value comes from, from the scan's `read
+/// <file>` and `set <file>:<number>:<line>` lines: "file, line N" when the first
+/// line that sets it says what sshd uses, "" when the files were read and none
+/// sets it (OpenSSH's default, yes), and `None` when it can't be told (nothing
+/// readable, or the lines and sshd disagree).
+fn password_set_by(lines: &[&str], uses: Option<&str>) -> Option<String> {
+    if !lines.iter().any(|l| l.starts_with("read ")) {
+        return None;
+    }
+    let uses = uses?.to_ascii_lowercase();
+    let Some(set) = lines.iter().find_map(|l| l.strip_prefix("set ")) else {
+        return (uses == "yes").then(String::new);
+    };
+    let (file, rest) = set.split_once(':')?;
+    let (number, line) = rest.split_once(':')?;
+    let says = line.trim().split_once(|c: char| c.is_whitespace() || c == '=')?.1.trim().trim_start_matches('=').trim().to_ascii_lowercase();
+    (says == uses).then(|| format!("{file}, line {number}"))
 }
 
 /// Picks the firewall that's actually filtering. Returns whether the login
@@ -987,6 +1021,46 @@ tcp 32400 plexmediaserver plexmediaserver-1.42.1.10060-4e8b05daf.src.rpm
         assert_eq!(s.password_authentication.as_deref(), Some("no"), "the main file after a drop-in's Match block");
         assert_eq!(s.kbd_interactive_authentication.as_deref(), Some("no"));
         assert_eq!(s.use_pam.as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn a_scan_says_where_password_logins_come_from() {
+        let scan = |lines: &str| {
+            let mut a = Abom {
+                ip: "192.0.2.10".parse().unwrap(),
+                scanned_at: 0,
+                error: None,
+                hostname: None,
+                os: None,
+                kernel: None,
+                arch: None,
+                virtualization: None,
+                package_manager: None,
+                packages: vec![],
+                ports: vec![],
+                kernel_installed: None,
+                ssh: None,
+                firewall: None,
+                certs: vec![],
+                notes: vec![],
+                docker: None,
+                os_id: None,
+                os_version_id: None,
+                advisories: None,
+                running_kernel_package: None,
+            };
+            parse(&format!("@@sshd\nsource sshd -T\npasswordauthentication yes\nkbdinteractiveauthentication no\n@@sshd-lines\n{lines}"), &mut a);
+            a.ssh.and_then(|s| s.password_set_by)
+        };
+        let cloud = "/etc/ssh/sshd_config.d/50-cloud-init.conf";
+        // The first line that sets it, as sshd reads the files.
+        let lines = format!("read {cloud}\nset {cloud}:3:PasswordAuthentication yes\nread /etc/ssh/sshd_config\nset /etc/ssh/sshd_config:12:PasswordAuthentication no");
+        assert_eq!(scan(&lines).as_deref(), Some("/etc/ssh/sshd_config.d/50-cloud-init.conf, line 3"));
+        // No line sets it (a commented-out one isn't listed): OpenSSH's default.
+        assert_eq!(scan("read /etc/ssh/sshd_config").as_deref(), Some(""));
+        // Nothing readable, or a line that isn't what sshd uses: it can't tell.
+        assert_eq!(scan(""), None);
+        assert_eq!(scan("read /etc/ssh/sshd_config\nset /etc/ssh/sshd_config:5:PasswordAuthentication=no"), None);
     }
 
     #[test]
