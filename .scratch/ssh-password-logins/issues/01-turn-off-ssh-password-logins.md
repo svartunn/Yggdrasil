@@ -17,3 +17,4 @@ Asked for by the owner (2026-12-08): a playbook that turns SSH password logins o
 ## Comments
 
 - 2026-12-08: Done on branch `ssh-password-logins` (stacked on `probes-and-extensions`). Not tried on a real host: the owner tests it after the rebuild.
+- 2026-12-08, review: with keys from an AuthorizedKeysCommand (LDAP, say) the script can't see who has one, and went ahead silently; now the dry run says so and the change stops unless asked to go ahead anyway. Tested.

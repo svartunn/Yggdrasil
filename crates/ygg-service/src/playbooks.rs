@@ -514,6 +514,15 @@ mod tests {
         assert_eq!(code, 6, "{said}");
         assert!(said.contains("AuthenticationMethods publickey,password"), "{said}");
         assert_eq!(sshd.effective("passwordauthentication"), "yes");
+
+        // Keys from a command (LDAP, say) can't be seen: it stops unless told to go ahead.
+        let Some(sshd) = Sshd::new(&format!("{INCLUDE}PasswordAuthentication yes\nAuthorizedKeysCommand /usr/bin/true\nAuthorizedKeysCommandUser nobody\n")) else { return };
+        assert!(sshd.run("check", "stop").1.contains("SSH keys come from AuthorizedKeysCommand"));
+        let (code, said) = sshd.run("off", "stop");
+        assert_eq!(code, 5, "{said}");
+        assert!(said.starts_with("Not turned off: SSH keys come from AuthorizedKeysCommand"), "{said}");
+        assert_eq!(sshd.run("off", "anyway").0, 0);
+        assert_eq!(sshd.effective("passwordauthentication"), "no");
     }
 
     #[test]

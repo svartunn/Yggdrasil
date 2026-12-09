@@ -104,9 +104,10 @@ explain() {
 }
 
 # Accounts that sign in with a password and have no SSH key: off would leave
-# them without SSH access. Keys from an AuthorizedKeysCommand can't be seen.
+# them without SSH access. Keys from an AuthorizedKeysCommand can't be seen
+# (keys_unseen), so then it lists none.
 keyless_accounts() {
-  [ "$(value authorizedkeyscommand)" = none ] || return 0
+  [ "$keys_unseen" = yes ] && return 0
   files=$(value authorizedkeysfile)
   root_login=$(value permitrootlogin)
   awk -F: '$2 != "" && $2 !~ /^[!*]/ { print $1 }' "$shadow" 2>/dev/null | while read -r name; do
@@ -168,11 +169,15 @@ if ! on; then
   exit 0
 fi
 why=$(explain)
+keys_unseen=no
+case "$(value authorizedkeyscommand)" in ''|none) ;; *) keys_unseen=yes ;; esac
 locked=$(keyless_accounts)
 
 if [ "$mode" = check ]; then
   if password_needed; then
     echo "Password logins are on ($why), and every login needs a password too (AuthenticationMethods $methods): turning them off would lock everyone out, so it won't."
+  elif [ "$keys_unseen" = yes ]; then
+    echo "Password logins are on ($why). SSH keys come from AuthorizedKeysCommand, so whether everyone who signs in with a password has one can't be checked: turning them off needs you to choose to go ahead anyway."
   elif [ -n "$locked" ]; then
     echo "Password logins are on ($why). Turning them off would leave these accounts without SSH access, as they have no key: $(listed "$locked")."
   else
@@ -184,6 +189,10 @@ fi
 if password_needed; then
   echo "Not turned off: every login needs a password as well as a key (AuthenticationMethods $methods), so nobody could sign in." >&2
   exit 6
+fi
+if [ "$keys_unseen" = yes ] && [ "$keyless" != anyway ]; then
+  echo "Not turned off: SSH keys come from AuthorizedKeysCommand, so whether everyone who signs in with a password has one can't be checked. Choose to turn passwords off anyway to go ahead." >&2
+  exit 5
 fi
 if [ -n "$locked" ] && [ "$keyless" != anyway ]; then
   echo "Not turned off: these accounts sign in with a password and have no SSH key, so they'd lose SSH access: $(listed "$locked"). Give them a key first, or choose to turn passwords off anyway." >&2
