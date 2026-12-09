@@ -40,6 +40,10 @@ against them.
 - **Probes**: short scripts of your own (shell or Python) that Yggdrasil streams
   to hosts over SSH on their own schedule, leaving nothing behind, with each
   host's latest figures and their history.
+- **Extensions**: pages of your own, from a folder on the server: figures from
+  its probes (tiles, tables, charts) and buttons that run its playbooks, by
+  role. The [Minecraft example](examples/extensions/minecraft/README.md) shows
+  who's playing and how the server's coping, and sends everyday commands.
 - **Schedules** for any of it, and secrets kept encrypted with age.
 
 ## Platform support
@@ -95,6 +99,7 @@ installed and a Podman container of your Fedora release if not.
   the trust boundaries, and the decisions behind them ([docs/adr](docs/adr)).
 - [Glossary](GLOSSARY.md) and a generated [code map](docs/code-map.md).
 - Writing playbooks: [.claude/skills/yggdrasil-playbooks/SKILL.md](.claude/skills/yggdrasil-playbooks/SKILL.md).
+- Writing probes and extensions: [docs/workflows/extensions.md](docs/workflows/extensions.md) and [.claude/skills/yggdrasil-probes/SKILL.md](.claude/skills/yggdrasil-probes/SKILL.md).
 
 ## Project layout
 

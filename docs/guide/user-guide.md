@@ -10,8 +10,8 @@ Yggdrasil manages the machines in a homelab from one place. It checks every
 machine's health every few minutes, runs Ansible playbooks on them (updates,
 reboots and your own), records what each one runs and checks that for known
 vulnerabilities, follows Docker containers, and does any of this on a schedule
-you set. You use it from a desktop window or from the command line, and both do
-the same things.
+you set. Probes and extensions add figures and pages of your own. You use it
+from a desktop window or from the command line, and both do the same things.
 
 ![The Hosts page: every host's status and resources, with the selected host's details and actions.](images/hosts.png)
 
@@ -41,8 +41,8 @@ Every device has one of three roles. Each includes the one before it.
 | Role | Can |
 |---|---|
 | Viewer | See everything: hosts, health, runs (live too), Security, Docker, schedules and playbooks. Changes nothing. |
-| Operator | Also run the playbooks that are there, health checks, security scans and schedules, and cancel or retry runs. |
-| Admin | Also change hosts, groups, schedules, playbooks, settings and accepted risks, manage devices, and run ad-hoc commands. |
+| Operator | Also run the playbooks that are there (setting only what each one's form offers), health checks, security scans and schedules, use an extension's buttons, and cancel or retry runs. |
+| Admin | Also change hosts, groups, schedules, playbooks, settings (an extension's too) and accepted risks, manage devices, use an extension's admin buttons, and run ad-hoc commands. |
 
 The window hides what your role doesn't allow, and the server refuses it anyway.
 
@@ -341,6 +341,45 @@ from one that passes the check. Save checks the header and the script's syntax
 and saves only if both pass. It runs as the host's login, so keep it to reading:
 anything that changes a host belongs in a playbook. A new probe has no hosts
 until you pick them. [Probes](../workflows/probes.md) has the details.
+
+## Extensions
+
+An extension gives the window a page of its own for something Yggdrasil doesn't
+cover, such as a game server's players. It's a folder on the server: a manifest
+saying what its page shows, the probes its figures come from, and the playbooks
+behind its buttons. Its page comes after the built-in pages, below a line, with
+its own icon. The repository has one to start from, for Minecraft: who's online,
+the server's milliseconds per tick, a week of players, and buttons for Say,
+Kick, the whitelist, Save and an admins-only Console.
+
+| Task | In the window | On the command line |
+|---|---|---|
+| See the extensions | The sidebar, below the line; one that doesn't load is on **Status**, with why | `yggdrasil extensions` |
+| Check one before adding it | | On the server: `sudo yggdrasil-admin extensions check ~/minecraft` |
+| Add one, or a newer version | | On the server: `sudo yggdrasil-admin extensions add ~/minecraft` |
+| Remove one | | On the server: `sudo yggdrasil-admin extensions remove minecraft` |
+| Pick its hosts and settings | Its page: **Settings** (admins) | |
+| Use its buttons | Its page | `yggdrasil run say -l media -e '{"message": "Back soon"}'` |
+
+**Its page** shows one host at a time (pick another at the top when it has
+several): its figures, tables, a chart of the last week, notices, and any
+reading that failed, with why. Each button opens its playbook's form for that
+host and starts an ordinary run, which shows on Runs with its log. A button is
+for the roles the extension names: Minecraft's Console is for admins.
+
+![An extension's page, with made-up data: its figures, who's online, a week of players, and its buttons.](images/extension.png)
+
+**Setting one up.** A new extension reads nothing until an admin picks its hosts
+in **Settings** on its page. Settings suggests what it can: hosts whose latest
+scan found the extension's port listening, and values its probes find, such as
+the folder a game server runs in. Pick a suggestion or type your own, then
+**Save**.
+
+![An extension's Settings: hosts and a folder, suggested from what Yggdrasil found.](images/extension-settings.png)
+
+**Removing one** keeps a copy of its folder on the server and forgets its hosts,
+settings, readings and history; its runs stay on Runs. Writing one is in
+[Extensions](../workflows/extensions.md).
 
 ## Runs
 

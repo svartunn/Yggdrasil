@@ -15,7 +15,53 @@ extensions the server has: devices install nothing.
 The repository has a complete one, not packaged:
 [`examples/extensions/minecraft`](../../examples/extensions/minecraft/README.md),
 which reads a Minecraft Java server's players and tick time and sends its
-everyday commands, over RCON on the game host itself.
+everyday commands, over RCON on the game host itself. It's the worked example
+below.
+
+## Writing one, step by step
+
+Write it anywhere, check it on the server, then add it. The Minecraft
+extension's files show each step.
+
+1. **Split what it reads from what it changes.** Reading is for probes: quick,
+   read-only scripts on a schedule, whose figures the page shows
+   ([Probes](probes.md#probe-or-playbook)). Changing anything is for playbooks,
+   behind its buttons. Minecraft reads who's online and the tick time over RCON,
+   and sends its commands over RCON too, always from the game host itself.
+2. **Start the folder**, named for its id, with a manifest
+   (`yggdrasil_extension: 1`, the id, a name, a version and what it's for) and a
+   16×16 icon of plain shapes in `currentColor` (Minecraft's is a cube: two
+   paths).
+3. **Write its probes.** Each prints one JSON object, and the page names its
+   values as `<probe>.<value>`. Put the numbers you want charted at the top
+   level (`"online": 3`), lists where a table goes (`"names": ["alex", "sam"]`),
+   and true or false where a notice goes (`"broadcast": true`). The
+   extension's settings arrive before the script (`YGG["server_folder"]`),
+   never on a command line. When it can't read, it exits with the reason as the
+   last line of its standard error, and the page shows it ("not answering on
+   port 25575" while the server is stopped). Run each by hand first:
+   `python3 probes/players.py /srv/minecraft` takes the folder as its argument
+   when it's run that way.
+4. **Lay out the page** with [widgets](#widgets): tiles for players online
+   and milliseconds per tick, a table of who's online, a week's chart of
+   players, and a notice while `broadcast-rcon-to-ops` is on.
+5. **Ask for what it needs to know**, with suggestions: `server_folder` is a
+   required setting, suggested by `find-server`, a probe the page doesn't name,
+   so it runs only when an admin opens Settings. `hosts.listening: [25575]`
+   marks the hosts whose latest scan found RCON's port listening.
+6. **Write its actions' playbooks** ([Its actions](#its-actions)): one per
+   button, each with its own form and its command written out in its task.
+   Console's line in the manifest says `role: admin`.
+7. **Check it on the server**:
+   `sudo yggdrasil-admin extensions check ~/minecraft` makes every check a load
+   makes, plus `ansible-playbook --syntax-check` on each playbook, and says what
+   to fix ([The checks](#the-checks)).
+8. **Add it and set it up**: `sudo yggdrasil-admin extensions add ~/minecraft`,
+   and its page shows in every window. In its Settings, tick its host and pick
+   the folder (both suggested); its probes then run on their own schedule. Try
+   **Check now** on its probes (Playbooks page) and an action with **Dry run**.
+9. **Change it** in your copy, check it, and add it again: the new version
+   replaces the one there, and its hosts, settings and history stay.
 
 ## The folder
 
@@ -23,10 +69,14 @@ everyday commands, over RCON on the game host itself.
 minecraft/                  its id: the folder's name
 ├── extension.yaml          the manifest
 ├── icon.svg                16×16, plain shapes in currentColor
+├── README.md               anything else is yours: copied in, never read
 ├── probes/                 its probes: <name>.sh or <name>.py, each with its header
-│   └── players.py
+│   ├── players.py
+│   └── find-server.py
 └── playbooks/              its playbooks, for its actions
-    └── say.yaml
+    ├── say.yaml            kick.yaml, whitelist-add.yaml, …
+    ├── files/rcon.py       a file its playbooks stream to hosts
+    └── roles/rcon_answer/  a role they share
 ```
 
 On a packaged server, extensions live in `/var/lib/ratatoskr/extensions`
@@ -36,26 +86,38 @@ kept there as `.<id>.removed` and `.<id>.replaced`.
 
 ## The manifest
 
-`extension.yaml`:
+`extension.yaml`, the Minecraft extension's:
 
 ```yaml
 yggdrasil_extension: 1          # the format it's written in
 id: minecraft                   # the folder's name: lowercase letters, digits, - and _
 name: Minecraft
 version: 0.1.0
-author: Someone
-about: Players, tick time and everyday commands for a Minecraft server.
+author: Yggdrasil
+about: Who's playing on a Minecraft Java server and how it's keeping up, read over RCON on the game host itself.
 icon: icon.svg                  # icon.svg when left out
 hosts:                          # its hosts, which every extension has: suggest those
   listening: [25575]            # whose latest scan found one of these TCP ports listening
 settings:                       # values an admin sets, besides its hosts
-  - { name: server_folder, label: Server folder, required: true, suggest: find-server.folder }
-  - { name: announce, label: Announce restarts, choices: [1 minute before, 5 minutes before] }
+  - name: server_folder
+    label: Server folder
+    help: "The folder the server runs in, with its server.properties. …"
+    required: true
+    suggest: find-server.folder # what the find-server probe reports as "folder"
 page:                           # what its page shows, top to bottom
-  - tiles: [{ label: Players online, value: players.online, of: players.max }]
-  - notice: { when: players.broadcast, text: Operators see every RCON command in chat. }
+  - notice: { when: players.broadcast, text: "Ops see Yggdrasil's commands in their game chat: …" }
+  - tiles:
+      - { label: Players online, value: players.online, of: players.max }
+      - { label: Milliseconds per tick, value: players.mspt }
+  - table: { label: Who's online, rows: players.names }
+  - chart: { label: Players online, value: players.online, days: 7 }
 actions:                        # buttons, each one of its playbooks
-  - { label: Say, playbook: say.yaml, role: operator }
+  - { label: Say, playbook: say.yaml }
+  - { label: Kick, playbook: kick.yaml }
+  - { label: Whitelist add, playbook: whitelist-add.yaml }
+  - { label: Whitelist remove, playbook: whitelist-remove.yaml }
+  - { label: Save, playbook: save.yaml }
+  - { label: Console, playbook: console.yaml, role: admin }
 ```
 
 | Field | |
@@ -65,12 +127,53 @@ actions:                        # buttons, each one of its playbooks
 | `icon` | Its icon's file in the folder |
 | `hosts` | `{listening?: [port]}`: Settings suggests the hosts whose latest scan found one of these TCP ports listening |
 | `settings` | Each `{name, label, help?, required?, choices?, suggest?}`: text, or one of `choices`. `name` is lowercase letters, digits and `_`; `host` and `name` are every probe's own. `suggest` names a value one of its probes reports ([Its hosts and settings](#its-hosts-and-settings)) |
-| `page` | Widgets, top to bottom: `tiles` (figures side by side, each `{label, value, of?}`), `details` (one probe's values as a list: `{probe, values?}`), `notice` (a line shown while a value is true or not 0: `{when, text}`), `table` (rows from a list in a reading: `{label, rows, columns?: [{label, key}]}`; a list of objects gets a column for each named key, or for each key when none are named, and a list of plain values one column) and `chart` (a number's history: `{label, value, days?}`, over 7 days when left out, at most 365) |
-| `actions` | Buttons: `{label, playbook, role?}`, with `playbook` a file in its `playbooks` folder and `role` the least role that may use it (`operator`, the default, or `admin`) |
+| `page` | [Widgets](#widgets), top to bottom: `tiles`, `details`, `notice`, `table` and `chart` |
+| `actions` | Buttons: `{label, playbook, role?}`, with `playbook` a file in its `playbooks` folder and `role` the least role that may use it (`operator`, the default, or `admin`): [Its actions](#its-actions) |
 
 A value is named `<probe>.<value>`: one of its probes, and one of the names in
 what that probe prints (`players.online` for `{"online": 3}` from
 `probes/players.py`). Values are always shown as plain text.
+
+## Widgets
+
+Each widget shows values from its probes' latest readings on the host the page
+shows, as plain text: numbers to two decimals at most, true and false as Yes and
+No, a list's items joined with commas. A value no reading has yet shows "—"; one
+from a reading that failed shows "Failed", with why at the top of the page.
+
+| Widget | In the manifest | What it shows |
+|---|---|---|
+| Tiles | `- tiles: [{label, value, of?}]` | Figures side by side, large, each over its label: "3 of 20" with `of` |
+| Details | `- details: {probe, values?}` | One probe's values as a list of names and values, under the probe's name: those named, or all of them |
+| Notice | `- notice: {when, text}` | `text` in a gold banner while `when` is true, a number other than 0, or text or a list that isn't empty |
+| Table | `- table: {label, rows, columns?: [{label, key}]}` | The list `rows` names, a row each (the first 100, then how many more). A list of objects gets a column for each key `columns` names, or for each key when it names none; a list of plain values gets one column, headed by the first column's label if there is one |
+| Chart | `- chart: {label, value, days?}` | A number's history over `days` (7 when left out, at most 365): each hour's average (a longer step for a longer span, or for a probe that runs less often than every half hour), with a gap where no reading had it, and its latest value |
+
+## Its actions
+
+Each action is a button on its page that runs one of its playbooks, with that
+playbook's own run form (its `yggdrasil_form`), on the host the page shows. It's
+an ordinary run: on the Runs page with its log, retried and scheduled like any
+other.
+
+- **Who:** `role: operator` (the default) or `admin`. The service holds every
+  run of that playbook to the action's role, wherever it's started from.
+- **What a run gets:** the form's fields; the extension's settings, as extra
+  variables of their names (`{{ server_folder }}`); and the host, as its limit.
+  Typed text and settings arrive marked unsafe, so Ansible never evaluates
+  `{{ }}` in them.
+- **Write its command out in the task.** An extra variable overrides any
+  variable a playbook sets, so a button's command goes in the task itself, with
+  only the form's values as variables:
+  `argv: [python3, "-", "{{ server_folder }}", say, "{{ message }}"]`. An
+  operator can set nothing but a playbook's own variables (its form's fields
+  and `vars_help`), so nothing passed to a run changes which command it sends.
+- **Leave nothing on the host.** Stream a helper in from `playbooks/files/`
+  (`stdin: "{{ lookup('ansible.builtin.file', 'rcon.py') }}"`). Roles in
+  `playbooks/roles/` are shared as any playbook's are.
+- **Report as Yggdrasil's own playbooks do:** one line per host, the important
+  part first, and a host that didn't get what was asked fails after it
+  ([Writing playbooks](../../.claude/skills/yggdrasil-playbooks/SKILL.md)).
 
 ## The checks
 
@@ -127,11 +230,9 @@ yggdrasil extensions                                 # every extension, loaded o
 
 - **Its page**, after the built-in pages in the navigation, below a line, in
   name order, with its icon ([The window](../window.md#extension-pages-below-the-line)).
-  It shows its widgets for one of its hosts at a time, from its probes' latest
-  readings there; a failed reading shows as "Failed", with why at the top.
-  Charts draw a number's history there like the Overview's: each hour's average
-  (longer steps for a longer span, or a probe that runs less often than every
-  half hour), with a gap where no reading had the number.
+  It shows its [widgets](#widgets) for one of its hosts at a time, from its
+  probes' latest readings there; a failed reading shows as "Failed", with why at
+  the top.
 - **Its probes** join the Probes section of the Playbooks page as
   `<id>/<probe>`, marked "From the Minecraft extension.". They run on the
   extension's hosts, or on hosts of their own when an admin picks some for one
@@ -141,12 +242,9 @@ yggdrasil extensions                                 # every extension, loaded o
   followed by the extension's name (`say.yaml (Minecraft extension)`). They run
   like any other playbook: on Runs with their logs, and in schedules (admins
   make those).
-- **Its actions**, buttons on its page for those whose role allows them. Each
-  opens its playbook's run form (the playbook's own `yggdrasil_form`, as on the
-  Playbooks page) for the host the page shows, and starts an ordinary run. The
-  service holds every run of that playbook to the action's role, wherever it's
-  started from (the Playbooks page, a retry), so an admin's action stays an
-  admin's. Nothing of an extension that doesn't load runs, for anyone.
+- **Its actions**, buttons on its page for those whose role allows them, each
+  opening its playbook's run form ([Its actions](#its-actions)). Nothing of an
+  extension that doesn't load runs, for anyone.
 
 ## Its hosts and settings
 
@@ -175,6 +273,15 @@ Every run of one of its playbooks gets them too, wherever it starts (an action,
 the Playbooks page, a schedule, a retry, `yggdrasil run`): as extra variables of
 the same names (`{{ server_folder }}`), each marked unsafe so Ansible never
 evaluates `{{ }}` in one, ahead of the run's own `-e`, which can override one.
+
+## Format versions
+
+`yggdrasil_extension: 1` is the format an extension is written in. Additions
+(a new widget, a new field) keep the number: an extension that uses one doesn't
+load on an older server, which names what it doesn't know. A change that would
+break older extensions raises the number, and Yggdrasil keeps reading the older
+formats; one written for a newer Yggdrasil says so and doesn't load until the
+server is updated.
 
 Code: `ygg-core/src/extension.rs` (the manifest and its settings),
 `ygg-service/src/extensions.rs` (loading, the checks, adding and removing, the

@@ -33,5 +33,7 @@ env -u SSH_AUTH_SOCK HOME="$H" XDG_CONFIG_HOME="$H/.config" YGG_SNAP_FIXTURE=1 \
 ```
 
 Scenes: `overview`, `hosts`, `runs`, `playbooks`, `status`, `schedules`, `abom`,
-`docker`, `servers`. `YGG_SNAP_DIALOG` opens a dialog (`add`, `retry`,
-`playbook-new`, `group`, …) and `YGG_SNAP_HOST=<ip>,<ip>` selects hosts.
+`docker`, `servers`, `extension`. `YGG_SNAP_DIALOG` opens a dialog (`add`,
+`retry`, `playbook-new`, `group`, and on `extension`, `settings` and `action`,
+…) and `YGG_SNAP_HOST=<ip>,<ip>` selects hosts. The guide's images are the
+snapshots scaled to 1400 pixels wide (`magick x.png -resize 1400x x.png`).
