@@ -736,6 +736,13 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
             }
             Request::RotateFleetKey => Response::RunStarted(fleet::rotate(state, peer.device().map(str::to_owned)).await?),
             Request::ScanHostKey { ip } => Response::HostKeys(hostkeys::scan(ip).await?),
+            Request::ScanNetwork { range } => {
+                let added: Vec<std::net::IpAddr> = blocking(state, |s| Ok(s.hosts()?.into_iter().map(|h| h.ip).collect())).await?;
+                let own = setup_info(state).await?.own_addresses;
+                let scan = hostkeys::scan_network(&range, &added, &own, &hostkeys::Tools::system()?).await?;
+                info!(range = %scan.range, answered = scan.found.len(), by = peer.device().unwrap_or("the server"), "scanned a network for SSH");
+                Response::NetworkScan(scan)
+            }
             Request::TrustHostKey { ip, fingerprint } => {
                 let scan = hostkeys::trust(state, ip, &fingerprint).await?;
                 info!(%ip, by = peer.device().unwrap_or("the server"), "host key trusted");
@@ -2526,6 +2533,7 @@ while True:
             Request::InstallFleetKey { ips: vec![ip], password: None, via: None },
             Request::ScanHostKey { ip },
             Request::TrustHostKey { ip, fingerprint: "SHA256:x".into() },
+            Request::ScanNetwork { range: "192.0.2.0/24".into() },
         ] {
             assert!(refused(c.ask(req).await).contains("needs an admin"));
         }

@@ -20,6 +20,7 @@ use ygg_ipc::{Client, StartRun};
 mod key;
 mod remote;
 mod runs;
+mod scan;
 use ygg_secrets::{ExposeSecret, SecretBox, Vault};
 use zeroize::Zeroizing;
 
@@ -996,6 +997,17 @@ enum InventoryCmd {
         ip: IpAddr,
         /// internal, public, or forwarded ports (comma-separated)
         set: Option<String>,
+    },
+    /// Scan a network for machines that answer SSH, to add several at once
+    #[command(after_help = "Examples:\n  \
+        yggdrasil inventory scan 192.0.2.0/24             what answers on port 22\n  \
+        yggdrasil inventory scan 192.0.2.10-192.0.2.60    a span (or 192.0.2.10-60)\n\n\
+        A range is an IPv4 network (at most a /22), a span or one address. The scan connects to \
+        port 22 on every address in it, which an intrusion detection system may report. It trusts \
+        and adds nothing.")]
+    Scan {
+        /// What to scan: 192.0.2.0/24, 192.0.2.10-192.0.2.60 or 192.0.2.10-60
+        range: String,
     },
     /// Show the SSH host keys a host offers, or trust one you've compared with the host's own
     #[command(name = "hostkey")]
@@ -2646,6 +2658,7 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
             out!("{host}");
         }
         InventoryCmd::HostKey { ip, trust } => key::host_key(client, ip, trust)?,
+        InventoryCmd::Scan { range } => scan::scan(client, &range)?,
         InventoryCmd::Exposure { ip, set } => {
             use ygg_core::vuln::Exposure;
             let mut host = client.hosts()?.into_iter().find(|h| h.ip == ip).with_context(|| format!("no host {ip}"))?;

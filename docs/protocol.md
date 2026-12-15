@@ -20,7 +20,8 @@ Part of [How Yggdrasil works](how-it-works.md).
 - One JSON object per line. Every request is wrapped as `{"v": <protocol>, "req": …}`.
   A different protocol version is refused with a message saying which side is older.
   The first release is protocol 1 (builds before it counted up to 27); this one is
-  protocol 4 (probes and extensions brought 2, certificates 3, missed checks 4).
+  protocol 5 (probes and extensions brought 2, certificates 3, missed checks 4,
+  network scans 5).
 - Requests are answered one at a time per connection, except `FollowRun`, which
   streams a run's events until it finishes.
 - When a device is removed or its role changes, its open connections are closed.
@@ -107,6 +108,7 @@ the socket directly and may send anything.
 | `InstallFleetKey {ips, password?, via?}` | Add Yggdrasil's key to hosts, check it signs in, switch them to it; the first sign-in uses the password when given (used once, never stored), else each host's key. With `via`, it signs in as that account and uses sudo to add the key for root, and switches the host to root. For root, sshd is made to accept only keys for root ([ADR 0009](adr/0009-yggdrasil-signs-in-to-hosts-as-root.md)). Makes the key first if there's none. Answers `RunStarted` | Add host, host details, Status page, CLI `key install` |
 | `RotateFleetKey` | Make the next key and move every host on the current one over, old line off each; hosts that don't answer move when they next do. With one unfinished, carries on. Answers `RunStarted` | Status page, CLI `key rotate` |
 | `ScanHostKey {ip}` / `TrustHostKey {ip, fingerprint}` | The host keys a host offers and which the server trusts (`HostKeys`) / trust the one with that fingerprint, checked again first; a different key already trusted for it is never replaced | Add host, CLI `inventory hostkey` |
+| `ScanNetwork {range}` | Which addresses in an IPv4 range (a network up to a /22, a span `192.0.2.10-60`, or one address) answer on port 22: a TCP connect to each (1.5 s, 128 at a time), then for each that connects its host keys (`ssh-keyscan`), its name (`getent hosts`), the fingerprints already trusted, whether it's added or the server itself, or that it didn't answer as SSH (`NetworkScan {range, addresses, found}`). Trusts and stores nothing. Admins | Scan a network…, CLI `inventory scan` |
 
 ## The window's background worker
 

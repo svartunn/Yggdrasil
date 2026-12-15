@@ -55,6 +55,7 @@ asked for. Outside a terminal nothing is asked.
 | `yggdrasil devices [add <name> --role R --key\|--key-file \| role <name> R \| remove <name>]` | `Devices`, `AddDevice` (on the server only), `SetDeviceRole`, `RemoveDevice` |
 | `yggdrasil key [make \| install <hosts…> [-k \| --via <account>] \| rotate]` | `FleetKey`, `MakeFleetKey`, `InstallFleetKey` (`-k`: root's password, asked, used once; `--via`: sign in as that account and use sudo, its password asked), `RotateFleetKey`; the runs are followed like any other |
 | `yggdrasil inventory hostkey <ip> [--trust SHA256:…]` | `ScanHostKey`; with `--trust`, `TrustHostKey` (after comparing with the host's own fingerprint) |
+| `yggdrasil inventory scan <range>` | `ScanNetwork` |
 | `yggdrasil bridge [--socket PATH]` | `Hello`, then relays (what a device's key runs on the server; not by hand) |
 | `yggdrasil accept [add <host> [key] [--for 30d\|90d\|1y\|never] [--reason …] \| remove <host> <key>]` | `Accepted`, `Accept`, `Unaccept`; `add <host>` without a key lists what's alerting there, with keys. `--group <name>` or `--all` instead of the host: for every host in the group, or every host (`--internet-facing` takes those in too) |
 

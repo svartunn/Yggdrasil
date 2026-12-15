@@ -30,7 +30,7 @@ pub use transport::{LOCAL, Servers, SshServer, Target, allow_passphrase_prompts,
 use transport::TimedRead;
 
 /// Bump on any incompatible change to [`Request`] or [`Response`].
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// A password typed at a prompt, on its way to Ansible. Never stored: it
 /// redacts itself in `Debug` and wipes its memory when dropped.
@@ -765,6 +765,10 @@ pub enum Request {
     /// it with the host's own. Never replaces a different key already trusted
     /// for it. Answered with `HostKeys`.
     TrustHostKey { ip: IpAddr, fingerprint: String },
+    /// Which addresses in an IPv4 range (`ygg_core::hostkey::scan_addresses`)
+    /// answer SSH on port 22, each with its name, host keys and whether it's
+    /// added. Trusts and stores nothing. Answered with `NetworkScan`.
+    ScanNetwork { range: String },
 }
 
 /// What a request needs from the connection that sends it.
@@ -870,7 +874,8 @@ impl Request {
             | Request::InstallFleetKey { .. }
             | Request::RotateFleetKey
             | Request::ScanHostKey { .. }
-            | Request::TrustHostKey { .. } => Admin,
+            | Request::TrustHostKey { .. }
+            | Request::ScanNetwork { .. } => Admin,
             // Results that only the server's own playbooks report, Ansible's
             // inventory, the bridge's greeting, and new credentials.
             Request::AnsibleList
@@ -960,6 +965,7 @@ pub enum Response {
     Devices(Vec<ygg_core::device::Device>),
     FleetKey(FleetStatus),
     HostKeys(HostKeyScan),
+    NetworkScan(NetworkScan),
     Done,
     Error(String),
 }
@@ -1000,6 +1006,39 @@ pub struct HostKeyScan {
     pub offered: Vec<HostKeyOffer>,
     /// Fingerprints already in the server's known_hosts for this host.
     pub trusted: Vec<String>,
+}
+
+/// What a network scan found: how many addresses it tried, and each one that
+/// answered on port 22, in address order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkScan {
+    pub range: String,
+    pub addresses: u32,
+    pub found: Vec<FoundHost>,
+}
+
+/// One machine a network scan found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundHost {
+    pub ip: IpAddr,
+    /// Its name from the server's resolver (/etc/hosts, DNS), if it has one.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// One per key type, the strongest first; none when it didn't answer as SSH.
+    #[serde(default)]
+    pub offered: Vec<HostKeyOffer>,
+    /// Fingerprints already in the server's known_hosts for it.
+    #[serde(default)]
+    pub trusted: Vec<String>,
+    /// In the inventory already.
+    #[serde(default)]
+    pub added: bool,
+    /// The server itself.
+    #[serde(default)]
+    pub this_server: bool,
+    /// Port 22 answered, but not as SSH (or its keys couldn't be read).
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1730,6 +1769,13 @@ impl Client {
 
     pub fn trust_host_key(&mut self, ip: IpAddr, fingerprint: &str) -> Result<HostKeyScan> {
         self.host_keys_after(Request::TrustHostKey { ip, fingerprint: fingerprint.to_owned() })
+    }
+
+    pub fn scan_network(&mut self, range: &str) -> Result<NetworkScan> {
+        match self.call(Request::ScanNetwork { range: range.to_owned() })? {
+            Response::NetworkScan(n) => Ok(n),
+            other => Err(unexpected(other)),
+        }
     }
 
     fn host_keys_after(&mut self, req: Request) -> Result<HostKeyScan> {

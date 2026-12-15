@@ -14,7 +14,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::process::Command;
 use tracing::info;
 use ygg_core::hostkey::{Decision, Key, decide, parse_found, parse_keyscan};
-use ygg_ipc::{HostKeyOffer, HostKeyScan};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use ygg_ipc::{FoundHost, HostKeyOffer, HostKeyScan, NetworkScan};
 
 use crate::State;
 use crate::devices::ssh_dir;
@@ -67,10 +69,14 @@ fn fingerprints(keys: &[Key]) -> Vec<String> {
 
 /// The host keys `ip` offers on port 22, strongest first.
 async fn keyscan(ip: IpAddr) -> Result<Vec<Key>> {
+    keyscan_with("ssh-keyscan", ip, 22).await
+}
+
+async fn keyscan_with(program: &str, ip: IpAddr, port: u16) -> Result<Vec<Key>> {
     let out = tokio::time::timeout(
         Duration::from_secs(20),
-        Command::new("ssh-keyscan")
-            .args(["-T", "8", "-t", "ed25519,ecdsa,rsa", "--"])
+        Command::new(program)
+            .args(["-T", "8", "-p", &port.to_string(), "-t", "ed25519,ecdsa,rsa", "--"])
             .arg(ip.to_string())
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -88,11 +94,14 @@ async fn keyscan(ip: IpAddr) -> Result<Vec<Key>> {
 
 /// The keys known_hosts trusts for `ip` (on port 22), hashed entries included.
 async fn trusted(ip: IpAddr) -> Result<Vec<Key>> {
-    let file = known_hosts()?;
+    trusted_in(&known_hosts()?, ip).await
+}
+
+async fn trusted_in(file: &std::path::Path, ip: IpAddr) -> Result<Vec<Key>> {
     if !file.exists() {
         return Ok(Vec::new());
     }
-    let out = Command::new("ssh-keygen").arg("-F").arg(ip.to_string()).arg("-f").arg(&file).stdin(Stdio::null()).output().await.context("running ssh-keygen")?;
+    let out = Command::new("ssh-keygen").arg("-F").arg(ip.to_string()).arg("-f").arg(file).stdin(Stdio::null()).output().await.context("running ssh-keygen")?;
     // Exit 1 with no output: none.
     Ok(parse_found(&String::from_utf8_lossy(&out.stdout)))
 }
@@ -109,4 +118,138 @@ fn append(ip: IpAddr, (kind, blob): &Key) -> Result<()> {
     let lead = if ends_cleanly { "" } else { "\n" };
     writeln!(f, "{lead}{ip} {kind} {blob}").with_context(|| format!("writing {}", file.display()))?;
     Ok(())
+}
+
+/// What a network scan uses: port 22, `ssh-keyscan` and the server's
+/// known_hosts, or a test's.
+pub struct Tools {
+    pub port: u16,
+    pub keyscan: String,
+    pub known_hosts: PathBuf,
+}
+
+impl Tools {
+    pub fn system() -> Result<Tools> {
+        Ok(Tools { port: 22, keyscan: "ssh-keyscan".into(), known_hosts: known_hosts()? })
+    }
+}
+
+/// Which addresses in `range` answer SSH (`Request::ScanNetwork`): a TCP
+/// connect to each, 128 at a time, then the host keys and name of each that
+/// connects, 16 at a time. `added` are the inventory's hosts, `own` the
+/// server's addresses. Trusts and stores nothing.
+pub async fn scan_network(range: &str, added: &[IpAddr], own: &[IpAddr], tools: &Tools) -> Result<NetworkScan> {
+    let addresses = ygg_core::hostkey::scan_addresses(range).map_err(anyhow::Error::msg)?;
+    let tried = addresses.len() as u32;
+    let port = tools.port;
+    let open = each(addresses, 128, move |a| async move {
+        let ip = IpAddr::V4(a);
+        let connected = tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect((ip, port))).await;
+        matches!(connected, Ok(Ok(_))).then_some(ip)
+    })
+    .await;
+    let (program, file) = (Arc::new(tools.keyscan.clone()), Arc::new(tools.known_hosts.clone()));
+    let mut found: Vec<FoundHost> = each(open.into_iter().flatten().collect(), 16, move |ip| {
+        let (program, file) = (program.clone(), file.clone());
+        async move {
+            let (keys, name, trusted) = tokio::join!(keyscan_with(&program, ip, port), name_of(ip), trusted_in(&file, ip));
+            FoundHost {
+                ip,
+                name,
+                offered: keys.as_deref().map(offers).unwrap_or_default(),
+                trusted: trusted.as_deref().map(fingerprints).unwrap_or_default(),
+                added: false,
+                this_server: false,
+                problem: keys.is_err().then(|| format!("Port {port} answered, but not as SSH")),
+            }
+        }
+    })
+    .await;
+    for f in &mut found {
+        f.added = added.contains(&f.ip);
+        f.this_server = own.contains(&f.ip) || f.ip.is_loopback();
+    }
+    found.sort_by_key(|f| f.ip);
+    Ok(NetworkScan { range: range.trim().to_owned(), addresses: tried, found })
+}
+
+/// `ip`'s name from the system's resolver (/etc/hosts, then DNS), if any.
+async fn name_of(ip: IpAddr) -> Option<String> {
+    let out = tokio::time::timeout(Duration::from_secs(3), Command::new("getent").arg("hosts").arg(ip.to_string()).stdin(Stdio::null()).kill_on_drop(true).output()).await.ok()?.ok()?;
+    // "192.0.2.10      nas.example.lan nas"
+    let text = String::from_utf8_lossy(&out.stdout);
+    let name = text.split_whitespace().nth(1)?.trim_end_matches('.');
+    (!name.is_empty() && name.parse::<IpAddr>().is_err()).then(|| name.to_owned())
+}
+
+/// `f` on each item, at most `at_once` at a time; the answers in the order they finish.
+async fn each<T, R, F, Fut>(items: Vec<T>, at_once: usize, f: F) -> Vec<R>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future<Output = R> + Send + 'static,
+{
+    let limit = Arc::new(Semaphore::new(at_once));
+    let mut tasks = JoinSet::new();
+    for item in items {
+        let (limit, work) = (limit.clone(), f(item));
+        tasks.spawn(async move {
+            let _turn = limit.acquire_owned().await;
+            work.await
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(done) = tasks.join_next().await {
+        out.extend(done.ok());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIGwNdHnI7wKxDKcuK3T3nKt8m9yL0sMrAXRr2Nc8ZdYr";
+
+    /// A stand-in ssh-keyscan: prints one ed25519 key for the address it's
+    /// asked about, or nothing (not SSH).
+    fn keyscan(dir: &std::path::Path, answers: bool) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(if answers { "keyscan" } else { "silent" });
+        let body = if answers { format!("#!/bin/sh\nfor a; do ip=$a; done\necho \"$ip ssh-ed25519 {KEY}\"\n") } else { "#!/bin/sh\nexit 0\n".to_owned() };
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_network_scan_lists_what_answers_ssh_and_trusts_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let known_hosts = tmp.path().join("known_hosts");
+        let tools = |answers: bool| Tools { port, keyscan: keyscan(tmp.path(), answers), known_hosts: known_hosts.clone() };
+        let here: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Only 127.0.0.1 listens: .2 and .3 don't connect.
+        let scan = scan_network("127.0.0.1-3", &[here], &[], &tools(true)).await.unwrap();
+        assert_eq!((scan.range.as_str(), scan.addresses, scan.found.len()), ("127.0.0.1-3", 3, 1));
+        let f = &scan.found[0];
+        assert_eq!(f.ip, here);
+        assert_eq!(f.offered.len(), 1);
+        assert_eq!(f.offered[0].kind, "ssh-ed25519");
+        assert!(f.offered[0].fingerprint.starts_with("SHA256:"));
+        assert!(f.trusted.is_empty() && f.problem.is_none());
+        assert!(f.added && f.this_server, "in the inventory, and this machine");
+        assert!(!known_hosts.exists(), "a scan trusts nothing");
+
+        // The port answers, but not as SSH.
+        let scan = scan_network("127.0.0.1", &[], &[], &tools(false)).await.unwrap();
+        assert!(scan.found[0].offered.is_empty() && !scan.found[0].added);
+        assert_eq!(scan.found[0].problem.as_deref(), Some(format!("Port {port} answered, but not as SSH").as_str()));
+
+        assert!(scan_network("198.51.100.0/21", &[], &[], &tools(true)).await.unwrap_err().to_string().contains("at most 1024"));
+        drop(listener);
+    }
 }

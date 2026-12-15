@@ -14,7 +14,7 @@ as the command prints it; times, fingerprints and counts will be yours.
 
 - [Before you start](#before-you-start): the examples, roles, where to run, exit codes, picking hosts, choosing the server, getting help
 - [`init`](#yggdrasil-init) · [`setup`](#yggdrasil-setup) · [`status`](#yggdrasil-status) · [`secret`](#yggdrasil-secret)
-- [`inventory`](#yggdrasil-inventory): add, list, name, group, exposure, hostkey, export, import, rm, ansible
+- [`inventory`](#yggdrasil-inventory): add, scan, list, name, group, exposure, hostkey, export, import, rm, ansible
 - [`health`](#yggdrasil-health): latest, check, show, missed, probe, report
 - [`run`](#yggdrasil-run) · [`adhoc`](#yggdrasil-adhoc) · [`runs`](#yggdrasil-runs): list, show, log, cancel, retry
 - [`playbook`](#yggdrasil-playbook): list, dirs, add, remove
@@ -590,6 +590,39 @@ A fingerprint it isn't offering is refused:
 A key that differs from one already trusted is never replaced: if a host was
 reinstalled, take its old line out of the service account's `known_hosts` on
 the server first.
+
+### `yggdrasil inventory scan`
+
+**Does:** finds the machines in a range that answer SSH, to add several at
+once: each one's name, host key and whether it's added already. It trusts and
+adds nothing. **Who:** admins.
+
+```text
+yggdrasil inventory scan <RANGE>
+```
+
+A range is an IPv4 network (at most a /22: 1024 addresses), a span
+(`192.0.2.10-192.0.2.60`, or `192.0.2.10-60`) or one address. A network's
+first and last addresses (network and broadcast) are left out. The scan
+connects to port 22 on every address, which an intrusion detection system may
+report. Names come from the server's resolver (/etc/hosts, then DNS).
+
+```console
+$ yggdrasil inventory scan 192.0.2.0/24
+Scanning 254 addresses in 192.0.2.0/24 for SSH (port 22)…
+4 of 254 addresses in 192.0.2.0/24 answer SSH:
+
+    #  IP          NAME             HOST KEY                                                         STATE
+    1  192.0.2.2   ygg.example.lan  ssh-ed25519 SHA256:Lq2v8dJ0mZcR5nYt3kXw1aHfB7sE9uG4oP6iT0yNc8M  this server
+    2  192.0.2.10  nas.example.lan  ssh-ed25519 SHA256:7f3kQm1vX0b9Y2s6n4LhR8cWzUe5JtA1pG3oD7iK2qE  new
+    3  192.0.2.11  vps.example.lan  ssh-ed25519 SHA256:Xc4nP9wQ2eL7tR1yU5iO3aS6dF8gH0jK2lZ4xC6vB8n  added, key trusted
+    4  192.0.2.40  -                -                                                                Port 22 answered, but not as SSH
+```
+
+`Nothing in 192.0.2.0/24 answered on port 22 (254 addresses tried).` when
+nothing does. A range over the limit, or an IPv6 one, is refused:
+`198.51.100.0/21 has 2048 addresses; a scan tries at most 1024 (a /22)`,
+`Network scans are for IPv4: add IPv6 hosts one at a time`.
 
 ### `yggdrasil inventory export`
 
