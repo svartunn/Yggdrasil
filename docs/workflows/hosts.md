@@ -5,7 +5,7 @@ Part of [How Yggdrasil works](../how-it-works.md).
 | Action | Where | Request | Also |
 |---|---|---|---|
 | Add | "+" on Hosts, `inventory add` | `AddHost` | window runs a health check right away |
-| Add many at once | `inventory scan <range> --add` | `ScanNetwork`, then `TrustHostKey` and `AddHost` for each picked | what answers SSH in a range, with names and host keys; you pick which, say whether their keys match (only then trusted), and give one login and groups for all |
+| Add many at once | Scan a network… in Add host, `inventory scan <range> --add` | `ScanNetwork`, then `TrustHostKey` and `AddHost` for each picked | what answers SSH in a range, with names and host keys; you pick which, say whether their keys match (only then trusted), and give one login and groups for all |
 | Edit (all but the IP) | Edit on Hosts | `UpdateHost` (`TrustHostKey` first, for a host key confirmed in the form) | health check right away; while the host's key isn't trusted, the form shows Fetch host key |
 | Rename | `inventory name` | `SetName` | |
 | Delete (type DELETE) | Delete host, `inventory rm` | `RemoveHost` | its health, ABOM and Docker data go too |

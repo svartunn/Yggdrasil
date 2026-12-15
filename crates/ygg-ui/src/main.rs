@@ -20,6 +20,7 @@ mod prefs;
 mod playbooks;
 mod rows;
 mod runs;
+mod scan;
 mod schedules;
 mod servers;
 mod ssh_local;
@@ -103,6 +104,8 @@ pub struct State {
     pub delete_host: Option<DeleteConfirm>,
     /// The "Install SSH key" popup, while open.
     pub key_form: Option<KeyForm>,
+    /// Scan a network…, while open.
+    pub scan_form: Option<scan::ScanForm>,
     /// The "Add Yggdrasil's key to host" popup, while open.
     pub fleet_form: Option<FleetForm>,
     /// The alerts list (from the info button in the title bar) is open.
@@ -971,6 +974,43 @@ impl State {
                 self.page = Page::Runs;
                 self.select_run(run);
             }
+            Msg::NetworkScanned(result) => {
+                if let Some(f) = &mut self.scan_form {
+                    f.scanned(result);
+                }
+            }
+            Msg::ScannedAdded { added, failed, run } => {
+                let mut why = Vec::new();
+                if !failed.is_empty() {
+                    why.push(format!("Added {} of {}. Not added: {}.", added.len(), added.len() + failed.len(), failed.join("; ")));
+                }
+                if let Some(Err(e)) = &run {
+                    why.push(format!("Putting Yggdrasil's key on them didn't start: {e}"));
+                }
+                if let Some(f) = &mut self.scan_form {
+                    f.added(&added);
+                }
+                if !why.is_empty() {
+                    // The form stays open, saying what didn't happen.
+                    match &mut self.scan_form {
+                        Some(f) => f.error = Some(why.join(" ")),
+                        None => self.error = Some(why.join(" ")),
+                    }
+                } else {
+                    self.scan_form = None;
+                    match run {
+                        // The key run checks them once the key works.
+                        Some(Ok(id)) => {
+                            self.page = Page::Runs;
+                            self.select_run(id);
+                        }
+                        _ => {
+                            self.page = Page::Hosts;
+                            self.check_hosts(added);
+                        }
+                    }
+                }
+            }
             Msg::HostKeyScanned(ip, result) => {
                 if let Some(f) = &mut self.host_form {
                     f.scanning = false;
@@ -1189,6 +1229,7 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         host_form: None,
         delete_host: None,
         key_form: None,
+        scan_form: None,
         fleet_form: None,
         alerts_open: false,
         host_picks: Default::default(),
@@ -1565,6 +1606,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         split = split.inspector(&s.inspector, |s: &mut State| &mut s.inspector, card);
     }
     hosts::dialogs(s, &k, &mut layer);
+    scan::dialog(s, &k, &mut layer);
     docker::dialogs(s, &k, &mut layer);
     accepted::dialog(s, &k, &mut layer);
     status::dialogs(s, &k, &mut layer);
@@ -1612,6 +1654,32 @@ fn load_now(s: &mut State) {
         }
         s.refilter();
     }
+}
+
+/// What a network scan of the fixture's network finds: the server, the
+/// fixture's hosts (added), three new machines and one that isn't SSH.
+fn fixture_network_scan(s: &State) -> ygg_ipc::NetworkScan {
+    let key = |fp: &str| vec![ygg_ipc::HostKeyOffer { kind: "ssh-ed25519".into(), fingerprint: format!("SHA256:{fp}") }];
+    let found = |ip: &str, name: Option<&str>, fp: &str| ygg_ipc::FoundHost {
+        ip: ip.parse().unwrap(),
+        name: name.map(Into::into),
+        offered: key(fp),
+        trusted: vec![],
+        added: false,
+        this_server: false,
+        problem: None,
+    };
+    let mut list = vec![ygg_ipc::FoundHost { this_server: true, ..found("192.0.2.2", Some("ygg.example.lan"), "Lq2v8dJ0mZcR5nYt3kXw1aHfB7sE9uG4oP6iT0yNc8M") }];
+    for h in &s.hosts {
+        let fp = "Xc4nP9wQ2eL7tR1yU5iO3aS6dF8gH0jK2lZ4xC6vB8n";
+        list.push(ygg_ipc::FoundHost { added: true, trusted: vec![format!("SHA256:{fp}")], ..found(&h.ip.to_string(), h.name.as_deref(), fp) });
+    }
+    list.push(found("192.0.2.30", Some("pihole.example.lan"), "7f3kQm1vX0b9Y2s6n4LhR8cWzUe5JtA1pG3oD7iK2qE"));
+    list.push(found("192.0.2.31", Some("backup.example.lan"), "Rb6tY1uI8oP3aS5dF7gH9jK2lZ4xC6vB0nM1qW3eR5t"));
+    list.push(found("192.0.2.35", None, "Vn2mB4cX6zL8kJ0hG1fD3sA5pO7iU9yT2rE4wQ6eR8t"));
+    list.push(ygg_ipc::FoundHost { offered: vec![], problem: Some("Port 22 answered, but not as SSH".into()), ..found("192.0.2.40", None, "") });
+    list.sort_by_key(|h| h.ip);
+    ygg_ipc::NetworkScan { range: "192.0.2.0/24".into(), addresses: 254, found: list }
 }
 
 /// Made-up scans for the fixture's hosts, so the window knows their package
@@ -2084,6 +2152,15 @@ fn scene_hosts(s: &mut State) {
             let hosts: Vec<IpAddr> = picked.iter().filter(|h| !h.groups.contains(&group)).map(|h| h.ip).collect();
             let already = picked.len() - hosts.len();
             s.group_confirm = Some(GroupConfirm { group, hosts, already, typed: false, opened: opening() });
+        }
+        // Scan a network…, with what a scan of the fixture's network found.
+        Ok("scan") => {
+            s.setup.networks = vec!["192.0.2.0/24".into()];
+            let mut f = scan::ScanForm::new();
+            f.range = TextEdit::new("192.0.2.0/24");
+            f.scanned(Ok(fixture_network_scan(s)));
+            f.groups = TextEdit::new("lan");
+            s.scan_form = Some(f);
         }
         Ok("bulk-install") => s.bulk = Some(BulkConfirm::new(s, BulkAction::Install, s.hosts.iter().map(|h| h.ip).collect())),
         Ok("bulk-reboot") => s.bulk = Some(BulkConfirm::new(s, BulkAction::Reboot, s.hosts.iter().map(|h| h.ip).collect())),
@@ -4513,6 +4590,100 @@ mod tests {
         rt.update(|s, _| s.apply(Msg::HostAdded(h.ip)));
         assert!(rt.state.host_form.is_none());
         assert_eq!(rt.state.hosts_table.selected().next(), Some("198.51.100.60"));
+    }
+
+    #[test]
+    fn scan_a_network_adds_the_new_hosts_ticked_trusting_only_compared_keys() {
+        let (s, rx) = hosts_page_with_222();
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "add-host");
+        settle(&mut rt);
+        click(&mut rt, "add-scan");
+        settle(&mut rt);
+        assert!(rt.state.host_form.is_none() && rt.state.scan_form.is_some(), "Add host gives way to the scan");
+        type_into(&mut rt, "scan-range", "198.51.100.0/24");
+        click(&mut rt, "scan-start");
+        let range = rx.try_iter().find_map(|c| if let Cmd::ScanNetwork(r) = c { Some(r) } else { None });
+        assert_eq!(range.as_deref(), Some("198.51.100.0/24"));
+
+        // What answered: a host already added, the server, a new one, and a new
+        // one whose key the server trusts already.
+        let found = |last: u8, fp: &str| ygg_ipc::FoundHost {
+            ip: format!("198.51.100.{last}").parse().unwrap(),
+            name: Some(format!("h{last}.example.lan")),
+            offered: vec![ygg_ipc::HostKeyOffer { kind: "ssh-ed25519".into(), fingerprint: fp.into() }],
+            trusted: vec![],
+            added: false,
+            this_server: false,
+            problem: None,
+        };
+        let scan = ygg_ipc::NetworkScan {
+            range: "198.51.100.0/24".into(),
+            addresses: 254,
+            found: vec![
+                ygg_ipc::FoundHost { this_server: true, ..found(2, "SHA256:server") },
+                found(30, "SHA256:thirty"),
+                ygg_ipc::FoundHost { trusted: vec!["SHA256:known".into()], ..found(31, "SHA256:known") },
+                ygg_ipc::FoundHost { added: true, ..found(222, "SHA256:old") },
+            ],
+        };
+        rt.update(|s, _| s.apply(Msg::NetworkScanned(Ok(scan))));
+        settle(&mut rt);
+        let ip = |last: u8| -> IpAddr { format!("198.51.100.{last}").parse().unwrap() };
+        assert_eq!(rt.state.scan_form.as_ref().unwrap().picked, [ip(30), ip(31)].into(), "the new ones start ticked");
+        assert!(rt.find("scan-pick-198.51.100.222").is_none() && rt.find("scan-pick-198.51.100.2").is_none(), "added hosts and the server are only listed");
+        assert!(texts(&rt).iter().any(|t| t == "Added already: h222.example.lan (198.51.100.222)."), "{:?}", texts(&rt));
+
+        // Yggdrasil's key needs the keys trusted: compared first. (The settings
+        // are under the list: scrolled to.)
+        rt.update(|s, _| s.scan_form.as_mut().unwrap().groups = TextEdit::new("lan"));
+        let fields = format!("scan-fields-{}", rt.state.scan_form.as_ref().unwrap().opened);
+        let (x, y) = rt.find(&fields).expect("the dialog's scroll area");
+        rt.wheel(x, y, -3000.0);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        type_into(&mut rt, "scan-password", "pw");
+        click(&mut rt, "scan-add");
+        assert!(rt.state.scan_form.as_ref().unwrap().error.as_deref().unwrap_or_default().starts_with("Compare the host keys"));
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::AddScanned { .. })), "nothing sent");
+        click(&mut rt, "scan-keys-match");
+        click(&mut rt, "scan-add");
+        let Some(Cmd::AddScanned { hosts, password, via }) = rx.try_iter().find(|c| matches!(c, Cmd::AddScanned { .. })) else { panic!("Add sends them") };
+        assert_eq!(hosts.iter().map(|(h, trust)| (h.ip, trust.clone())).collect::<Vec<_>>(), [(ip(30), Some("SHA256:thirty".to_owned())), (ip(31), None)], "the key shown, unless one is trusted already");
+        assert_eq!(hosts[0].0.name.as_deref(), Some("h30.example.lan"));
+        assert_eq!((hosts[0].0.ansible_user.as_deref(), hosts[0].0.groups.contains("lan"), hosts[0].0.ssh_key.is_none()), (Some("root"), true, true));
+        assert_eq!((password.map(|p| p.expose().to_owned()), via), (Some("pw".to_owned()), None));
+
+        // One failed: the form stays, saying so, with the added one no longer ticked.
+        rt.update(|s, _| s.apply(Msg::ScannedAdded { added: vec![ip(30)], failed: vec!["198.51.100.31: refused".into()], run: Some(Ok(7)) }));
+        let f = rt.state.scan_form.as_ref().expect("still open");
+        assert_eq!(f.error.as_deref(), Some("Added 1 of 2. Not added: 198.51.100.31: refused."));
+        assert_eq!(f.picked, [ip(31)].into());
+        rt.update(|s, _| s.apply(Msg::ScannedAdded { added: vec![ip(31)], failed: vec![], run: Some(Ok(8)) }));
+        assert!(rt.state.scan_form.is_none() && rt.state.page == Page::Runs, "done: the key run");
+    }
+
+    #[test]
+    fn scanned_hosts_without_yggdrasils_key_now_use_it_once_it_exists() {
+        let mut f = scan::ScanForm::new();
+        f.install = false;
+        let found = ygg_ipc::FoundHost {
+            ip: "198.51.100.30".parse().unwrap(),
+            name: None,
+            offered: vec![ygg_ipc::HostKeyOffer { kind: "ssh-ed25519".into(), fingerprint: "SHA256:thirty".into() }],
+            trusted: vec![],
+            added: false,
+            this_server: false,
+            problem: None,
+        };
+        f.scanned(Ok(ygg_ipc::NetworkScan { range: "198.51.100.30".into(), addresses: 1, found: vec![found] }));
+        let Err(e) = scan::plan(&f, None) else { panic!("no key to sign in with") };
+        assert!(e.starts_with("Yggdrasil has no key yet"));
+        let fleet = std::path::Path::new("/srv/.ssh/yggdrasil-20261124");
+        let Ok(Cmd::AddScanned { hosts, password, .. }) = scan::plan(&f, Some(fleet)) else { panic!("planned") };
+        assert_eq!((hosts[0].0.ssh_key.as_deref(), hosts[0].1.as_deref(), password.is_none()), (Some(fleet), None, true), "Yggdrasil's key, the host key not trusted (not compared), no password");
     }
 
     #[test]

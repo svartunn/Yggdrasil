@@ -90,6 +90,12 @@ pub enum Cmd {
     /// then, with a password, add Yggdrasil's key to it (the password used once;
     /// with `via`, signing in as that account and using sudo for root).
     AddHostWithKey { host: Box<Host>, trust: Option<String>, password: Option<Password>, via: Option<String> },
+    /// Which addresses in a range answer SSH (Scan a network…).
+    ScanNetwork(String),
+    /// Add the hosts a scan found: each one's key trusted first when given (one
+    /// you compared), then the host added; then, with a password, Yggdrasil's
+    /// key put on the ones added, in one run.
+    AddScanned { hosts: Vec<(Host, Option<String>)>, password: Option<Password>, via: Option<String> },
     /// Make Yggdrasil's key.
     MakeFleetKey,
     /// Add Yggdrasil's key to these hosts: signing in with their current keys,
@@ -154,6 +160,10 @@ pub enum Msg {
     AddFailed(String),
     /// Added, and Yggdrasil's key is being put on it in that run.
     HostAddedWithKey { ip: IpAddr, run: RunId },
+    NetworkScanned(Result<ygg_ipc::NetworkScan, String>),
+    /// The hosts a scan found that were added, why the others weren't, and
+    /// the run putting Yggdrasil's key on them, if one was asked for.
+    ScannedAdded { added: Vec<IpAddr>, failed: Vec<String>, run: Option<Result<RunId, String>> },
     /// A host key check's answer, for that IP.
     HostKeyScanned(IpAddr, Result<ygg_ipc::HostKeyScan, String>),
     HostDeleted(IpAddr),
@@ -312,6 +322,35 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
                 }
                 None => out.send(Msg::HostAdded(ip)),
             }
+        }
+        Cmd::ScanNetwork(range) => {
+            let result = Client::open(target).and_then(|mut c| c.scan_network(&range)).map_err(|e| e.to_string());
+            out.send(Msg::NetworkScanned(result));
+        }
+        Cmd::AddScanned { hosts, password, via } => {
+            let mut c = match Client::open(target) {
+                Ok(c) => c,
+                Err(e) => return out.send(Msg::ScannedAdded { added: vec![], failed: vec![e.to_string()], run: None }),
+            };
+            let (mut added, mut failed) = (Vec::new(), Vec::new());
+            for (host, trust) in hosts {
+                let ip = host.ip;
+                let done = match &trust {
+                    Some(fp) => c.trust_host_key(ip, fp).map(drop),
+                    None => Ok(()),
+                }
+                .and_then(|()| c.add_host(host));
+                match done {
+                    Ok(()) => added.push(ip),
+                    Err(e) => failed.push(format!("{ip}: {e}")),
+                }
+            }
+            let run = match password {
+                Some(p) if !added.is_empty() => Some(c.install_fleet_key(added.clone(), Some(p), via).map_err(|e| e.to_string())),
+                _ => None,
+            };
+            refresh(target, out);
+            out.send(Msg::ScannedAdded { added, failed, run });
         }
         Cmd::MakeFleetKey => match Client::open(target).and_then(|mut c| c.make_fleet_key()) {
             Ok(_) => {

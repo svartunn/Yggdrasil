@@ -212,6 +212,23 @@ yggdrasil inventory add 192.0.2.60 --name nas --user root --group lan
 yggdrasil key install 192.0.2.60 --via admin                 # or -k for root's password
 ```
 
+**Several at once.** In Add host, press **Scan a network…**. Give a range (the
+server's own network is suggested, for example `192.0.2.0/24`) and press
+**Scan**. Every machine that answers SSH is listed with its name and host key;
+the new ones start ticked, and those already added, and the server itself, are
+only named. Compare the keys with the hosts' own, tick **The host keys match
+what the hosts show**, give one login and groups for all of them, and with **Add
+Yggdrasil's key to them** on, the password (the same on each host). **Add N
+hosts** adds them and puts Yggdrasil's key on them in one run. A scan connects to
+port 22 on every address in the range, which an intrusion detection system may
+report.
+
+![Scan a network: what answers SSH, the new hosts ticked with their keys to compare.](images/scan-network.png)
+
+From the command line, `yggdrasil inventory scan 192.0.2.0/24` lists the same,
+and `--add` then asks which to add, whether their keys match, and how they sign
+in.
+
 ## 7. Check that it works
 
 Open the **Status** page (the tree at the top of the sidebar). It should say

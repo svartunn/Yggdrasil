@@ -1192,7 +1192,7 @@ fn submit_key(s: &mut State) {
 }
 
 /// A label above a field.
-fn labeled(k: &Kit, label: &str, input: El) -> El {
+pub(crate) fn labeled(k: &Kit, label: &str, input: El) -> El {
     col().w_full().gap(5.0).child(text(label.to_owned()).font(k.ty.ui).color(theme::muted())).child(input)
 }
 
@@ -1221,6 +1221,20 @@ fn host_dialog(s: &State, f: &HostForm, k: &Kit, layer: &mut Vec<El>) {
                         .font(k.ty.ui)
                         .color(theme::muted())
                         .wrap(),
+                )
+                // Several at once: find them on the network instead.
+                .child(
+                    row().w_full().gap(8.0).center_y().child(text("Adding several?").font(k.ty.text_xsmall).color(theme::muted())).child(
+                        Button::new("Scan a network…")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| {
+                                s.host_form = None;
+                                s.scan_form = Some(crate::scan::ScanForm::new());
+                            })
+                            .build(k)
+                            .key("add-scan"),
+                    ),
                 )
                 .child(input(&f.ip, "IP address", "192.0.2.60", "add-ip", |s| match s.host_form {
                     Some(ref mut f) => &mut f.ip,
@@ -1424,7 +1438,7 @@ fn host_dialog(s: &State, f: &HostForm, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// "admin (default)", "root (9 hosts)": your default first, then what's in use.
-fn user_suggestions(s: &State) -> Vec<(String, String)> {
+pub(crate) fn user_suggestions(s: &State) -> Vec<(String, String)> {
     let d = &s.setup.defaults;
     let mut out: Vec<(String, String)> = d.login_user.iter().map(|u| (u.clone(), format!("{u} (default)"))).collect();
     for (u, n) in ygg_core::setup::users_in_use(&s.hosts) {
@@ -1454,7 +1468,7 @@ fn key_suggestions(s: &State) -> Vec<(String, String)> {
     out
 }
 
-fn group_suggestions(s: &State) -> Vec<(String, String)> {
+pub(crate) fn group_suggestions(s: &State) -> Vec<(String, String)> {
     let d = &s.setup.defaults;
     let mut out: Vec<(String, String)> = d.groups.iter().map(|g| (g.clone(), format!("{g} (default)"))).collect();
     for (g, n) in ygg_core::setup::groups_in_use(&s.hosts) {
