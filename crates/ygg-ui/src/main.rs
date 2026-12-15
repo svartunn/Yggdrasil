@@ -1712,6 +1712,7 @@ fn fixture_scans(s: &mut State) {
                 os_version_id: None,
                 advisories: None,
                 running_kernel_package: None,
+                unreached: None,
             }
             .summary()
         })
@@ -2716,6 +2717,7 @@ mod tests {
             os_version_id: None,
             advisories: None,
             running_kernel_package: None,
+            unreached: None,
         };
         s.abom = vec![abom.summary()];
         s.abom_detail = Some(abom);
@@ -2740,6 +2742,22 @@ mod tests {
             runs: vec![],
         }];
         (s, rx)
+    }
+
+    #[test]
+    fn a_host_the_latest_scan_didnt_reach_shows_the_last_scan_that_did() {
+        let (mut s, _rx) = password_finding_state(ygg_core::device::Role::Viewer);
+        let now = ygg_core::health::now_unix();
+        let a = s.abom_detail.as_mut().unwrap();
+        a.scanned_at = now - 18 * 86_400;
+        a.unreached = Some(ygg_core::abom::Unreached { at: now - 11 * 3600, error: "No route to host".into() });
+        s.abom = vec![a.summary()];
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "Not reached"), "{t:?}");
+        assert!(t.iter().any(|t| t == "Scanned 18d ago"), "{t:?}");
+        assert!(t.iter().any(|t| t == "The scan 11h ago didn't reach it: No route to host. What's shown is from the last scan that did."), "{t:?}");
     }
 
     #[test]

@@ -19,7 +19,7 @@ sequenceDiagram
         H-->>S: @@system @@virt @@os @@packages @@ports @@kernels @@sshd @@sshd-lines @@firewall @@certs @@docker @@end
         S-->>T: one log line per host as it finishes
     end
-    S->>D: keep remembered Compose projects, and old Docker data if a scan failed
+    S->>D: a host it didn't reach keeps its last scan that did (marked unreached); else keep remembered Compose projects, and old Docker data if a scan failed
     S->>D: put_abom per host, run events, final run status
     S-->>T: every host's summary
 ```

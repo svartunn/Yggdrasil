@@ -625,7 +625,9 @@ impl Store {
         let mut out: Vec<_> = all
             .into_iter()
             .filter_map(|a| {
-                Some(ygg_core::docker::DockerHost { ip: a.ip, scanned_at: a.scanned_at, scan_error: a.error, docker: a.docker? })
+                // A host the latest scan didn't reach shows why, beside what Docker had then.
+                let scan_error = a.unreached.map(|u| u.error).or(a.error);
+                Some(ygg_core::docker::DockerHost { ip: a.ip, scanned_at: a.scanned_at, scan_error, docker: a.docker? })
             })
             .filter(|h| !h.docker.unused())
             .collect();

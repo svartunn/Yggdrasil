@@ -1308,6 +1308,9 @@ fn run() -> Result<()> {
                         if let Some(e) = &a.error {
                             out!("{:<width$}  scan problem: {e}", "");
                         }
+                        if let Some(u) = &a.unreached {
+                            out!("{:<width$}  the scan {} ago didn't reach it: {}", "", short_duration(now_unix().saturating_sub(u.at)), u.error);
+                        }
                         if a.warnings > 0 {
                             out!("{:<width$}  {} to look at: `yggdrasil abom show {}`", "", if a.warnings == 1 { "1 finding".into() } else { format!("{} findings", a.warnings) }, a.ip);
                         }
@@ -1316,7 +1319,14 @@ fn run() -> Result<()> {
                 Some(AbomCmd::Show { ip, packages, grep }) => {
                     let a = client.abom_host(ip)?.with_context(|| format!("{ip} hasn't been scanned; run `yggdrasil abom scan {ip}`"))?;
                     out!("{}", label(ip));
-                    out!("  scanned    {} ago", short_duration(now_unix().saturating_sub(a.scanned_at)));
+                    out!(
+                        "  scanned    {} ago{}",
+                        short_duration(now_unix().saturating_sub(a.scanned_at)),
+                        if a.unreached.is_some() { " (the last scan that reached it)" } else { "" }
+                    );
+                    if let Some(u) = &a.unreached {
+                        out!("  latest     {} ago, didn't reach it: {}", short_duration(now_unix().saturating_sub(u.at)), u.error);
+                    }
                     if let Some(e) = &a.error {
                         out!("  problem    {e}");
                     }

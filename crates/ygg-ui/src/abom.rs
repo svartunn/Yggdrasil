@@ -184,6 +184,7 @@ fn hosts_table(s: &State, k: &Kit) -> El {
             "packages" => Cell::text(a.packages.to_string()),
             "ports" => Cell::text(ports_text(a)).muted(),
             "scan" if s.abom_busy(a.ip) => Cell::el(status_text(&kit, theme::color(theme::GLACIER), "Scanning")),
+            "scan" if a.unreached.is_some() => Cell::el(status_text(&kit, theme::color(theme::GOLD), "Not reached")),
             "scan" if a.error.is_some() => Cell::el(status_text(&kit, theme::color(theme::GOLD), "Scan problem")),
             "scan" => Cell::el(status_text(
                 &kit,
@@ -273,6 +274,15 @@ fn detail(s: &State, k: &Kit) -> El {
                 .key("abom-scan-one")
         });
     let mut head = col().w_full().gap(4.0).child(facts);
+    if let Some(u) = &a.unreached {
+        let ago = short_duration(now_unix().saturating_sub(u.at));
+        head = head.child(
+            text(format!("The scan {ago} ago didn't reach it: {}. What's shown is from the last scan that did.", u.error))
+                .font(k.ty.ui)
+                .color(theme::color(theme::GOLD))
+                .wrap(),
+        );
+    }
     if let Some(e) = &a.error {
         head = head.child(text(format!("This scan had a problem: {e}")).font(k.ty.ui).color(theme::color(theme::GOLD)).wrap());
     }

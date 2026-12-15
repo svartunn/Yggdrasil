@@ -84,6 +84,18 @@ pub struct Abom {
     /// aren't checked as if they were running.
     #[serde(default)]
     pub running_kernel_package: Option<String>,
+    /// A newer scan that didn't reach the host: everything else is from the
+    /// last scan that did (`scanned_at`), kept rather than emptied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreached: Option<Unreached>,
+}
+
+/// A scan that didn't reach the host (it's off, or SSH refused it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unreached {
+    /// Unix seconds.
+    pub at: u64,
+    pub error: String,
 }
 
 /// One pending Fedora security advisory: an update that fixes something.
@@ -350,9 +362,26 @@ pub struct AbomSummary {
     /// The scan included the security checks (older scans didn't).
     #[serde(default)]
     pub security: bool,
+    /// A newer scan that didn't reach the host; the rest is from `scanned_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreached: Option<Unreached>,
 }
 
 impl Abom {
+    /// The scan to keep, given the one stored before: a scan that didn't
+    /// reach the host (an error, and not even its name) keeps the last one
+    /// that did, with this one's time and error beside it. Any other scan
+    /// replaces it.
+    pub fn or_earlier(self, earlier: Option<Abom>) -> Abom {
+        match (&self.error, earlier) {
+            (Some(error), Some(mut earlier)) if self.hostname.is_none() && earlier.hostname.is_some() => {
+                earlier.unreached = Some(Unreached { at: self.scanned_at, error: error.clone() });
+                earlier
+            }
+            _ => self,
+        }
+    }
+
     pub fn summary(&self) -> AbomSummary {
         let open: Vec<Finding> = self.findings(crate::health::now_unix()).into_iter().filter(|f| f.warn).collect();
         AbomSummary {
@@ -371,6 +400,7 @@ impl Abom {
             open,
             accepted: 0,
             security: self.ssh.is_some() || self.firewall.is_some(),
+            unreached: self.unreached.clone(),
         }
     }
 }
@@ -430,6 +460,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_scan_that_doesnt_reach_the_host_keeps_the_last_one_that_did() {
+        let bash = Package { name: "bash".into(), version: "5.3".into(), arch: "x86_64".into(), source: None, source_version: None };
+        let good = Abom { scanned_at: 100, hostname: Some("media".into()), packages: vec![bash], ..base() };
+        let off = |at: u64| Abom { scanned_at: at, error: Some("No route to host".into()), ..base() };
+
+        let kept = off(200).or_earlier(Some(good.clone()));
+        assert_eq!((kept.scanned_at, kept.packages.len(), kept.error.as_deref()), (100, 1, None), "the last scan that reached it");
+        assert_eq!(kept.unreached, Some(Unreached { at: 200, error: "No route to host".into() }));
+        assert_eq!(kept.summary().unreached.map(|u| u.at), Some(200));
+        // Still off: the newest miss, the same data.
+        let again = off(300).or_earlier(Some(kept));
+        assert_eq!((again.scanned_at, again.unreached.as_ref().map(|u| u.at)), (100, Some(300)));
+
+        // Back: the new scan, nothing missed.
+        let back = Abom { scanned_at: 400, ..good.clone() }.or_earlier(Some(again));
+        assert_eq!((back.scanned_at, back.unreached), (400, None));
+        // Reached but partway (it has a name): what it got replaces the old one.
+        let partway = Abom { scanned_at: 500, hostname: Some("media".into()), error: Some("the scan stopped partway".into()), ..base() };
+        assert_eq!(partway.clone().or_earlier(Some(good)), partway);
+        // Never reached: nothing to keep.
+        assert_eq!(off(600).or_earlier(None), off(600));
+        assert_eq!(off(700).or_earlier(Some(off(600))), off(700));
+    }
+
+    #[test]
     fn a_scan_names_the_package_list_its_hosts_have() {
         assert_eq!(scan_runs([Some("rpm"), Some("rpm")]), "rpm -qa, ss -tulnp, sshd -T and more");
         assert_eq!(scan_runs([Some("dpkg")]), "dpkg-query -W, ss -tulnp, sshd -T and more");
@@ -461,6 +516,7 @@ mod tests {
             os_version_id: None,
             advisories: None,
             running_kernel_package: None,
+            unreached: None,
         }
     }
 

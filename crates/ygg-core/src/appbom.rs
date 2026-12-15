@@ -68,6 +68,7 @@ impl AppBom {
             os_version_id: None,
             advisories: None,
             running_kernel_package: None,
+            unreached: None,
         }
     }
 }

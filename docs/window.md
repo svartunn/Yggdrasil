@@ -281,7 +281,7 @@ looking at (expired or not trusted in red; expiring or out of reach in gold).
 |---|---|---|
 | Yggdrasil row | First row: Yggdrasil itself. Its details list every library (source in the Arch column) and its tools, and its libraries' vulnerability result | `AppBom` |
 | Summary line | Hosts scanned, oldest scan, ports open, findings | `AbomList` |
-| Table | Type, OS, kernel, packages, open ports, findings, **Scan** (Scanning / Scan problem / how long ago) | `AbomList` + running scan runs |
+| Table | Type, OS, kernel, packages, open ports, findings, **Scan** (Scanning / Not reached / Scan problem / how long ago). Not reached: the latest scan didn't reach the host, and the details show the last scan that did, with when and why the latest one didn't | `AbomList` + running scan runs |
 | Details | Findings, SSH server, firewall, kernel, certificates, open ports; every package, searchable; Scan log; Scan this host. A password finding has **Turn off…** (operators and admins), which opens the run form of `turn-off-ssh-password-logins.yaml` for the host, Dry run included | `AbomHost`, `StartRun` |
 
 **Vulnerabilities tab** ([Vulnerability check](workflows/vulnerability-check.md))

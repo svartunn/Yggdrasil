@@ -185,6 +185,11 @@ The largest record (arr's is 824 packages and 23 ports):
 - Each scan replaces the record, except `docker.projects` (projects taken down are
   remembered) and `docker.images`/`images_checked_at` (only the Docker health
   playbook sets them).
+- A scan that doesn't reach the host (an `error` and no `hostname`: it's off, or
+  SSH refused it) keeps the last scan that did, adding
+  `"unreached": {"at": 1795307305, "error": "ssh: connect to host 192.0.2.50 port 22: No route to host"}`;
+  the next scan that reaches it replaces the record, and `unreached` goes. A
+  host never reached is stored as the failed scan, empty but for `error`.
 - `verdict`: `current`, `newer`, `pulled`, `unknown`. A check applies while the
   container with that ID (scans keep the short 12-character form) is running.
 - `firewall.kind`: `firewalld`, `ufw`, `nftables`, `pve-firewall`, `iptables`, `none`.

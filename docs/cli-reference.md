@@ -2026,6 +2026,21 @@ $ yggdrasil abom show 192.0.2.60
 Error: 192.0.2.60 hasn't been scanned; run `yggdrasil abom scan 192.0.2.60`
 ```
 
+When the latest scan didn't reach the host (it's off, or SSH refused it), the
+last scan that did is shown, with when and why the latest one didn't:
+
+```console
+$ yggdrasil abom show 192.0.2.40
+games.example.lan (192.0.2.40)
+  scanned    18d ago (the last scan that reached it)
+  latest     11h ago, didn't reach it: ssh: connect to host 192.0.2.40 port 22: No route to host
+  hostname   games
+  …
+```
+
+`yggdrasil abom` adds the same under the host's line:
+`the scan 11h ago didn't reach it: …`.
+
 A scan that signed in as an account without root says what it couldn't read:
 `(SSH server settings weren't readable without root)`,
 `(Fedora's security advisories weren't read (needs root and dnf5))`.

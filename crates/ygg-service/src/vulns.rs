@@ -877,6 +877,7 @@ mod tests {
             os_version_id: Some(version.into()),
             advisories: None,
             running_kernel_package: None,
+            unreached: None,
         }
     }
 

@@ -309,27 +309,32 @@ async fn scan_hosts(
         live.publish(ev.clone());
         events.push(ev);
     }
-    // Compose projects taken down since an earlier scan are still remembered;
-    // a failed scan keeps showing what Docker had before.
+    let failed = results.iter().filter(|a| a.error.is_some()).count();
+    // A scan that didn't reach its host keeps the last one that did. Compose
+    // projects taken down since an earlier scan are still remembered; a scan
+    // that failed partway keeps showing what Docker had before.
     let store = state.store.clone();
     let results = tokio::task::spawn_blocking(move || -> Result<Vec<Abom>> {
-        let mut results = results;
-        for a in &mut results {
-            let Some(earlier) = store.abom(a.ip)?.and_then(|e| e.docker) else { continue };
-            match &mut a.docker {
-                Some(d) => d.remember(&earlier),
-                None if a.error.is_some() => a.docker = Some(earlier),
-                None => {}
+        let mut kept = Vec::with_capacity(results.len());
+        for a in results {
+            let earlier = store.abom(a.ip)?;
+            let earlier_docker = earlier.as_ref().and_then(|e| e.docker.clone());
+            let mut a = a.or_earlier(earlier);
+            if a.unreached.is_none()
+                && let Some(earlier) = earlier_docker
+            {
+                match &mut a.docker {
+                    Some(d) => d.remember(&earlier),
+                    None if a.error.is_some() => a.docker = Some(earlier),
+                    None => {}
+                }
             }
+            kept.push(a);
         }
-        Ok(results)
+        Ok(kept)
     })
     .await??;
-    info!(
-        hosts = results.len(),
-        failed = results.iter().filter(|a| a.error.is_some()).count(),
-        "ABOM scan finished"
-    );
+    info!(hosts = results.len(), failed, "ABOM scan finished");
 
     let store = state.store.clone();
     tokio::task::spawn_blocking(move || -> Result<Vec<AbomSummary>> {
@@ -364,6 +369,7 @@ async fn scan_host(reach: Reach, host: &Host) -> Abom {
         os_version_id: None,
         advisories: None,
         running_kernel_package: None,
+        unreached: None,
     };
 
     let output = match reach.stream(host, "sh -s", SCRIPT.as_bytes(), SCAN_TIMEOUT, SCAN_MOST).await {
@@ -942,6 +948,7 @@ tcp 32400 plexmediaserver plexmediaserver-1.42.1.10060-4e8b05daf.src.rpm
             os_version_id: None,
             advisories: None,
             running_kernel_package: None,
+            unreached: None,
         };
         parse(out, &mut a);
         assert_eq!(a.kernel.as_deref(), Some("6.17.7-300.fc43.x86_64"));
@@ -1048,6 +1055,7 @@ tcp 32400 plexmediaserver plexmediaserver-1.42.1.10060-4e8b05daf.src.rpm
                 os_version_id: None,
                 advisories: None,
                 running_kernel_package: None,
+                unreached: None,
             };
             parse(&format!("@@sshd\nsource sshd -T\npasswordauthentication yes\nkbdinteractiveauthentication no\n@@sshd-lines\n{lines}"), &mut a);
             a.ssh.and_then(|s| s.password_set_by)
