@@ -250,11 +250,14 @@ monitored.
 ```
 
 A missed check adds why, from the check's error (its first line, at most 200
-characters): `{"up": false, "reason": "Connection timed out", …}`.
+characters), and, if one of Yggdrasil's runs of a playbook that reboots its
+hosts was in progress on the host, that run:
+`{"up": false, "reason": "Connection refused", "maintenance": 412, …}`.
 
 `up`: the host answered (anything but Unreachable or a failed check); `reason`:
 why it wasn't (only on missed checks; ones stored before reasons were kept have
-none); `load`: the
+none); `maintenance`: the run rebooting it (a planned miss, left out of
+uptime); `load`: the
 1-minute load as a % of the CPUs (`null` for containers); `mem`: memory in use,
 % (a VM host's VMs at what they use; before the `memory_load_since` setting, at
 what they hold); `disk`: the fullest filesystem not under `/mnt`, %; `cpus` and `mem_mb` weight
@@ -271,7 +274,9 @@ that's already there) and dropped; summaries older than a year go:
  "latency_sum": 180, "latency_n": 12, "cpus": 2, "mem_mb": 3328}
 ```
 
-Sums and counts, not averages, so two parts of one hour add up exactly. Reasons
+`checks` and `up` leave maintenance out; `"maintenance": 4` counts those
+checks apart (missing when none). Sums and counts, not averages, so two parts
+of one hour add up exactly. Reasons
 aren't summed: an hour older than 30 days says how many checks were missed, not
 why. 13 hosts ×
 24 hours × 365 days ≈ 114,000 rows.

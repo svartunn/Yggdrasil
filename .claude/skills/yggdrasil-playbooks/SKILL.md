@@ -157,6 +157,10 @@ Every variable a person would set when running it by hand gets a field or a
 - Field names in YAML help with `:` need quoting.
 - It's read every time the playbooks are listed: no rebuild, an open window
   shows it within 5 seconds.
+- **A playbook that reboots its hosts** (or only might) also sets
+  `yggdrasil_reboots: true` beside `yggdrasil_form`, in the first play's
+  `vars`. Health checks its hosts miss while it runs are then maintenance, not
+  downtime (`docs/workflows/health-checks.md`).
 - People can edit playbooks in the window (Playbooks → Edit). Save runs the YAML
   and `--syntax-check` checks and keeps the old version as `.<name>.previous`
   (hidden files aren't listed). Before changing a playbook, look for a newer

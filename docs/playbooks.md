@@ -22,8 +22,8 @@ can't be changed or deleted ([The window](window.md#playbooks)).
 | `install-ssh-key-with-password.yaml` | Install an SSH key | Adds one of your keys to an account (or a chosen directory), checks key login | `-l`, `ssh_key`; optional `ansible_user`, `ssh_key_dir`; `-k` |
 | `check-for-updates.yaml` | Check for updates | Lists pending updates (apt or dnf) | |
 | `install-available-updates.yaml` | Install updates | Checks, installs, says whether a reboot is needed | `-l` |
-| `reboot-and-wait-for-hosts.yaml` | Reboot | Reboots and waits for the host to come back | `-l` |
-| `update-and-reboot-if-needed.yaml` | Full update | Check → install if any → reboot if needed or up longer than `reboot_after_days` (14) | `-l` |
+| `reboot-and-wait-for-hosts.yaml` | Reboot | Reboots and waits for the host to come back. Declares `yggdrasil_reboots`: checks missed meanwhile are maintenance | `-l` |
+| `update-and-reboot-if-needed.yaml` | Full update | Check → install if any → reboot if needed or up longer than `reboot_after_days` (14). Declares `yggdrasil_reboots`: checks missed meanwhile are maintenance | `-l` |
 | `docker-container-functions.yaml` | Docker Functions | One Docker/Compose action ([Docker actions](workflows/docker.md#docker-actions-docker-page)), on one container or several. From the Playbooks page: an Action dropdown, then Compose project (and Services, for Update services) or Containers | `-l` (one host), `docker_action`, and `compose_project` (its folder and files are looked up with `docker compose ls --all` unless `compose_dir` is given), `container` (commas for several) or `containers`; for `update`, `services` or the Docker page's `compose_updates` |
 | `update-running-docker-containers.yaml` | Update Docker containers | Updates every running Compose project ([Docker updates](workflows/docker.md#docker-updates-scheduled)) | `-l` |
 | `health-hosts-fallback.yaml` | Host health check (fallback) | The service's health check through Ansible, stored like the service's own ([Health checks](workflows/health-checks.md)) | optional `-l` |

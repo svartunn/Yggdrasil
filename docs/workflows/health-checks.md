@@ -50,6 +50,15 @@ sequenceDiagram
   error, at most 200 characters ("Connection timed out"). Checks are kept 30
   days; after that, one summary per host per hour for a year, which counts
   checks and misses but not their reasons ([What the database holds](../data.md)).
+- **Maintenance.** A playbook that reboots its hosts declares it
+  (`yggdrasil_reboots: true` in its first play's vars; Yggdrasil's Reboot and
+  Full update do). While a run of one is in progress, from its start until it
+  finishes, a check missed by a host its limit named is recorded as
+  maintenance, with the run's number. Uptime leaves those checks out of both
+  the answered and the total, in every window; the Overview's day cells count
+  them apart ("4 during maintenance") without changing colour. A check the
+  host answers is counted as usual. Checks recorded before this stay as they
+  were.
 - **Status** (`ygg-core/src/health.rs`):
 
   | Status | Shown as | Meaning |

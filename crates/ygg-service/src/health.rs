@@ -62,11 +62,13 @@ pub async fn run(state: &Arc<State>, only: &[IpAddr]) -> Result<Vec<HostHealth>>
     }
     results.sort_by_key(|h| h.ip);
 
+    // A host one of Yggdrasil's runs may be rebooting: a missed check is maintenance.
+    let rebooting: Vec<Option<u64>> = results.iter().map(|h| state.runner.rebooting(h.ip)).collect();
     let store = state.store.clone();
     let results = tokio::task::spawn_blocking(move || -> Result<Vec<HostHealth>> {
         let mut results = results;
         count_vm_use(&store, &mut results)?;
-        results.iter().try_for_each(|h| store.put_health(h))?;
+        results.iter().zip(rebooting).try_for_each(|(h, run)| store.put_health(h, run))?;
         Ok(results)
     })
     .await??;
@@ -142,10 +144,11 @@ pub async fn record(state: &Arc<State>, ip: IpAddr, report: ProbeReport) -> Resu
     let result = HostHealth::from_probe(ip, now_unix(), prev.as_ref(), &report);
     log_change(&host, prev.as_ref(), &result);
     let store = state.store.clone();
+    let rebooting = state.runner.rebooting(ip);
     let result = tokio::task::spawn_blocking(move || -> Result<HostHealth> {
         let mut saved = [result];
         count_vm_use(&store, &mut saved)?;
-        store.put_health(&saved[0])?;
+        store.put_health(&saved[0], rebooting)?;
         let [saved] = saved;
         Ok(saved)
     })

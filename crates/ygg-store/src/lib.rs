@@ -335,10 +335,14 @@ impl Store {
 
     // ---- health ----
 
-    /// Stores the latest result and adds it to the history, together.
-    pub fn put_health(&self, health: &HostHealth) -> Result<()> {
+    /// Stores the latest result and adds it to the history, together. A
+    /// missed check during `maintenance` (a run rebooting the host) is
+    /// recorded as such; an answered one isn't.
+    pub fn put_health(&self, health: &HostHealth, maintenance: Option<ygg_core::run::RunId>) -> Result<()> {
         let key = health.ip.to_string();
-        let sample = serde_json::to_vec(&ygg_core::history::Sample::of(health)).expect("domain types always serialize");
+        let mut sample = ygg_core::history::Sample::of(health);
+        sample.maintenance = maintenance.filter(|_| !sample.up);
+        let sample = serde_json::to_vec(&sample).expect("domain types always serialize");
         let record = serde_json::to_vec(health).expect("domain types always serialize");
         let tx = self.db.begin_write()?;
         {
@@ -976,7 +980,7 @@ mod tests {
             accepted: None,
         };
         for (at, status) in [(100, Status::Ok), (200, Status::Unreachable), (300, Status::Ok)] {
-            store.put_health(&check(at, status)).unwrap();
+            store.put_health(&check(at, status), None).unwrap();
         }
         assert_eq!(store.health(ip).unwrap().unwrap().checked_at, 300, "the latest result is still the record");
         let all = store.health_history_since(0).unwrap();
@@ -994,7 +998,11 @@ mod tests {
         assert_eq!(store.health_hourly_since(0).unwrap()[0].2.checks, 3);
         // A year later, the summary goes too.
         assert_eq!(store.roll_up_health_history(400, 1).unwrap(), (0, 1));
-        store.put_health(&check(500, Status::Ok)).unwrap();
+        // An answered check is never maintenance; a missed one can be.
+        store.put_health(&check(500, Status::Ok), Some(3)).unwrap();
+        store.put_health(&check(510, Status::Unreachable), Some(3)).unwrap();
+        let last: Vec<Option<u64>> = store.health_history_since(500).unwrap().iter().map(|(_, _, s)| s.maintenance).collect();
+        assert_eq!(last, [None, Some(3)]);
         store.roll_up_health_history(600, 0).unwrap();
         store.remove_host(ip).unwrap();
         assert!(store.health_history_since(0).unwrap().is_empty() && store.health_hourly_since(0).unwrap().is_empty());

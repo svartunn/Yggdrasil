@@ -59,6 +59,11 @@ pub struct Sample {
     /// before reasons were kept. The hourly summaries don't keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Missed while one of Yggdrasil's runs of a playbook that reboots its
+    /// hosts was in progress on this host: that run. Planned, so it's left out
+    /// of uptime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<crate::run::RunId>,
 }
 
 /// `text`'s first line that isn't blank, trimmed, at most `max` characters
@@ -99,6 +104,7 @@ impl Sample {
                 let status = if h.status == Status::Unreachable { "Unreachable" } else { "The check failed" };
                 one_line(h.detail.as_deref().filter(|d| !d.trim().is_empty()).unwrap_or(status), REASON_CHARS)
             }),
+            maintenance: None,
         }
     }
 }
@@ -107,9 +113,13 @@ impl Sample {
 /// hour merge exactly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Hourly {
+    /// Checks that count: all but maintenance.
     pub checks: u32,
     /// Checks the host answered.
     pub up: u32,
+    /// Checks missed during maintenance, counted apart from `checks`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub maintenance: u32,
     #[serde(default)]
     pub load_sum: u64,
     #[serde(default)]
@@ -130,8 +140,12 @@ pub struct Hourly {
 
 impl Hourly {
     pub fn add(&mut self, s: &Sample) {
-        self.checks += 1;
-        self.up += u32::from(s.up);
+        if s.maintenance.is_some() {
+            self.maintenance += 1;
+        } else {
+            self.checks += 1;
+            self.up += u32::from(s.up);
+        }
         if let Some(v) = s.load {
             self.load_sum += u64::from(v);
             self.load_n += 1;
@@ -151,6 +165,7 @@ impl Hourly {
     pub fn merge(&mut self, o: &Hourly) {
         self.checks += o.checks;
         self.up += o.up;
+        self.maintenance += o.maintenance;
         self.load_sum += o.load_sum;
         self.load_n += o.load_n;
         self.mem_sum += o.mem_sum;
@@ -164,6 +179,10 @@ impl Hourly {
     fn avg(sum: u64, n: u32) -> Option<f32> {
         (n > 0).then(|| sum as f32 / n as f32)
     }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Samples grouped into hourly summaries: what pruning stores once samples
@@ -181,8 +200,12 @@ pub fn roll_up(samples: &[(u64, IpAddr, Sample)]) -> BTreeMap<(u64, IpAddr), Hou
 pub struct Day {
     /// The day's start (local midnight), Unix seconds.
     pub at: u64,
+    /// Checks that count (all but maintenance), and how many were answered.
     pub checks: u32,
     pub up: u32,
+    /// Checks missed during maintenance: not in `checks`.
+    #[serde(default)]
+    pub maintenance: u32,
 }
 
 /// One hour of the whole fleet.
@@ -266,11 +289,12 @@ pub fn trends(
         t = d.saturating_sub(1);
     }
     starts.reverse();
-    let mut days: Vec<Day> = starts.iter().map(|at| Day { at: *at, checks: 0, up: 0 }).collect();
+    let mut days: Vec<Day> = starts.iter().map(|at| Day { at: *at, checks: 0, up: 0, maintenance: 0 }).collect();
     for ((at, _), h) in buckets.iter().filter(|((at, _), _)| *at >= starts[0]) {
         let i = starts.partition_point(|d| *d <= *at).saturating_sub(1);
         days[i].checks += h.checks;
         days[i].up += h.up;
+        days[i].maintenance += h.maintenance;
     }
 
     // The fleet, hour by hour.
@@ -307,7 +331,7 @@ mod tests {
     use super::*;
 
     fn s(up: bool, load: u32, cpus: u32, mem: u8, mem_mb: u32) -> Sample {
-        Sample { up, load: Some(load), mem: Some(mem), disk: Some(50), latency_ms: Some(10), cpus: Some(cpus), mem_mb: Some(mem_mb), reason: None }
+        Sample { up, load: Some(load), mem: Some(mem), disk: Some(50), latency_ms: Some(10), cpus: Some(cpus), mem_mb: Some(mem_mb), ..Sample::default() }
     }
 
     /// Days of exactly 86,400 seconds, starting at 0 (no time zone).
@@ -352,6 +376,43 @@ mod tests {
         assert_eq!((t.days.last().unwrap().checks, t.days.last().unwrap().up), (3, 2));
         assert_eq!(t.days.iter().map(|d| d.checks).sum::<u32>(), 13, "the old hour lands in its day");
         assert_eq!(t.hosts.iter().find(|u| u.ip == b).unwrap().uptime[0], Some(0.5));
+    }
+
+    #[test]
+    fn maintenance_is_left_out_of_uptime_and_counted_apart() {
+        let (a, b): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        let now = 400 * 86_400 + 12 * HOUR;
+        let rebooting = |run| Sample { reason: Some("Connection refused".into()), maintenance: Some(run), ..Sample::default() };
+        let samples = vec![
+            // a: answered, then two checks missed while run 7 rebooted it, then answered.
+            (now - 3 * HOUR, a, s(true, 10, 2, 50, 1_000)),
+            (now - 3 * HOUR + 300, a, rebooting(7)),
+            (now - 3 * HOUR + 600, a, rebooting(7)),
+            (now - 3 * HOUR + 900, a, s(true, 10, 2, 50, 1_000)),
+            // b: one ordinary miss.
+            (now - 2 * HOUR, b, s(true, 0, 8, 10, 9_000)),
+            (now - 2 * HOUR + 300, b, Sample { reason: Some("No route to host".into()), ..Sample::default() }),
+        ];
+        let t = trends(&samples, &[], now, utc_day, &Default::default());
+        assert_eq!(t.uptime[0], Some(3.0 / 4.0), "4 checks count, 3 answered; maintenance is in neither");
+        assert_eq!(t.hosts.iter().find(|u| u.ip == a).unwrap().uptime[0], Some(1.0), "a missed only during maintenance");
+        let today = t.days.last().unwrap();
+        assert_eq!((today.checks, today.up, today.maintenance), (4, 3, 2));
+        // Hourly summaries keep the count, and merge it.
+        let mut h = Hourly::default();
+        h.add(&rebooting(7));
+        let mut other = Hourly::default();
+        other.add(&rebooting(8));
+        h.merge(&other);
+        assert_eq!((h.checks, h.up, h.maintenance), (0, 0, 2));
+        // A day of nothing but maintenance has no checks that count.
+        let only = trends(&[(now - HOUR, a, rebooting(9))], &[], now, utc_day, &Default::default());
+        let d = only.days.last().unwrap();
+        assert_eq!((d.checks, d.maintenance), (0, 1));
+        // Rows and samples from before read as before, and an ordinary row stays as it was.
+        let old: Hourly = serde_json::from_str(r#"{"checks": 12, "up": 11}"#).unwrap();
+        assert_eq!(old.maintenance, 0);
+        assert!(!serde_json::to_string(&old).unwrap().contains("maintenance"));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! * Host key checking stays on. Ansible never accepts new or changed keys.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,9 +37,29 @@ const BECOME_PASSWORD_ENV: &str = "YGG_BECOME_PASSWORD";
 #[derive(Default)]
 pub struct Runner {
     live: Mutex<HashMap<RunId, Arc<Live>>>,
+    /// Runs in progress of playbooks that reboot their hosts, with the hosts
+    /// their limit named when they started: checks those hosts miss meanwhile
+    /// are maintenance.
+    rebooting: Mutex<std::collections::BTreeMap<RunId, Vec<IpAddr>>>,
 }
 
 impl Runner {
+    /// The run in progress that may be rebooting this host (the first, if
+    /// several are).
+    pub fn rebooting(&self, ip: IpAddr) -> Option<RunId> {
+        self.rebooting.lock().unwrap().iter().find(|(_, ips)| ips.contains(&ip)).map(|(id, _)| *id)
+    }
+
+    /// For tests: a run rebooting these hosts is in progress (`None`: it ended).
+    #[cfg(test)]
+    pub(crate) fn set_rebooting(&self, id: RunId, hosts: Option<Vec<IpAddr>>) {
+        let mut map = self.rebooting.lock().unwrap();
+        match hosts {
+            Some(h) => map.insert(id, h),
+            None => map.remove(&id),
+        };
+    }
+
     pub fn get(&self, id: RunId) -> Option<Arc<Live>> {
         self.live.lock().unwrap().get(&id).cloned()
     }
@@ -141,6 +162,10 @@ pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u6
     }
     let left_out = leave_out_unmonitored(state, &mut req).await?;
     let translated = by_name(state, &mut req).await?;
+    let rebooting = match &req.kind {
+        RunKind::Playbook { path } => rebooting_hosts(state, path, req.options.limit.as_deref()).await?,
+        _ => Vec::new(),
+    };
 
     let store = state.store.clone();
     let id = tokio::task::spawn_blocking(move || store.next_run_id()).await??;
@@ -201,6 +226,9 @@ pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u6
         live.publish(RunEvent::Output { line: format!("Targeting by name: {}", names.join("; ")) });
     }
     state.runner.live.lock().unwrap().insert(id, live.clone());
+    if !rebooting.is_empty() {
+        state.runner.rebooting.lock().unwrap().insert(id, rebooting);
+    }
     let parser = Parser::new(redact).adhoc(matches!(record.kind, RunKind::AdHoc { .. }));
     tokio::spawn(drive(state.clone(), live, child, record, parser));
     Ok(id)
@@ -258,6 +286,19 @@ fn unsafe_strings(value: serde_json::Value) -> Result<serde_json::Value> {
         }
         other => other,
     })
+}
+
+/// The hosts a run of `path` may reboot: those its limit names (every host
+/// without one), if the playbook declares `yggdrasil_reboots`; else none.
+pub(crate) async fn rebooting_hosts(state: &Arc<State>, path: &Path, limit: Option<&str>) -> Result<Vec<IpAddr>> {
+    let (store, path, limit) = (state.store.clone(), path.to_owned(), limit.map(str::to_owned));
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        if !crate::playbooks::playbook_info(path).is_some_and(|p| p.reboots) {
+            return Ok(Vec::new());
+        }
+        Ok(store.hosts()?.iter().filter(|h| limit.as_deref().is_none_or(|l| h.matches_pattern(l))).map(|h| h.ip).collect())
+    })
+    .await?
 }
 
 /// A run on the whole inventory (no limit, `all` or `*`) leaves out the hosts
@@ -483,6 +524,7 @@ async fn drive(state: Arc<State>, live: Arc<Live>, mut child: Child, mut record:
     }
 
     let exit = child.wait().await;
+    state.runner.rebooting.lock().unwrap().remove(&record.id);
     live.finished.store(true, Ordering::SeqCst);
     record.finished_at = Some(now_unix());
     match exit {
@@ -613,6 +655,7 @@ mod tests {
             vars_help: vec![VarHelp { name: "targets".into(), help: String::new() }],
             builtin: false,
             extension: None,
+            reboots: false,
         }];
         let terms = |vars: &[&str], limit: Option<&str>| {
             let options = RunOptions { limit: limit.map(str::to_owned), extra_vars: vars.iter().map(|v| (*v).to_owned()).collect(), ..Default::default() };

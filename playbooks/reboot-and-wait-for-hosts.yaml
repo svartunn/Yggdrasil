@@ -8,6 +8,10 @@
   hosts: all
   gather_facts: false
   become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    # Health checks these hosts miss while it runs are maintenance, not
+    # downtime (Ansible ignores it).
+    yggdrasil_reboots: true
 
   pre_tasks:
     - name: Refuse to run without an explicit host limit

@@ -239,12 +239,17 @@ fn daily_strip(k: &Kit, days: &[ygg_core::history::Day]) -> El {
     ];
     let mut cells = row().key("ov-days").w_full().h(28.0).gap(2.0);
     for (i, d) in days.iter().enumerate() {
-        let (kind, help) = if d.checks == 0 {
+        // Checks missed while one of Yggdrasil's runs rebooted the host are
+        // counted apart, and don't change the colour.
+        let maintenance = if d.maintenance > 0 { format!(", {} during maintenance", d.maintenance) } else { String::new() };
+        let (kind, help) = if d.checks == 0 && d.maintenance == 0 {
             (3, format!("{}: not recorded", local_day(d.at)))
+        } else if d.checks == 0 {
+            (0, format!("{}: {} during maintenance", local_day(d.at), d.maintenance))
         } else {
             let u = d.up as f32 / d.checks as f32;
             let kind = if d.up == d.checks { 0 } else if u >= 0.95 { 1 } else { 2 };
-            (kind, format!("{}: {} of {} checks answered", local_day(d.at), percent(u), d.checks))
+            (kind, format!("{}: {} of {} checks answered{maintenance}", local_day(d.at), percent(u), d.checks))
         };
         cells = cells.child(el().key(format!("ov-day-{i}")).grow(1.0).h(28.0).radius(2.0).fill(kinds[kind].1).help(help));
     }

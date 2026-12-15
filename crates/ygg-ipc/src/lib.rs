@@ -204,6 +204,10 @@ pub struct PlaybookInfo {
     /// The extension it comes with, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<String>,
+    /// `yggdrasil_reboots: true` in the first play's vars: it reboots its
+    /// hosts, so health checks they miss while it runs are maintenance.
+    #[serde(default)]
+    pub reboots: bool,
 }
 
 /// Every certificate Yggdrasil knows of: the names it watches, with their

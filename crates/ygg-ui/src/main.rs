@@ -1742,6 +1742,7 @@ fn fixture(s: &mut State) {
         vars_help: vec![],
         builtin,
         extension: None,
+        reboots: false,
     };
     s.playbooks = vec![
         pb("/usr/share/yggdrasil/playbooks/check-for-updates.yaml", "Check for updates", true),
@@ -1929,6 +1930,7 @@ fn fixture_extension(s: &mut State, now: u64) {
             vars_help: vec![],
             builtin: true,
             extension: Some(info.name.clone()),
+            reboots: false,
         });
     }
     let (media, vps): (IpAddr, IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap());
@@ -2344,7 +2346,7 @@ mod tests {
         s.loaded = true;
         s.cmd = Some(tx);
         s.page = Page::Playbooks;
-        s.playbooks = vec![PlaybookInfo { path: "/pb/first-time-server-setup.yaml".into(), title: Some("First-time setup".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/first-time-server-setup.yaml".into(), title: Some("First-time setup".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false }];
         s.playbooks_table.select("/pb/first-time-server-setup.yaml");
         s.form.limit = TextEdit::new("198.51.100.60");
         s.form.check = true;
@@ -2377,7 +2379,7 @@ mod tests {
         s.pick_host("198.51.100.222");
         s.playbooks = ["check-for-updates.yaml", "install-available-updates.yaml", "reboot-and-wait-for-hosts.yaml"]
             .iter()
-            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None })
+            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false })
             .collect();
         (s, rx)
     }
@@ -2393,7 +2395,7 @@ mod tests {
         s.hosts = vec![host("192.0.2.10", "media.example.lan"), host("192.0.2.50", "web1.example.lan"), host("198.51.100.7", "vps.example.net")];
         s.playbooks = ["check-for-updates.yaml", "reboot-and-wait-for-hosts.yaml"]
             .iter()
-            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: f.starts_with("reboot").then(|| "Reboot".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None })
+            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: f.starts_with("reboot").then(|| "Reboot".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false })
             .collect();
         s.refilter();
         assert_eq!(s.hosts_shown.len(), 3, "no search: everything");
@@ -2532,6 +2534,7 @@ mod tests {
             vars_help: vec![],
             builtin: true,
             extension: None,
+            reboots: false,
         }];
         (s, rx)
     }
@@ -2698,6 +2701,7 @@ mod tests {
             vars_help: vec![],
             builtin: true,
             extension: Some("Test game".into()),
+            reboots: false,
         }];
         s.refilter();
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
@@ -2857,6 +2861,7 @@ mod tests {
             vars_help: vec![],
             builtin: true,
             extension: Some("Test game".into()),
+            reboots: false,
         };
         let with_actions = |role| {
             let (mut s, rx) = game_state(role);
@@ -3328,7 +3333,7 @@ mod tests {
         s.loaded = true;
         s.cmd = Some(tx);
         s.page = Page::Playbooks;
-        s.playbooks = vec![PlaybookInfo { path: "/pb/check-for-updates.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/check-for-updates.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false }];
         s.refilter();
         s.playbooks_table.select("/pb/check-for-updates.yaml");
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
@@ -3386,7 +3391,7 @@ mod tests {
     }
 
     fn playbook(path: &str, builtin: bool) -> PlaybookInfo {
-        PlaybookInfo { path: path.into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin, extension: None }
+        PlaybookInfo { path: path.into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin, extension: None, reboots: false }
     }
 
     #[test]
@@ -3471,7 +3476,7 @@ mod tests {
     #[test]
     fn install_ssh_key_sends_the_key_user_and_password_then_wipes_it() {
         let (mut s, rx) = hosts_page_with_222();
-        s.playbooks.push(PlaybookInfo { path: "/pb/install-ssh-key-with-password.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None });
+        s.playbooks.push(PlaybookInfo { path: "/pb/install-ssh-key-with-password.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false });
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
         click(&mut rt, "install-key");
@@ -3550,6 +3555,7 @@ mod tests {
             vars_help: vec![],
             builtin: false,
             extension: None,
+            reboots: false,
         }];
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
@@ -3611,6 +3617,7 @@ mod tests {
             vars_help: vec![ygg_ipc::VarHelp { name: "compose_dir".into(), help: "Where to run it".into() }],
             builtin: false,
             extension: None,
+            reboots: false,
         }];
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
@@ -3678,6 +3685,7 @@ mod tests {
             vars_help: vec![],
             builtin: false,
             extension: None,
+            reboots: false,
         }];
         s.playbooks_table.select("/pb/many.yaml");
         let mut rt = Runtime::new(s, view, (1320.0, 600.0), Env { system_dark: true, scale: 1.0 });
@@ -3937,7 +3945,7 @@ mod tests {
         s.cmd = Some(tx);
         s.page = Page::Docker;
         s.hosts = vec![Host::new("198.51.100.226".parse().unwrap())];
-        s.playbooks = vec![PlaybookInfo { path: "/pb/docker-container-functions.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/docker-container-functions.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false }];
         let c = |name: &str, state: &str| Container {
             id: name.into(),
             name: name.into(),
@@ -4977,6 +4985,7 @@ mod tests {
                 vars_help: vec![],
                 builtin: true,
                 extension: None,
+                reboots: false,
             });
             s.certs_table.select("h/192.0.2.11/443".to_owned());
             let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
@@ -5111,6 +5120,27 @@ mod tests {
         vulns::show(&mut s, &wiki.shows);
         assert!(s.page == Page::Abom && s.security_tab == SecurityTab::Certs);
         assert_eq!(s.certs_table.selected().next().map(|id| id.to_string()).as_deref(), Some("w/wiki.example.com:443"));
+    }
+
+    #[test]
+    fn a_day_cell_counts_maintenance_apart() {
+        use ygg_core::history::Day;
+        let mut s = init();
+        s.loaded = true;
+        s.page = Page::Overview;
+        s.hosts = vec![Host::new("192.0.2.10".parse().unwrap())];
+        s.refilter();
+        let today = ygg_core::schedule::local_day_start(ygg_core::health::now_unix());
+        s.trends.since = Some(today - 89 * 86_400);
+        s.trends.days = (0..90u64).rev().map(|ago| Day { at: today - ago * 86_400, checks: 0, up: 0, maintenance: 0 }).collect();
+        // Yesterday: everything answered but 4 checks during a reboot; today: only maintenance.
+        s.trends.days[88] = Day { at: today - 86_400, checks: 288, up: 288, maintenance: 4 };
+        s.trends.days[89] = Day { at: today, checks: 0, up: 0, maintenance: 2 };
+        let mut rt = Runtime::new(s, view, (1320.0, 1400.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let helps: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
+        assert!(helps.iter().any(|h| h.ends_with(": 100% of 288 checks answered, 4 during maintenance")), "{helps:?}");
+        assert!(helps.iter().any(|h| h.ends_with(": 2 during maintenance")), "{helps:?}");
     }
 
     fn texts(rt: &Runtime<State>) -> Vec<String> {

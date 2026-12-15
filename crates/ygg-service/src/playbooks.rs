@@ -55,7 +55,7 @@ pub fn find(dirs: &[PathBuf]) -> Vec<PlaybookInfo> {
 
 /// `Some` if the file is a playbook: its title (the first play's name) and the
 /// run form it asks for (the first play's `vars: yggdrasil_form`).
-fn playbook_info(path: PathBuf) -> Option<PlaybookInfo> {
+pub(crate) fn playbook_info(path: PathBuf) -> Option<PlaybookInfo> {
     let text = std::fs::read_to_string(&path).ok()?;
     let doc: Value = serde_yaml_ng::from_str(&text).ok()?;
     let first = doc.as_sequence()?.first()?.as_mapping()?;
@@ -88,7 +88,8 @@ fn playbook_info(path: PathBuf) -> Option<PlaybookInfo> {
         .filter(|v| plain_name(&v.name))
         .collect();
     let asks_password = form.and_then(|f| f.get("password")).and_then(Value::as_bool).unwrap_or(false);
-    Some(PlaybookInfo { path, title, fields, asks_password, vars_help, builtin: false, extension: None })
+    let reboots = first.get("vars").and_then(|v| v.get("yggdrasil_reboots")).and_then(Value::as_bool).unwrap_or(false);
+    Some(PlaybookInfo { path, title, fields, asks_password, vars_help, builtin: false, extension: None, reboots })
 }
 
 /// The items of `yggdrasil_form: <key>` (each parsed on its own, so one bad

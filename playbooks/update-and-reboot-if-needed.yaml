@@ -18,6 +18,9 @@
   become: "{{ (ansible_user | default('root')) != 'root' }}"
   vars:
     reboot_after_days: 14
+    # Health checks these hosts miss while it runs are maintenance, not
+    # downtime (Ansible ignores it).
+    yggdrasil_reboots: true
     # The Playbooks page lists these under Extra variables (Ansible ignores it).
     yggdrasil_form:
       vars_help:

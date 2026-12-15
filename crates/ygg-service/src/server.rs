@@ -2179,6 +2179,51 @@ while True:
     }
 
     #[tokio::test]
+    async fn checks_missed_while_a_run_reboots_the_host_are_maintenance() {
+        use std::net::IpAddr;
+        use ygg_core::health::ProbeReport;
+        let (tmp, _socket, state) = service().await;
+        let (a, b, c): (IpAddr, IpAddr, IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap(), "192.0.2.12".parse().unwrap());
+        for (ip, group) in [(a, "lan"), (b, "lan"), (c, "dmz")] {
+            let mut h = Host::new(ip);
+            h.groups.insert(group.into());
+            state.store.put_host(&h).unwrap();
+        }
+        // A playbook that says it reboots covers the hosts its limit names; one that doesn't, none.
+        let reboots = tmp.path().join("reboot.yaml");
+        std::fs::write(&reboots, "- name: Reboot\n  hosts: all\n  vars:\n    yggdrasil_reboots: true\n  tasks: []\n").unwrap();
+        let quiet = tmp.path().join("quiet.yaml");
+        std::fs::write(&quiet, "- name: Quiet\n  hosts: all\n  tasks: []\n").unwrap();
+        assert_eq!(crate::runner::rebooting_hosts(&state, &reboots, Some("lan")).await.unwrap(), [a, b]);
+        assert_eq!(crate::runner::rebooting_hosts(&state, &reboots, Some("all,!192.0.2.11")).await.unwrap(), [a, c]);
+        assert_eq!(crate::runner::rebooting_hosts(&state, &reboots, None).await.unwrap(), [a, b, c]);
+        assert!(crate::runner::rebooting_hosts(&state, &quiet, Some("lan")).await.unwrap().is_empty());
+        assert!(crate::playbooks::playbook_info(reboots).unwrap().reboots);
+
+        // While run 7 reboots a and b: a's missed check is maintenance, with
+        // its run; c's isn't; an answered check never is.
+        state.runner.set_rebooting(7, Some(vec![a, b]));
+        let missed = || ProbeReport { connect_error: Some("Connection refused (os error 111)".into()), ..Default::default() };
+        crate::health::record(&state, a, missed()).await.unwrap();
+        crate::health::record(&state, c, missed()).await.unwrap();
+        // b answers (refusing the key still answers).
+        let answered = ProbeReport { latency_ms: Some(3), rc: Some(255), stderr: "root@192.0.2.11: Permission denied (publickey).".into(), ..Default::default() };
+        crate::health::record(&state, b, answered).await.unwrap();
+        let latest = |ip: IpAddr| {
+            let rows = state.store.health_history_since(0).unwrap();
+            rows.into_iter().rev().find(|(_, i, _)| *i == ip).map(|(_, _, s)| (s.up, s.maintenance, s.reason)).unwrap()
+        };
+        let refused = Some("Connection refused (os error 111)".to_owned());
+        assert_eq!(latest(a), (false, Some(7), refused.clone()));
+        assert_eq!(latest(c), (false, None, refused.clone()));
+        assert_eq!(latest(b), (true, None, None));
+        // Once the run is over, a's next miss counts again.
+        state.runner.set_rebooting(7, None);
+        crate::health::record(&state, a, missed()).await.unwrap();
+        assert_eq!(latest(a), (false, None, refused));
+    }
+
+    #[tokio::test]
     async fn probes_and_health_checks_never_wait_on_each_other() {
         let (_tmp, socket, state) = service().await;
         let ip = "127.0.0.1";
@@ -2554,7 +2599,7 @@ while True:
                     privilege,
                     filesystems: vec![],
                     accepted: None,
-                })
+                }, None)
                 .unwrap();
         };
         add("198.51.100.110", "root", Some(Privilege::Root));
