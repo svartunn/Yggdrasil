@@ -1975,7 +1975,7 @@ fn certs(client: &mut Client, cmd: CertsCmd) -> Result<()> {
             Some(c) => {
                 let status = c.problem(now).unwrap_or_else(|| "valid".into());
                 match &c.cert {
-                    Some(cert) => rows.push((Some(left(cert)), place, cert.name().to_owned(), ygg_core::abom::common_name(&cert.issuer).to_owned(), status)),
+                    Some(cert) => rows.push((Some(left(cert)), place, cert.name().to_owned(), cert.issued_by(), status)),
                     None => rows.push((None, place, String::new(), String::new(), status)),
                 }
             }
@@ -1991,7 +1991,7 @@ fn certs(client: &mut Client, cmd: CertsCmd) -> Result<()> {
         } else {
             "valid".to_owned()
         };
-        rows.push((Some(days), place, h.cert.name().to_owned(), ygg_core::abom::common_name(&h.cert.issuer).to_owned(), status));
+        rows.push((Some(days), place, h.cert.name().to_owned(), h.cert.issued_by(), status));
     }
     if rows.is_empty() {
         out!("No certificates yet: hosts' scans find the ones they serve, and `yggdrasil certs watch <name>` watches a name.");

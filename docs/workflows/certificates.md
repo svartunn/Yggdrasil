@@ -14,7 +14,9 @@ Yggdrasil sees certificates two ways:
 
 Both are on the Security page's **Certificates** tab ([window](../window.md)),
 and `yggdrasil certs` lists them: one that can't be checked first, then
-soonest to expire.
+soonest to expire. Each says who issued it by the issuer's organization
+("Let's Encrypt", not its intermediate "YE2"), "Self-signed", or "Your CA"; the
+tab's **Issuers** section groups them by issuer, with where each one's are.
 
 ## Watching names
 

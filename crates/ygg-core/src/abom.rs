@@ -138,16 +138,31 @@ impl Cert {
     pub fn self_signed(&self) -> bool {
         self.subject == self.issuer
     }
+
+    /// Who issued it, in words: "Self-signed" when it signed itself, else the
+    /// issuer's organization ("Let's Encrypt", not its intermediate "YE2"),
+    /// else the issuer's name.
+    pub fn issued_by(&self) -> String {
+        if self.self_signed() {
+            return "Self-signed".into();
+        }
+        dn_part(&self.issuer, "O").unwrap_or_else(|| common_name(&self.issuer)).to_owned()
+    }
+}
+
+/// One part of a distinguished name ("O", "CN") in either OpenSSL style
+/// ("O=Let's Encrypt" or "O = Let's Encrypt"), when it's there.
+pub fn dn_part<'a>(dn: &'a str, key: &str) -> Option<&'a str> {
+    dn.split(',')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix(key)?.trim_start().strip_prefix('=').map(str::trim))
+        .filter(|v| !v.is_empty())
 }
 
 /// The CN of a distinguished name in either OpenSSL style ("CN=nas" or
 /// "CN = nas"), or the whole thing when there's no CN.
 pub fn common_name(dn: &str) -> &str {
-    dn.split(',')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix("CN")?.trim_start().strip_prefix('=').map(str::trim))
-        .filter(|cn| !cn.is_empty())
-        .unwrap_or(dn.trim())
+    dn_part(dn, "CN").unwrap_or(dn.trim())
 }
 
 /// "4 Mar 2027", in local time.
@@ -471,6 +486,13 @@ mod tests {
         assert_eq!(common_name("C=US, CN=my-desktop, O=Home"), "my-desktop");
         assert_eq!(common_name("CN = nas"), "nas");
         assert_eq!(common_name("O = Home"), "O = Home");
+
+        // Who issued it, in words.
+        let by = |subject: &str, issuer: &str| Cert { port: 443, subject: subject.into(), issuer: issuer.into(), not_after: 0 }.issued_by();
+        assert_eq!(by("CN = plex.example.com", "C = US, O = Let's Encrypt, CN = YE2"), "Let's Encrypt", "the organization, not its intermediate");
+        assert_eq!(by("CN=nas.example.lan", "CN=Home Lab CA"), "Home Lab CA", "no organization: its name");
+        assert_eq!(by("CN = nas", "CN = nas"), "Self-signed");
+        assert_eq!(by("CN = x", "OU = Lab, CN = Lab CA"), "Lab CA", "OU isn't O");
     }
 
     #[test]

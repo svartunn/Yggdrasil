@@ -157,8 +157,65 @@ fn place(s: &State, r: &Row) -> String {
     }
 }
 
-fn issuer(c: &Cert) -> String {
-    if c.self_signed() { "Self-signed".into() } else { common_name(&c.issuer).to_owned() }
+/// Who issued it, in words: "Let's Encrypt", "Self-signed", or "Your CA"
+/// for one your own CA signed.
+fn issuer(s: &State, c: &Cert) -> String {
+    match &s.ca.ca {
+        Some(ca) if !c.self_signed() && common_name(&c.issuer) == ca.name => "Your CA".into(),
+        _ => c.issued_by(),
+    }
+}
+
+/// "Let's Encrypt (YE2)": who, and the certificate that signed it when that
+/// says more; "Itself (self-signed)".
+fn issued_by_in_full(s: &State, c: &Cert) -> String {
+    if c.self_signed() {
+        return "Itself (self-signed)".into();
+    }
+    let (who, name) = (issuer(s, c), common_name(&c.issuer));
+    if who == name { who } else if who == "Your CA" { format!("Your CA, {name}") } else { format!("{who} ({name})") }
+}
+
+/// How many issuers' places the Issuers section names before "and N more".
+const PLACES_SHOWN: usize = 6;
+
+/// Issuers: who signed the certificates in the table, each with how many and
+/// where, the ones that signed most first.
+fn issuers(s: &State, k: &Kit) -> El {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for r in &s.cert_rows {
+        let Some(c) = &r.cert else { continue };
+        let who = issuer(s, c);
+        let at = place(s, r);
+        match groups.iter_mut().find(|(g, _)| *g == who) {
+            Some((_, places)) => places.push(at),
+            None => groups.push((who, vec![at])),
+        }
+    }
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let mut out = section(k, "cert-issuers", "Issuers");
+    for (i, (who, places)) in groups.iter().enumerate() {
+        let mut shown: Vec<String> = places.iter().take(PLACES_SHOWN).cloned().collect();
+        if places.len() > PLACES_SHOWN {
+            shown.push(format!("and {} more", places.len() - PLACES_SHOWN));
+        }
+        let note = match who.as_str() {
+            "Self-signed" => Some("Each signed by itself: devices warn about these unless told to trust each one."),
+            "Your CA" => Some("Trusted wherever your CA has been added (Trust on hosts…)."),
+            _ => None,
+        };
+        let mut block = col()
+            .key(format!("issuer-{i}"))
+            .w_full()
+            .gap(2.0)
+            .child(text(format!("{who}: {}", theme::count(places.len(), "certificate", "certificates"))).font(k.ty.ui).color(k.c.text_base))
+            .child(text(shown.join("; ")).font(k.ty.text_small).color(theme::muted()).wrap());
+        if let Some(note) = note {
+            block = block.child(text(note).font(k.ty.text_xsmall).color(theme::muted()).wrap());
+        }
+        out = out.child(block.pb(4.0));
+    }
+    out
 }
 
 /// "4 Feb 2027 (52 days)", "2 Dec 2026 (expired)".
@@ -239,10 +296,14 @@ pub fn view(s: &State, k: &Kit) -> PageView {
     let actions = crate::with_last_ran(k, "Last checked", last, buttons);
 
     let mut main = col().w_full().grow(1.0).min_h(0.0).gap(14.0).child(text(summary).font(k.ty.body).color(theme::muted()).wrap().key("cert-summary"));
+    // Under the table, side by side so the table keeps its room: who issued
+    // what, and your CA.
+    let mut below = row().w_full().gap(32.0).items_start();
     if !s.cert_rows.is_empty() {
         main = main.child(table(s, k, now));
+        below = below.child(col().w_frac(0.45).child(issuers(s, k)));
     }
-    main = main.child(your_ca(s, k));
+    main = main.child(below.child(col().grow(1.0).min_w(0.0).child(your_ca(s, k))));
     let inspector = col()
         .key("cert-panel")
         .w_full()
@@ -281,7 +342,7 @@ fn table(s: &State, k: &Kit, now: u64) -> El {
         match col {
             "where" => cells::text(k, place(s, r)),
             "for" => cells::muted(k, r.cert.as_ref().map_or_else(String::new, |c| c.name().to_owned())),
-            "issuer" => cells::muted(k, r.cert.as_ref().map_or_else(String::new, issuer)),
+            "issuer" => cells::muted(k, r.cert.as_ref().map_or_else(String::new, |c| issuer(s, c))),
             "expires" => cells::muted(k, r.cert.as_ref().map_or_else(String::new, |c| expires(c, now))),
             _ => cells::el(status_text(k, r.status.color(), &r.status.label())),
         }
@@ -321,7 +382,8 @@ fn details(s: &State, k: &Kit, now: u64) -> El {
         panel = panel.child(
             section(k, "cert-what", "Certificate")
                 .child(field(k, "For", c.name()))
-                .child(field(k, "Issued by", if c.self_signed() { "Itself (self-signed)".to_owned() } else { c.issuer.clone() }))
+                .child(field(k, "Issued by", issued_by_in_full(s, c)))
+                .child(text(c.issuer.clone()).font(k.ty.text_xsmall).color(theme::muted()).wrap_anywhere().key("cert-issuer-dn"))
                 .child(field(k, "Expires", when)),
         );
     }

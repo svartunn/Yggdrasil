@@ -448,7 +448,9 @@ scans), and names you ask the server to watch, such as a public site behind a
 reverse proxy. A watched name is checked from the server every day, after the
 vulnerability check, as a visitor would: who it's for, who issued it, when it
 expires, and whether it's trusted and matches its name. One that has expired,
-isn't trusted, has under 30 days left or can't be reached is a security alert.
+isn't trusted, has under 30 days left or can't be reached is a security alert. The
+**Issuers** section under the table says who issued them, by name ("Let's
+Encrypt", "Self-signed", "Your CA"), and where each one's are.
 
 | Task | In the window | On the command line |
 |---|---|---|

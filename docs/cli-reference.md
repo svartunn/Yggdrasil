@@ -1552,15 +1552,17 @@ for, who issued it, when it expires, whether it's trusted. More:
 
 **Does:** every certificate, the hosts' own and the watched names: one that
 can't be checked first, then soonest to expire. Days left, where, who it's for,
-issuer, status. **Who:** everyone.
+who issued it (the issuer's organization, like "Let's Encrypt", rather than
+its intermediate "YE2"; "Self-signed"), status. **Who:** everyone.
 
 ```console
 $ yggdrasil certs
-        —  files.example.com:443 (watched)                                         can't be checked: Connection refused
-  18 days  media.example.com:443 (watched)      media.example.com   YE2            expires in 18 days
-  52 days  vps.example.com (198.51.100.7) port 443  vps.example.com  YE2            valid
-  61 days  wiki.example.com:443 (watched)       proxy.example.lan   YE1            isn't trusted: hostname mismatch
- 640 days  media.example.lan (192.0.2.26) port 8006  media.example.lan  media.example.lan  valid
+        —  files.example.com:443 (watched)                                                can't be checked: Connection refused
+  18 days  media.example.com:443 (watched)            media.example.com    Let's Encrypt  expires in 18 days
+  52 days  vps.example.com (198.51.100.7) port 443    vps.example.com      Let's Encrypt  valid
+  61 days  wiki.example.com:443 (watched)             proxy.example.lan    Let's Encrypt  isn't trusted: hostname mismatch
+ 300 days  docker1.example.lan (192.0.2.26) port 443  docker1.example.lan  Home Lab CA    valid
+ 640 days  media.example.lan (192.0.2.26) port 8006   media.example.lan    Self-signed    valid
 ```
 
 With none: `No certificates yet: hosts' scans find the ones they serve, and yggdrasil certs watch <name> watches a name.`
@@ -1616,8 +1618,8 @@ each, all at once), and prints the list. **Who:** operators.
 
 ```console
 $ yggdrasil certs check
-        —  files.example.com:443 (watched)                                         can't be checked: Connection refused
-  18 days  media.example.com:443 (watched)      media.example.com   YE2            expires in 18 days
+        —  files.example.com:443 (watched)                                                can't be checked: Connection refused
+  18 days  media.example.com:443 (watched)            media.example.com    Let's Encrypt  expires in 18 days
 …
 ```
 

@@ -1797,7 +1797,7 @@ fn fixture(s: &mut State) {
     let cert = |port, cn: &str, issuer: &str, days: i64| ygg_core::abom::Cert {
         port,
         subject: format!("CN = {cn}"),
-        issuer: format!("C = US, O = {issuer}, CN = {issuer}"),
+        issuer: format!("C = US, O = Let's Encrypt, CN = {issuer}"),
         not_after: (now as i64 + days * 86_400 + 3600) as u64,
     };
     let checked = |name: &str, c: Option<ygg_core::abom::Cert>, untrusted: Option<&str>, error: Option<&str>| ygg_ipc::WatchedCert {
@@ -1821,6 +1821,12 @@ fn fixture(s: &mut State) {
         hosts: vec![
             ygg_ipc::HostCert { ip: "192.0.2.11".parse().unwrap(), scanned_at: now - 3 * 3600, cert: cert(443, "vps.example.com", "YE2", 52) },
             ygg_ipc::HostCert { ip: "192.0.2.10".parse().unwrap(), scanned_at: now - 3 * 3600, cert: self_signed(8006, "media.example.lan", 640) },
+            // One your CA signed.
+            ygg_ipc::HostCert {
+                ip: "192.0.2.26".parse().unwrap(),
+                scanned_at: now - 3 * 3600,
+                cert: ygg_core::abom::Cert { issuer: "CN = Home Lab CA".into(), ..cert(443, "docker1.example.lan", "", 300) },
+            },
         ],
     };
     // Your CA, and two certificates it issued.
@@ -4890,6 +4896,7 @@ mod tests {
                 ("w/media.example.com:443", certs::Status::Expiring(18)),
                 ("h/192.0.2.11/443", certs::Status::Valid),
                 ("w/wiki.example.com:443", certs::Status::Untrusted("hostname mismatch".into())),
+                ("h/192.0.2.26/443", certs::Status::Valid),
                 ("h/192.0.2.10/8006", certs::Status::Valid),
             ],
             "one that can't be checked first, then by days left"
@@ -4897,7 +4904,18 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
         let t = texts(&rt);
-        for want in ["Certificates (3)", "wiki.example.com (watched)", "vps, port 443", "Not trusted", "18 days left", "Self-signed"] {
+        for want in ["Certificates (3)", "wiki.example.com (watched)", "vps, port 443", "Not trusted", "18 days left", "Self-signed", "Let's Encrypt", "Your CA"] {
+            assert!(t.iter().any(|x| x == want), "{want}: {t:?}");
+        }
+        assert!(!t.iter().any(|x| x == "YE2"), "the issuer's organization, not its intermediate");
+        // Issuers: who signed what, the busiest first.
+        for want in [
+            "Let's Encrypt: 3 certificates",
+            "media.example.com (watched); vps, port 443; wiki.example.com (watched)",
+            "Self-signed: 1 certificate",
+            "Your CA: 1 certificate",
+            "docker1, port 443",
+        ] {
             assert!(t.iter().any(|x| x == want), "{want}: {t:?}");
         }
         // Why, in full, beside it.
