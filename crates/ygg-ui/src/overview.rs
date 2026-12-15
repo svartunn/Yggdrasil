@@ -39,11 +39,13 @@ pub fn view(s: &State, k: &Kit) -> PageView {
             .child(activity(s, k))
             .child(security(s, k))
     };
+    let mut overlays = Vec::new();
+    crate::missed::dialog(s, k, &mut overlays);
     PageView {
         main: col().key("overview").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body),
         actions: Some(actions),
         inspector: None,
-        overlays: Vec::new(),
+        overlays,
     }
 }
 
@@ -173,19 +175,19 @@ fn health(s: &State, k: &Kit) -> El {
     let mut others = col().gap(2.0).pt(4.0);
     for i in [0, 2, 3] {
         let label = ["last 24 hours", "last 7 days", "last 30 days", "last 12 months"][i];
-        others = others.child(
-            row()
-                .gap(8.0)
-                .child(text(up(tr.uptime[i])).font(k.ty.text_small.features("'tnum' 1")).color(k.c.text_base).w(52.0))
-                .child(text(label).font(k.ty.text_small).color(theme::muted())),
-        );
+        let line = row()
+            .gap(8.0)
+            .child(text(up(tr.uptime[i])).font(k.ty.text_small.features("'tnum' 1")).color(k.c.text_base).w(52.0))
+            .child(text(label).font(k.ty.text_small).color(theme::muted()));
+        // The last 24 hours opens what was missed in them.
+        others = others.child(if i == 0 { opens_missed(k, "ov-uptime-24h", line, "Last 24 hours", 86_400) } else { line });
     }
     let figures = row()
         .w_full()
         .gap(28.0)
         .flex_wrap()
         .child(figure(k, format!("{healthy} of {}", watched.len()), "monitored hosts healthy now", if healthy < watched.len() { theme::color(theme::GOLD) } else { k.c.text_base }))
-        .child(figure(k, up(tr.uptime[1]), "up, last 7 days", up_ink(tr.uptime[1])))
+        .child(opens_missed(k, "ov-uptime-7d", figure(k, up(tr.uptime[1]), "up, last 7 days", up_ink(tr.uptime[1])), "Last 7 days", 7 * 86_400))
         .child(others);
 
     // One short line; the whole explanation is its tooltip.
@@ -215,7 +217,8 @@ fn health(s: &State, k: &Kit) -> El {
         Some((u, ip)) => {
             let who = s.hosts.iter().find(|h| h.ip == ip).map_or(ip.to_string(), |h| name(s, h));
             // Plain: the week's figure above already carries the colour.
-            text(format!("Lowest this week: {who}, {}.", percent(u))).font(k.ty.ui).color(k.c.text_base)
+            let line = text(format!("Lowest this week: {who}, {}.", percent(u))).font(k.ty.ui).color(k.c.text_base);
+            opens_missed(k, "ov-lowest", row().child(line), "Last 7 days", 7 * 86_400)
         }
         None if tr.since.is_some() => text("Every host answered every check this week.").font(k.ty.ui).color(k.c.text_base),
         None => el(),
@@ -226,6 +229,23 @@ fn health(s: &State, k: &Kit) -> El {
         .child(text(note.trim().to_owned()).font(k.ty.text_small).color(k.c.text_faint).wrap().help(help).pt(4.0))
         .child(daily_strip(k, &tr.days).pt(10.0))
         .child(lowest)
+}
+
+/// `content`, which opens what was missed over the last `secs` (up to and
+/// including now).
+fn opens_missed(k: &Kit, key: &str, content: El, title: &'static str, secs: u64) -> El {
+    let r = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(format!("What was missed, {}", title.to_lowercase()))
+        .focusable(true)
+        .radius(k.radius.sm)
+        .on_press(move |s: &mut State| {
+            let now = now_unix();
+            crate::missed::open(s, title, now.saturating_sub(secs), now + 1);
+        })
+        .child(content);
+    k.interactive(r)
 }
 
 /// One cell per day for the last 90 days, like a status page: every check
@@ -251,7 +271,19 @@ fn daily_strip(k: &Kit, days: &[ygg_core::history::Day]) -> El {
             let kind = if d.up == d.checks { 0 } else if u >= 0.95 { 1 } else { 2 };
             (kind, format!("{}: {} of {} checks answered{maintenance}", local_day(d.at), percent(u), d.checks))
         };
-        cells = cells.child(el().key(format!("ov-day-{i}")).grow(1.0).h(28.0).radius(2.0).fill(kinds[kind].1).help(help));
+        // A day opens what was missed that day.
+        let day = d.at;
+        let cell = el()
+            .key(format!("ov-day-{i}"))
+            .role("button")
+            .label(help.clone())
+            .grow(1.0)
+            .h(28.0)
+            .radius(2.0)
+            .fill(kinds[kind].1)
+            .help(help)
+            .on_press(move |s: &mut State| crate::missed::open(s, local_day(day), day, ygg_core::schedule::local_day_end(day)));
+        cells = cells.child(k.interactive(cell));
     }
     let ends = row()
         .w_full()

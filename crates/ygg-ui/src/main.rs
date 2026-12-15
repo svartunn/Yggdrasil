@@ -13,6 +13,7 @@ mod data;
 mod docker;
 mod extensions;
 mod hosts;
+mod missed;
 mod nav;
 mod overview;
 mod prefs;
@@ -261,6 +262,8 @@ pub struct State {
     pub ca_copied: bool,
     /// The security alerts list (the shield in the title bar) is open.
     pub security_alerts_open: bool,
+    /// The Overview's missed-checks popup, while it's open.
+    pub missed: Option<missed::MissedView>,
 
     /// Hosts the ABOM scan found Docker on, and the table's rows built from them.
     pub docker: Vec<ygg_core::docker::DockerHost>,
@@ -905,6 +908,7 @@ impl State {
                 }
                 None => self.error = Some(e),
             },
+            Msg::MissedChecks { from, to, result } => missed::answered(self, from, to, result),
             Msg::CertsChecked(result) => {
                 self.certs_checking = false;
                 match result {
@@ -1260,6 +1264,7 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         cert_watch: None,
         ca: Default::default(),
         ca_form: None,
+        missed: None,
         ca_copied: false,
         security_alerts_open: false,
         docker: Vec::new(),
@@ -2229,6 +2234,65 @@ fn scene_overview(s: &mut State) {
     s.page = Page::Overview;
     // `YGG_SNAP_ALERTS=list` opens the "needs you" list.
     s.overview_alerts_open = std::env::var("YGG_SNAP_ALERTS").as_deref() == Ok("list");
+    // Made-up data: 90 days of uptime with a few missed checks; and
+    // `YGG_SNAP_DIALOG=missed` opens yesterday's.
+    if std::env::var("YGG_SNAP_FIXTURE").as_deref() == Ok("1") {
+        fixture_trends(s);
+        if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("missed") {
+            let today = ygg_core::schedule::local_day_start(ygg_core::health::now_unix());
+            let from = today - 86_400;
+            let answer = fixture_missed(from, today);
+            s.missed = Some(missed::MissedView { title: ygg_core::schedule::local_day(from), from, to: today, answer: Some(Ok(answer)), opened: 1 });
+        }
+    }
+}
+
+/// The fixture's uptime: 4 hosts checked every 5 minutes for 90 days, a few
+/// checks missed on three days, yesterday's with a reboot by a Full update.
+fn fixture_trends(s: &mut State) {
+    use ygg_core::history::{Day, HostUptime};
+    let today = ygg_core::schedule::local_day_start(ygg_core::health::now_unix());
+    s.trends.since = Some(today - 89 * 86_400);
+    s.trends.days = (0..90u64).rev().map(|ago| Day { at: today - ago * 86_400, checks: 1152, up: 1152, maintenance: 0 }).collect();
+    s.trends.days[89].checks = 600;
+    s.trends.days[89].up = 600;
+    s.trends.days[41].up = 1080;
+    s.trends.days[72].up = 1150;
+    s.trends.days[88].up = 1149;
+    s.trends.days[88].maintenance = 4;
+    s.trends.uptime = [Some(1149.0 / 1152.0), Some(0.9996), Some(0.9998), Some(0.9991)];
+    s.trends.hosts = vec![HostUptime { ip: "192.0.2.11".parse().unwrap(), uptime: [Some(0.9896), Some(0.9985), Some(0.9993), Some(0.9971)] }];
+}
+
+/// Yesterday's missed checks on the fixture's hosts.
+fn fixture_missed(from: u64, to: u64) -> ygg_core::missed::Missed {
+    use ygg_core::missed::{FailedRun, HostSpans, Maintenance, Missed, Span};
+    let span = |at: u64, checks: u32, reasons: &[&str]| Span { from: at, to: at + u64::from(checks - 1) * 300, checks, reasons: reasons.iter().map(|r| (*r).to_owned()).collect() };
+    Missed {
+        from,
+        to,
+        checks: 1152,
+        answered: 1149,
+        maintenance: 4,
+        hosts: vec![HostSpans { ip: "192.0.2.11".parse().unwrap(), checks: 3, spans: vec![span(from + 11_400, 3, &["Connection timed out"])] }],
+        maintenance_runs: vec![Maintenance {
+            run: Some(412),
+            title: "Full update".into(),
+            hosts: vec![
+                HostSpans { ip: "192.0.2.10".parse().unwrap(), checks: 2, spans: vec![span(from + 14_520, 2, &["Connection refused"])] },
+                HostSpans { ip: "192.0.2.26".parse().unwrap(), checks: 2, spans: vec![span(from + 14_580, 2, &["Connection refused"])] },
+            ],
+        }],
+        failed_runs: vec![FailedRun {
+            id: 410,
+            title: "Update Docker containers".into(),
+            status: ygg_core::run::RunStatus::Partial,
+            started_at: from + 10_800,
+            hosts: vec!["192.0.2.26".into()],
+            problem: Some("error from registry: toomanyrequests: You have reached your pull rate limit".into()),
+        }],
+        partly_hourly: false,
+    }
 }
 
 fn scene_servers(s: &mut State) {
@@ -5141,6 +5205,105 @@ mod tests {
         let helps: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
         assert!(helps.iter().any(|h| h.ends_with(": 100% of 288 checks answered, 4 during maintenance")), "{helps:?}");
         assert!(helps.iter().any(|h| h.ends_with(": 2 during maintenance")), "{helps:?}");
+    }
+
+    /// A day's missed checks, as the service would answer them.
+    fn missed_answer(from: u64, to: u64) -> ygg_core::missed::Missed {
+        use ygg_core::missed::{FailedRun, HostSpans, Maintenance, Missed, Span};
+        let span = |at: u64, checks, reasons: &[&str]| Span { from: at, to: at + (checks as u64 - 1) * 300, checks, reasons: reasons.iter().map(|r| (*r).to_owned()).collect() };
+        Missed {
+            from,
+            to,
+            checks: 2520,
+            answered: 2517,
+            maintenance: 4,
+            hosts: vec![HostSpans { ip: "192.0.2.11".parse().unwrap(), checks: 3, spans: vec![span(from + 11_400, 3, &["Connection timed out"])] }],
+            maintenance_runs: vec![Maintenance {
+                run: Some(412),
+                title: "Full update".into(),
+                hosts: vec![HostSpans { ip: "192.0.2.10".parse().unwrap(), checks: 4, spans: vec![span(from + 14_520, 4, &["Connection refused"])] }],
+            }],
+            failed_runs: vec![FailedRun {
+                id: 410,
+                title: "Update Docker containers".into(),
+                status: ygg_core::run::RunStatus::Partial,
+                started_at: from + 10_800,
+                hosts: vec!["192.0.2.10".into()],
+                problem: Some("error from registry: toomanyrequests".into()),
+            }],
+            partly_hourly: false,
+        }
+    }
+
+    #[test]
+    fn a_day_opens_what_was_missed_and_its_links_go_there() {
+        use ygg_core::history::Day;
+        for role in [ygg_core::device::Role::Viewer, ygg_core::device::Role::Admin] {
+            let (tx, rx) = mpsc::channel();
+            let mut s = init();
+            s.loaded = true;
+            s.cmd = Some(tx);
+            s.me = (Some("laptop".into()), role);
+            s.page = Page::Overview;
+            let mut nas = Host::new("192.0.2.10".parse().unwrap());
+            nas.name = Some("nas.example.lan".into());
+            s.hosts = vec![nas, Host::new("192.0.2.11".parse().unwrap())];
+            s.refilter();
+            let today = ygg_core::schedule::local_day_start(ygg_core::health::now_unix());
+            s.trends.since = Some(today - 89 * 86_400);
+            s.trends.days = (0..90u64).rev().map(|ago| Day { at: today - ago * 86_400, checks: 2520, up: 2520, maintenance: 0 }).collect();
+            s.trends.days[88].up = 2517;
+            let mut rt = Runtime::new(s, view, (1320.0, 1400.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+
+            // Yesterday's cell asks for yesterday.
+            let (from, to) = (today - 86_400, today);
+            click(&mut rt, "ov-day-88");
+            let asked: Vec<(u64, u64)> = rx.try_iter().filter_map(|c| match c {
+                Cmd::MissedChecks { from, to } => Some((from, to)),
+                _ => None,
+            }).collect();
+            assert_eq!(asked.len(), 1, "{role:?}");
+            let (f, t) = asked[0];
+            assert_eq!(f, from);
+            assert!(t >= to && t <= to + 3_600, "to the next midnight");
+            assert!(texts(&rt).iter().any(|x| x == "Loading…"));
+
+            // An answer for another span is ignored; this one shows.
+            rt.update(|s, _| s.apply(Msg::MissedChecks { from: 1, to: 2, result: Ok(missed_answer(1, 2)) }));
+            rt.update(|s, _| s.apply(Msg::MissedChecks { from: f, to: t, result: Ok(missed_answer(f, t)) }));
+            settle(&mut rt);
+            let x = texts(&rt);
+            let day = ygg_core::schedule::local_day(from);
+            for want in [
+                format!("{day}: 3 of 2520 checks missed"),
+                "4 checks during maintenance, not counted.".to_owned(),
+                "Missed".to_owned(),
+                "192.0.2.11, 3 checks".to_owned(),
+                "Maintenance".to_owned(),
+                "Run #412: Full update".to_owned(),
+                "Failed runs".to_owned(),
+                "Run #410: Update Docker containers, partial, failed on nas.example.lan (192.0.2.10)".to_owned(),
+                "error from registry: toomanyrequests".to_owned(),
+            ] {
+                assert!(x.contains(&want), "{want}: {x:?}");
+            }
+            assert!(x.iter().any(|y| y.ends_with(", 3 checks: Connection timed out")), "{x:?}");
+            assert!(x.iter().any(|y| y.starts_with("nas.example.lan (192.0.2.10): ") && y.ends_with("4 checks: Connection refused")), "{x:?}");
+
+            // A run opens on Runs; the popup closes.
+            click(&mut rt, "missed-run-0-open");
+            assert!(rt.state.page == Page::Runs && rt.state.selected_run == Some(410) && rt.state.missed.is_none());
+            // A host opens on Hosts.
+            rt.update(|s, _| {
+                s.page = Page::Overview;
+                crate::missed::open(s, "Last 7 days", from, to);
+                crate::missed::answered(s, from, to, Ok(missed_answer(from, to)));
+            });
+            settle(&mut rt);
+            click(&mut rt, "missed-host-0-open");
+            assert!(rt.state.page == Page::Hosts && rt.state.missed.is_none());
+        }
     }
 
     fn texts(rt: &Runtime<State>) -> Vec<String> {

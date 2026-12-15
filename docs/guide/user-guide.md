@@ -257,6 +257,7 @@ side by side. Hosts can be named by full name (`nas.example.lan`), short name
 | See every host and its health | **Hosts** | `yggdrasil inventory list` |
 | Check health now | Host details: **Health check** | `yggdrasil health check [ip]` |
 | One host's latest health | Select the host | `yggdrasil health show <ip>` |
+| What was missed, and why | Overview's **Health**: click a day, a figure or "Lowest this week" | `yggdrasil health missed [--day <date> \| --since 7d]` |
 | Add a host | **+** on Hosts | `yggdrasil inventory add <ip>` |
 | Edit a host | Host details: **Edit** | `yggdrasil inventory name <ip> <name>`, `inventory exposure`, `inventory group` |
 | Delete a host | Host details: **Delete host** (type DELETE) | `yggdrasil inventory rm <ip>` |
@@ -288,6 +289,18 @@ holds. The host's details also show what its VMs reserve and what the host
 itself reports. The Overview notes the total the VMs reserve, and its "closest
 to a limit" readings use what each host reports, since memory a VM holds isn't
 free for anything else.
+
+**What was missed.** On the Overview's **Health** tile, click a day in the daily
+strip, the 7-day or 24-hour figure, or "Lowest this week". A popup lists the
+hosts that missed checks then, with when and why ("03:10–03:20, 3 checks:
+Connection timed out"). It also lists the checks missed while one of
+Yggdrasil's runs was rebooting a host, and the runs that failed then, each with
+its first problem. A run opens on **Runs**; a host opens on **Hosts**. Checks
+missed during a Reboot or Full update count as maintenance: they're shown, but
+left out of uptime, and the day keeps its colour. Why a check was missed is
+kept for 30 days.
+
+![What was missed on a day: hosts and why, maintenance, failed runs.](images/missed-checks.png)
 
 **Monitoring.** Turning **Monitored** off leaves a host out of the Overview's
 figures and alerts; it's still checked. When you turn it back on, its uptime

@@ -78,6 +78,19 @@ pub struct FailedRun {
     pub problem: Option<String>,
 }
 
+impl FailedRun {
+    /// "partial, failed on nas", "failed on nas", "error": its status and where,
+    /// with each host named by `name`.
+    pub fn outcome(&self, name: impl Fn(&str) -> String) -> String {
+        let on: Vec<String> = self.hosts.iter().map(|h| name(h)).collect();
+        match (self.status, on.is_empty()) {
+            (_, true) => self.status.label().to_owned(),
+            (RunStatus::Failed, false) => format!("failed on {}", on.join(", ")),
+            (s, false) => format!("{}, failed on {}", s.label(), on.join(", ")),
+        }
+    }
+}
+
 /// Growing spans: back-to-back checks merge; anything else ends them.
 #[derive(Default)]
 struct Spans {

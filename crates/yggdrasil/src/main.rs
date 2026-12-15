@@ -1862,9 +1862,7 @@ fn print_missed(hosts: &[Host], what: &str, m: &ygg_core::missed::Missed) -> Res
     if !m.failed_runs.is_empty() {
         out!("\nFailed runs");
         for r in &m.failed_runs {
-            let on: Vec<String> = r.hosts.iter().map(|h| name(h)).collect();
-            let on = if on.is_empty() { String::new() } else { format!(" on {}", on.join(", ")) };
-            out!("  Run #{}  {}  {}{on}", r.id, r.title, r.status.label());
+            out!("  Run #{}  {}  {}", r.id, r.title, r.outcome(name));
             if let Some(p) = &r.problem {
                 out!("    {p}");
             }

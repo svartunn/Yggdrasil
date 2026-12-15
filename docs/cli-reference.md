@@ -826,7 +826,7 @@ Maintenance
     media.example.lan (192.0.2.26)  04:03–04:08  2 checks
 
 Failed runs
-  Run #410  Update Docker containers  partial on media.example.lan (192.0.2.26)
+  Run #410  Update Docker containers  partial, failed on media.example.lan (192.0.2.26)
     error from registry: toomanyrequests: You have reached your pull rate limit
 ```
 

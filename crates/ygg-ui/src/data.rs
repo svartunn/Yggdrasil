@@ -52,6 +52,8 @@ pub enum Cmd {
     UnwatchCert(ygg_core::cert::Watched),
     /// Check the watched names now (on its own thread: up to 10 s each).
     CheckCerts,
+    /// What the health checks over a span missed (the Overview's popup).
+    MissedChecks { from: u64, to: u64 },
     /// Make your CA, for these domains.
     CreateCa { name: String, domains: Vec<String> },
     /// Runs whose log mentions this (lower-case) text.
@@ -141,6 +143,8 @@ pub enum Msg {
     CertWatched(Result<ygg_core::cert::Watched, String>),
     /// The watched names' check: every certificate, or why it didn't run.
     CertsChecked(Result<ygg_ipc::CertList, String>),
+    /// A span's missed checks, or why they couldn't be read.
+    MissedChecks { from: u64, to: u64, result: Result<ygg_core::missed::Missed, String> },
     /// Your CA was made, or why not (shown in its dialog).
     CaCreated(Result<ygg_ipc::CaStatus, String>),
     AbomLoaded(Option<Box<Abom>>),
@@ -439,6 +443,10 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
         Cmd::CreateCa { name, domains } => {
             let result = Client::open(target).and_then(|mut c| c.create_ca(&name, &domains)).map_err(|e| e.to_string());
             out.send(Msg::CaCreated(result));
+        }
+        Cmd::MissedChecks { from, to } => {
+            let result = Client::open(target).and_then(|mut c| c.missed_checks(from, to)).map_err(|e| e.to_string());
+            out.send(Msg::MissedChecks { from, to, result });
         }
         Cmd::CheckCerts => {
             let (target, out) = (target.clone(), out.clone());
