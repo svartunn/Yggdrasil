@@ -45,8 +45,14 @@ read_settings() {
     echo "sshd's settings can't be read: $(printf '%s\n' "$all" | tail -n 1)" >&2
     exit 2
   fi
-  value() { printf '%s\n' "$all" | awk -v k="$1" '$1 == k { $1 = ""; sub(/^ +/, ""); print; exit }'; }
+  # Keywords in any case: newer OpenSSH (10.6) prints them capitalised.
+  value() { printf '%s\n' "$all" | awk -v k="$1" 'tolower($1) == k { $1 = ""; sub(/^ +/, ""); print; exit }'; }
   password=$(value passwordauthentication)
+  # Never "off" from a value it didn't find.
+  if [ -z "$password" ]; then
+    echo "sshd's settings don't say PasswordAuthentication, so whether password logins are on can't be told." >&2
+    exit 2
+  fi
   kbd_name=KbdInteractiveAuthentication
   kbd=$(value kbdinteractiveauthentication)
   if [ -z "$kbd" ]; then

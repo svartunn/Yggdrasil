@@ -437,7 +437,8 @@ mod tests {
                 .output()
                 .unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.lines().find_map(|l| l.strip_prefix(&format!("{key} ")).map(str::to_owned)).unwrap_or_default()
+            // Any case: newer OpenSSH prints its keywords capitalised.
+            text.lines().find_map(|l| l.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_owned())).unwrap_or_default()
         }
 
         fn reloads(&self) -> usize {
@@ -470,6 +471,15 @@ mod tests {
         // Done is done.
         assert_eq!(sshd.run("off", "stop"), (0, "Password logins are off already (PasswordAuthentication no): only keys sign in.".to_owned()));
         assert_eq!(sshd.reloads(), 1);
+
+        // An sshd whose answer doesn't say: never "off".
+        let fake = sshd.path("fake-sshd");
+        std::fs::write(&fake, "#!/bin/sh\necho 'Port 22'\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks/roles/ssh_passwords/files/ssh-passwords.sh");
+        let out = std::process::Command::new("sh").arg(script).arg("check").env("SSHD", &fake).env("SSHD_CONFIG", sshd.path("sshd_config")).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("don't say PasswordAuthentication"));
     }
 
     #[test]

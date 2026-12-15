@@ -575,13 +575,14 @@ dropin="$dir/{dropin_name}"
 backup="$conf.yggdrasil-before"
 sshd=$(command -v sshd 2>/dev/null || echo '{program}')
 mark='# Added by Yggdrasil: root signs in over SSH with a key only, never'
+# Keywords in any case: newer OpenSSH (10.6) prints them capitalised.
 effective() {{
   v=''
   if [ -n "$YGG_CONN" ]; then
     set -- $YGG_CONN
-    v=$("$sshd" -T -C "user=root,host=$1,addr=$1,laddr=$3,lport=$4" 2>/dev/null | awk '$1=="permitrootlogin"{{print $2; exit}}')
+    v=$("$sshd" -T -C "user=root,host=$1,addr=$1,laddr=$3,lport=$4" 2>/dev/null | awk 'tolower($1)=="permitrootlogin"{{print $2; exit}}')
   fi
-  [ -n "$v" ] || v=$("$sshd" -T 2>/dev/null | awk '$1=="permitrootlogin"{{print $2; exit}}')
+  [ -n "$v" ] || v=$("$sshd" -T 2>/dev/null | awk 'tolower($1)=="permitrootlogin"{{print $2; exit}}')
   echo "$v"
 }}
 apply() {{
@@ -1074,7 +1075,9 @@ mod tests {
 
     /// A throwaway sshd setup: a config, its drop-in folder, and a fake sshd
     /// on PATH that answers `-T` with the first PermitRootLogin it reads (the
-    /// drop-ins first when the config includes them) and fails `-t` on BROKEN.
+    /// drop-ins first when the config includes them), its keyword as older
+    /// OpenSSH prints it or, with FAKE_SSHD_KEY, as newer does, and fails `-t`
+    /// on BROKEN.
     struct FakeSshd {
         dir: tempfile::TempDir,
     }
@@ -1092,7 +1095,7 @@ conf='{0}/sshd_config'; dir='{0}/sshd_config.d'
 files() {{ if grep -Eqi '^[[:space:]]*Include[[:space:]].*sshd_config\.d/' "$conf"; then ls "$dir"/*.conf 2>/dev/null | sort; fi; echo "$conf"; }}
 case "$1" in
   -t) if cat $(files) | grep -q BROKEN; then echo 'line 1: Bad configuration option: BROKEN' >&2; exit 255; fi ;;
-  -T) v=$(cat $(files) | awk 'tolower($1)=="permitrootlogin"{{print $2; exit}}'); echo "permitrootlogin ${{v:-prohibit-password}}" ;;
+  -T) v=$(cat $(files) | awk 'tolower($1)=="permitrootlogin"{{print $2; exit}}'); echo "${{FAKE_SSHD_KEY:-permitrootlogin}} ${{v:-prohibit-password}}" ;;
 esac
 "#,
                 dir.path().display()
@@ -1114,10 +1117,16 @@ esac
 
         /// Runs the script for `mode`: (exit code, stdout, stderr).
         fn run(&self, mode: RootLogin) -> (i32, String, String) {
+            self.run_with_key(mode, "permitrootlogin")
+        }
+
+        /// The same, with sshd -T printing its keyword as `key`.
+        fn run_with_key(&self, mode: RootLogin, key: &str) -> (i32, String, String) {
             let out = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(root_login_script(mode, &self.sshd()))
                 .env("PATH", format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()))
+                .env("FAKE_SSHD_KEY", key)
                 .env_remove("YGG_CONN")
                 .output()
                 .unwrap();
@@ -1156,6 +1165,16 @@ esac
         assert_eq!(code, 0);
         assert!(said.starts_with("SSHD changed yes "), "{said}");
         assert_eq!(fake.run(RootLogin::Restrict).1, "SSHD kept prohibit-password");
+    }
+
+    #[test]
+    fn newer_openssh_prints_its_keywords_capitalised() {
+        // OpenSSH 10.6 (Fedora 45): "PermitRootLogin yes", not "permitrootlogin yes".
+        let fake = FakeSshd::new("Include /etc/ssh/sshd_config.d/*.conf\nPermitRootLogin yes\n");
+        assert_eq!(fake.run_with_key(RootLogin::Enable, "PermitRootLogin").1, "SSHD kept yes");
+        let (code, said, _) = fake.run_with_key(RootLogin::Restrict, "PermitRootLogin");
+        assert_eq!(code, 0);
+        assert!(said.starts_with("SSHD changed yes "), "{said}");
     }
 
     #[test]
