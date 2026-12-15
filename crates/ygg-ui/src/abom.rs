@@ -292,7 +292,7 @@ fn app_panel(s: &State, a: &Abom, k: &Kit) -> El {
         .gap(6.0)
         .px(14.0)
         .pb(14.0)
-        .child(section(k, "Yggdrasil itself").pt(12.0))
+        .child(first_section(k, "Yggdrasil itself"))
         .child(text("Every library compiled into the service, CLI and window (from the Cargo.lock it was built from), and the tools it runs. It's read from the running build, so there's nothing to scan.").font(k.ty.ui).color(muted).wrap());
     let libs = a.packages.iter().filter(|p| p.arch != "tool").count();
     let from = |src: &str| a.packages.iter().filter(|p| p.arch == src).count();
@@ -330,9 +330,21 @@ fn app_panel(s: &State, a: &Abom, k: &Kit) -> El {
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
 }
 
-/// A small heading inside the security panel.
+/// A small heading inside the security panel, with a line running from it to
+/// the panel's edge.
 fn section(k: &Kit, title: impl Into<String>) -> El {
-    text(title.into()).font(k.ty.ui_medium).color(k.c.text_base).pt(10.0)
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .pt(14.0)
+        .child(text(title.into()).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(el().h(1.0).grow(1.0).fill(theme::color(theme::LINE)))
+}
+
+/// The panel's first heading, without the line.
+fn first_section(k: &Kit, title: impl Into<String>) -> El {
+    text(title.into()).font(k.ty.ui_medium).color(k.c.text_base).pt(12.0)
 }
 
 /// A coloured dot and text that wraps.
@@ -422,7 +434,7 @@ fn security_panel(s: &State, a: &Abom, k: &Kit) -> El {
         .into_iter()
         .filter(|f| f.warn)
         .partition(|f| s.acceptance(a.ip, &ygg_core::accept::finding(&f.key)).is_some());
-    list = list.child(section(k, "Findings").pt(12.0));
+    list = list.child(first_section(k, "Findings"));
     if !checked {
         list = list.child(text("This scan is from before the security checks existed. Scan this host to run them.").font(k.ty.ui).color(muted).wrap());
     } else if warnings.is_empty() {

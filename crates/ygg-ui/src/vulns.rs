@@ -51,8 +51,9 @@ const FIX_LEGEND: &[&str] = &[
     "TrueNAS: Debian has fixed it, but TrueNAS's packages only change with TrueNAS releases. Listed, doesn't count.",
 ];
 
-/// A small grey (i) that shows `rows` when hovered.
-fn legend(key: &str, rows: &[&str]) -> El {
+/// A small grey (i) that shows `rows` when hovered (also beside the
+/// Certificates tab's issuers).
+pub(crate) fn legend(key: &str, rows: &[&str]) -> El {
     let mut i = row()
         .key(key.to_owned())
         .role("img")

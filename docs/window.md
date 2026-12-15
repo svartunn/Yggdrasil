@@ -289,7 +289,7 @@ counts the ones that need looking at.
 |---|---|---|
 | Summary | How many on hosts' own ports and watched by name, how many need looking at | `Certs` |
 | Table | Every certificate, the hosts' own (from their latest scans) and the watched names: where (host and port, or the name and port, "watched"), who it's for, who issued it (its organization, like "Let's Encrypt" rather than its intermediate "YE2"; "Self-signed"; "Your CA"), expires (date and days left), status (can't be checked, expired, not trusted and why, days left under 30, valid, not checked yet). One that can't be checked first, then by days left | `Certs` |
-| Issuers | Under the table, beside Your CA: each issuer, how many of the certificates it signed and where (the first 6), the most first; a note on self-signed ones and on your CA's | `Certs`, `Ca` |
+| Issuers | Under the table, in a panel beside Your CA's: each issuer, how many of the certificates it signed and where (the first 6), the most first, divided by lines; a grey (i) beside self-signed ones and your CA's says what they mean | `Certs`, `Ca` |
 | Details | Status in full, who it's for, who issued it ("Let's Encrypt (YE2)") and the issuer in full, when it expires; where it's from (the server's check, or the host's scan) and how long ago; **Stop watching** (admins) on a watched name; **Renew…** (operators) on a host's, which opens the run form of `renew-certificates.yaml` for the host, Dry run included | `UnwatchCert`, `StartRun` |
 | Watch a name… (admins) | A name (or IP) and a port (443); a bad one is refused in the dialog. Once watched, it's checked straight away | `WatchCert`, `CheckCerts` |
 | Check now (operators) | Checks every watched name from the server (up to 10 s each) | `CheckCerts` |

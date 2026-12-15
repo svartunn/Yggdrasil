@@ -4918,6 +4918,9 @@ mod tests {
         ] {
             assert!(t.iter().any(|x| x == want), "{want}: {t:?}");
         }
+        // What self-signed and your CA's mean is on an (i) beside them, not written out.
+        assert!(rt.find("issuer-note-1").is_some() && rt.find("issuer-note-2").is_some() && rt.find("issuer-note-0").is_none());
+        assert!(!t.iter().any(|x| x.starts_with("Each signed by itself")));
         // Why, in full, beside it.
         rt.update(|s, _| s.certs_table.select("w/wiki.example.com:443".to_owned()));
         rt.frame(0.0);

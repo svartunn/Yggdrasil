@@ -204,16 +204,21 @@ fn issuers(s: &State, k: &Kit) -> El {
             "Your CA" => Some("Trusted wherever your CA has been added (Trust on hosts…)."),
             _ => None,
         };
-        let mut block = col()
+        let title = text(format!("{who}: {}", theme::count(places.len(), "certificate", "certificates"))).font(k.ty.ui).color(k.c.text_base);
+        // The note shows on hovering its (i).
+        let head = match note {
+            Some(note) => row().gap(6.0).center_y().child(title).child(crate::vulns::legend(&format!("issuer-note-{i}"), &[note])),
+            None => title,
+        };
+        let block = col()
             .key(format!("issuer-{i}"))
             .w_full()
             .gap(2.0)
-            .child(text(format!("{who}: {}", theme::count(places.len(), "certificate", "certificates"))).font(k.ty.ui).color(k.c.text_base))
+            .pb(8.0)
+            .child(head)
             .child(text(shown.join("; ")).font(k.ty.text_small).color(theme::muted()).wrap());
-        if let Some(note) = note {
-            block = block.child(text(note).font(k.ty.text_xsmall).color(theme::muted()).wrap());
-        }
-        out = out.child(block.pb(4.0));
+        // A line between issuers.
+        out = out.child(if i == 0 { block.pt(2.0) } else { block.pt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], theme::color(theme::ROW_LINE)) });
     }
     out
 }
@@ -297,13 +302,14 @@ pub fn view(s: &State, k: &Kit) -> PageView {
 
     let mut main = col().w_full().grow(1.0).min_h(0.0).gap(14.0).child(text(summary).font(k.ty.body).color(theme::muted()).wrap().key("cert-summary"));
     // Under the table, side by side so the table keeps its room: who issued
-    // what, and your CA.
-    let mut below = row().w_full().gap(32.0).items_start();
+    // what, and your CA, each in a panel of the same height.
+    let panel = |c: El| c.px(16.0).py(14.0).radius(k.radius.md).fill(theme::panel());
+    let mut below = row().w_full().gap(14.0).items_stretch();
     if !s.cert_rows.is_empty() {
         main = main.child(table(s, k, now));
-        below = below.child(col().w_frac(0.45).child(issuers(s, k)));
+        below = below.child(panel(col().w_frac(0.45).child(issuers(s, k))));
     }
-    main = main.child(below.child(col().grow(1.0).min_w(0.0).child(your_ca(s, k))));
+    main = main.child(below.child(panel(col().grow(1.0).min_w(0.0).child(your_ca(s, k)))));
     let inspector = col()
         .key("cert-panel")
         .w_full()
