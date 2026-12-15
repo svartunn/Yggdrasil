@@ -9,8 +9,9 @@
 #   yggdrasil run renew-certificates -l 192.0.2.10 -e renew_which=all
 #
 # Only what's due is renewed (as each client decides) unless renew_which is
-# all. Caddy, Traefik and nginx-proxy-manager renew their own certificates:
-# they're named, never touched. A host with no client says so and doesn't
+# all. Caddy, Traefik, nginx-proxy-manager and Plex Media Server renew their
+# own certificates, and so does Cockpit with its self-signed one: they're
+# named, never touched. A host with no client says so and doesn't
 # fail. Each renewal answers the CA's challenge, so it may take a minute; it
 # stops after 15. A renewal is followed by a security scan of the host and a
 # check of the watched names, so the Security page's Certificates tab shows it,

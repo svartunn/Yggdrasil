@@ -499,8 +499,8 @@ Encrypt", "Self-signed", "Your CA"), and where each one's are.
 
 **Renew…** uses the client the host already has (certbot or acme.sh) and renews
 only what's due unless you choose every certificate; try it with **Dry run**
-first. Caddy, Traefik and nginx-proxy-manager renew their own and are left
-alone.
+first. Caddy, Traefik, nginx-proxy-manager and Plex Media Server renew their
+own, as does Cockpit with its self-signed certificate, and are left alone.
 
 **Your own CA** signs certificates for the internal domains you name when you
 make it, and nothing else. Its key never leaves the server, and a host's key

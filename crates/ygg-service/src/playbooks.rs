@@ -629,7 +629,8 @@ mod tests {
 
     /// A host with certbot and acme.sh, as fakes on this machine: certbot's
     /// certificates are a list in a file, acme.sh's real (self-signed) ones
-    /// in its folder; plus systemctl, and Caddy and nginx-proxy-manager running.
+    /// in its folder; plus systemctl, Caddy, nginx-proxy-manager and Plex Media
+    /// Server running, and Cockpit's socket with its self-signed certificate.
     struct Renewals {
         dir: tempfile::TempDir,
     }
@@ -646,6 +647,9 @@ mod tests {
             };
             std::fs::create_dir_all(dir.path().join("acme/a.example.com_ecc")).unwrap();
             std::fs::create_dir_all(dir.path().join("acme/b.example.com")).unwrap();
+            std::fs::create_dir_all(dir.path().join("cockpit")).unwrap();
+            std::fs::write(dir.path().join("cockpit/0-self-signed.cert"), "").unwrap();
+            std::fs::write(dir.path().join("cockpit/0-self-signed.key"), "").unwrap();
             write(
                 "certbot",
                 r#"#!/bin/sh
@@ -685,7 +689,7 @@ for d in '{dir}'/acme/*/; do
 done
 "#,
             );
-            write("systemctl", "#!/bin/sh\ncase \"$1\" in\n  is-active) [ \"$3\" = nginx ] ;;\n  reload) echo \"$2\" >> '{dir}/reloads' ;;\nesac\n");
+            write("systemctl", "#!/bin/sh\ncase \"$1\" in\n  is-active) [ \"$3\" = nginx ] || [ \"$3\" = cockpit.socket ] ;;\n  reload) echo \"$2\" >> '{dir}/reloads' ;;\nesac\n");
             let made = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(
@@ -712,8 +716,9 @@ printf 'plex.example.com %s\nwiki.example.com %s\n' "$(date -u -d '+10 days' '+%
             cmd.env("CERTBOT", self.path("certbot"))
                 .env("ACMESH", self.path("acme/acme.sh"))
                 .env("SYSTEMCTL", self.path("systemctl"))
-                .env("CERT_PROCS", "printf 'sshd\\ncaddy\\n'")
-                .env("CERT_CONTAINERS", "echo 'f00d jc21/nginx-proxy-manager:latest proxy'");
+                .env("CERT_PROCS", "printf 'sshd\\ncaddy\\nPlex Media Serv\\n'")
+                .env("CERT_CONTAINERS", "echo 'f00d jc21/nginx-proxy-manager:latest proxy'")
+                .env("COCKPIT_CERTS", self.path("cockpit"));
         }
 
         /// The script, as the playbook runs it: its exit code, report and last error.
@@ -748,7 +753,7 @@ printf 'plex.example.com %s\nwiki.example.com %s\n' "$(date -u -d '+10 days' '+%
         assert_eq!(code, 0, "{said}");
         assert!(said.starts_with("Dry run: certbot's test renewal worked for plex.example.com (expires "), "{said}");
         assert!(said.contains("acme.sh has no dry run; a real run renews whichever of these are due: a.example.com (expires "), "{said}");
-        assert!(said.ends_with("Caddy and nginx-proxy-manager renew their own certificates."), "{said}");
+        assert!(said.ends_with("Caddy, nginx-proxy-manager, Plex Media Server and Cockpit renew their own certificates."), "{said}");
         assert_eq!(host.renew_calls(), vec!["certbot renew --dry-run --non-interactive"]);
         assert_eq!((host.read("certbot-state"), host.read("reloads")), (state, String::new()), "nothing changed");
 
@@ -767,6 +772,37 @@ printf 'plex.example.com %s\nwiki.example.com %s\n' "$(date -u -d '+10 days' '+%
         assert_eq!(code, 0);
         assert!(said.starts_with("Not due yet: plex.example.com"), "{said}");
         assert_eq!(host.read("reloads"), "nginx\n");
+
+        // Cockpit given a certificate of its own uses it as it is: not named.
+        std::fs::write(host.path("cockpit/1-mine.cert"), "").unwrap();
+        let (_, said, _) = host.run("check", "due");
+        assert!(said.ends_with("Caddy, nginx-proxy-manager and Plex Media Server renew their own certificates."), "{said}");
+    }
+
+    #[test]
+    fn plex_in_a_container_renews_its_own_but_tools_named_after_it_dont() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks/roles/cert_renew/files/cert-renew.sh");
+        let said = |containers: &str| {
+            let out = std::process::Command::new("sh")
+                .arg(&script)
+                .args(["check", "due"])
+                .env("CERTBOT", "")
+                .env("ACMESH", "")
+                .env("SYSTEMCTL", "false")
+                .env("CERT_PROCS", "true")
+                .env("CERT_CONTAINERS", format!("printf '{containers}\\n'"))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let plex = " Plex Media Server renews its own certificates.";
+        for image in ["lscr.io/linuxserver/plex:latest", "plexinc/pms-docker:latest", "ghcr.io/hotio/plex:release"] {
+            assert!(said(&format!("a1 {image} /init 2 days ago Up 2 days media")).ends_with(plex), "{image}");
+        }
+        assert!(said("b2 abc/media:latest /init 2 days ago Up 2 days plex").ends_with(plex), "a container named plex");
+        for other in ["a1 kometateam/kometa:latest /init 2 days ago Up 2 days plex-meta-manager", "c3 tautulli/tautulli:latest /init 2 days ago Up tautulli"] {
+            assert_eq!(said(other), "No certbot or acme.sh here, so there's nothing to renew.", "{other}");
+        }
     }
 
     #[test]
@@ -795,6 +831,7 @@ printf 'plex.example.com %s\nwiki.example.com %s\n' "$(date -u -d '+10 days' '+%
             .env("ACMESH", "")
             .env("CERT_PROCS", "true")
             .env("CERT_CONTAINERS", "true")
+            .env("SYSTEMCTL", "false")
             .output()
             .unwrap();
         assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).trim()), (Some(0), "No certbot or acme.sh here, so there's nothing to renew."));

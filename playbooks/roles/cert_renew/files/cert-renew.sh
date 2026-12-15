@@ -9,10 +9,11 @@
 # nothing (certbot still runs its pre and post hooks, as a renewal would).
 # acme.sh (root's, in ~/.acme.sh): `--cron` renews what's due, `--renew-all
 # --force` every one; acme.sh has no dry run, so check only lists them.
-# Caddy, Traefik and nginx-proxy-manager (programs or containers) renew their
-# own certificates: they're named, never touched. After a renewal, nginx,
-# Apache and HAProxy are reloaded where they're running (certbot's own deploy
-# hooks run too).
+# Caddy, Traefik, nginx-proxy-manager and Plex Media Server (programs or
+# containers) renew their own certificates, and so does Cockpit while it uses
+# the self-signed one it made: they're named, never touched. After a renewal,
+# nginx, Apache and HAProxy are reloaded where they're running (certbot's own
+# deploy hooks run too).
 #
 # It prints one report; it starts "Renewed" when something was. Exit codes:
 # 0 done, or nothing to do; 3 a renewal (or the dry run) failed: the report
@@ -20,11 +21,13 @@
 #
 # Tests point it elsewhere: CERTBOT and ACMESH (the programs; empty for none),
 # CERT_PROCS (a command printing running programs' names), CERT_CONTAINERS (a
-# command printing running containers) and SYSTEMCTL (the program).
+# command printing running containers), SYSTEMCTL (the program) and
+# COCKPIT_CERTS (Cockpit's certificate folder).
 
 mode=${1:-check}
 which=${2:-due}
 tab=$(printf '\t')
+systemctl=${SYSTEMCTL:-systemctl}
 
 # "4 Feb 2027" from certbot's or openssl's date, else as it was.
 day() { date -d "$1" '+%-d %b %Y' 2>/dev/null || printf '%s' "$1"; }
@@ -148,7 +151,6 @@ fi
 # Reload what serves them, once something was renewed.
 reloaded=""
 if [ -n "$renewed" ]; then
-  systemctl=${SYSTEMCTL:-systemctl}
   for unit in nginx apache2 httpd haproxy; do
     "$systemctl" is-active --quiet "$unit" 2>/dev/null || continue
     case $unit in apache2 | httpd) shown=Apache ;; haproxy) shown=HAProxy ;; *) shown=$unit ;; esac
@@ -172,6 +174,17 @@ printf '%s\n' "$procs" | grep -qx traefik || printf '%s\n' "$containers" | grep 
 Traefik"
 printf '%s\n' "$containers" | grep -qi nginx-proxy-manager && own="$own
 nginx-proxy-manager"
+# Its *.plex.direct certificate; ps cuts its name to 15 characters.
+printf '%s\n' "$procs" | grep -q '^Plex Media Serv' ||
+  printf '%s\n' "$containers" | grep -qiE '(/|[[:space:]])(pms-docker|plex)(:|[[:space:]]|$)' && own="$own
+Plex Media Server"
+# Cockpit starts when someone connects (cockpit.socket). It makes and renews
+# 0-self-signed.cert; a certificate put beside it is used as it is.
+if "$systemctl" is-active --quiet cockpit.socket 2>/dev/null || printf '%s\n' "$procs" | grep -qx cockpit-ws; then
+  others=$(ls "${COCKPIT_CERTS:-/etc/cockpit/ws-certs.d}" 2>/dev/null | grep -E '\.(cert|crt)$' | grep -vx 0-self-signed.cert)
+  [ -z "$others" ] && own="$own
+Cockpit"
+fi
 
 report=""
 if [ -n "$renewed" ]; then

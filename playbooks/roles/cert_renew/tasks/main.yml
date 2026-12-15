@@ -2,8 +2,8 @@
 # Renews the host's certificates with the ACME client it already has (certbot,
 # acme.sh), or in a dry run (--check) tests that renewal works, with
 # files/cert-renew.sh streamed in (nothing is left on the host). Names the
-# servers that renew their own (Caddy, Traefik, nginx-proxy-manager) and
-# reloads nginx, Apache and HAProxy after a renewal. Registers cert_renew,
+# servers that renew their own (Caddy, Traefik, nginx-proxy-manager, Plex
+# Media Server, and Cockpit with its self-signed one) and reloads nginx, Apache and HAProxy after a renewal. Registers cert_renew,
 # changed when something was renewed; rc 3 when a renewal failed, which the
 # playbook fails the host for once it has rescanned what did renew.
 

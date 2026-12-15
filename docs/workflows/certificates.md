@@ -133,8 +133,12 @@ host it's run on (operators; it refuses to run without `-l`):
   `certbot renew --force-renewal`, every one. certbot's own hooks run.
 - **acme.sh** (root's, in `~/.acme.sh`): `acme.sh --cron`, or with `all`
   `acme.sh --renew-all --force`.
-- **Caddy, Traefik, nginx-proxy-manager** (running programs or containers)
-  renew their own certificates: they're named, never touched.
+- **Caddy, Traefik, nginx-proxy-manager, Plex Media Server** (running programs
+  or containers) renew their own certificates: they're named, never touched.
+- **Cockpit** (its socket active, or `cockpit-ws` running) renews the
+  self-signed certificate it made, `0-self-signed.cert`, so it's named too. A
+  certificate put beside it in `/etc/cockpit/ws-certs.d` is used as it is, and
+  Cockpit isn't named then.
 
 After a renewal it reloads nginx, Apache and HAProxy where they're running,
 reports each certificate's new expiry, then scans the host again and checks
