@@ -45,6 +45,11 @@ sequenceDiagram
   records when (`monitored_since`), and the Overview's uptime, daily cells and
   charts count the host from then: the time it wasn't being watched (often off,
   every check missed) doesn't count against it. Its earlier checks are kept.
+- **What's kept.** Every check goes into the history with its figures, and a
+  missed one (Unreachable or Check failed) with why: the first line of its
+  error, at most 200 characters ("Connection timed out"). Checks are kept 30
+  days; after that, one summary per host per hour for a year, which counts
+  checks and misses but not their reasons ([What the database holds](../data.md)).
 - **Status** (`ygg-core/src/health.rs`):
 
   | Status | Shown as | Meaning |

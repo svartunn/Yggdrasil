@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn a_host_turned_back_on_counts_from_then() {
         use ygg_core::history::{Hourly, Sample};
-        let sample = |up| Sample { up, load: None, mem: None, disk: None, latency_ms: None, cpus: None, mem_mb: None };
+        let sample = |up| Sample { up, ..Sample::default() };
         let (always, back, off): (IpAddr, IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap(), "192.0.2.3".parse().unwrap());
         let mut hosts = vec![Host::new(always), Host::new(back), Host::new(off)];
         hosts[1].vars.insert(ygg_core::MONITORED_SINCE.into(), serde_json::json!(1000));

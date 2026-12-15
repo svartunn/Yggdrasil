@@ -981,6 +981,8 @@ mod tests {
         assert_eq!(store.health(ip).unwrap().unwrap().checked_at, 300, "the latest result is still the record");
         let all = store.health_history_since(0).unwrap();
         assert_eq!(all.iter().map(|(at, _, s)| (*at, s.up)).collect::<Vec<_>>(), [(100, true), (200, false), (300, true)]);
+        // The missed one keeps why.
+        assert_eq!(all.iter().map(|(_, _, s)| s.reason.as_deref()).collect::<Vec<_>>(), [None, Some("Unreachable"), None]);
         assert_eq!(store.health_history_since(150).unwrap().len(), 2);
         // Checks before 250 become one summary for hour 0; none are old enough to drop yet.
         assert_eq!(store.roll_up_health_history(250, 0).unwrap(), (2, 0));

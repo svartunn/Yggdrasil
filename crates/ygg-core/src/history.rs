@@ -26,8 +26,11 @@ pub const DAYS_SHOWN: u64 = 90;
 /// The uptime windows: 24 hours, 7 days, 30 days, a year.
 pub const UPTIME_WINDOWS: [u64; 4] = [86_400, 7 * 86_400, 30 * 86_400, 365 * 86_400];
 
+/// The longest reason a missed check keeps, in characters.
+pub const REASON_CHARS: usize = 200;
+
 /// One check, reduced to what the graphs draw.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
     /// The host answered: SSH reached it, whatever it then said.
     pub up: bool,
@@ -51,6 +54,23 @@ pub struct Sample {
     /// Memory, MB: weights the fleet's memory figure.
     #[serde(default)]
     pub mem_mb: Option<u32>,
+    /// Why it wasn't answered: the check's error, one line of at most
+    /// `REASON_CHARS`. `None` when it was answered, and for checks from
+    /// before reasons were kept. The hourly summaries don't keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `text`'s first line that isn't blank, trimmed, at most `max` characters
+/// (cut ones end in "…").
+pub fn one_line(text: &str, max: usize) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() <= max {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 /// Whether a check reached the host: anything but "nothing answering" and
@@ -66,14 +86,19 @@ impl Sample {
         let mem = mem_total.map(|m| ((m.load_kb() * 100 + m.total_kb / 2) / m.total_kb).min(100) as u8);
         let disk = h.filesystems.iter().filter(|f| !crate::health::is_mnt(&f.mount)).map(|f| f.use_percent).max();
         let load = h.load_percent().map(|[one, ..]| one);
+        let up = answered(h.status);
         Sample {
-            up: answered(h.status),
+            up,
             load,
             mem,
             disk,
             latency_ms: h.latency_ms,
             cpus: load.and(h.cpus),
             mem_mb: mem_total.map(|m| (m.total_kb / 1024) as u32),
+            reason: (!up).then(|| {
+                let status = if h.status == Status::Unreachable { "Unreachable" } else { "The check failed" };
+                one_line(h.detail.as_deref().filter(|d| !d.trim().is_empty()).unwrap_or(status), REASON_CHARS)
+            }),
         }
     }
 }
@@ -282,7 +307,7 @@ mod tests {
     use super::*;
 
     fn s(up: bool, load: u32, cpus: u32, mem: u8, mem_mb: u32) -> Sample {
-        Sample { up, load: Some(load), mem: Some(mem), disk: Some(50), latency_ms: Some(10), cpus: Some(cpus), mem_mb: Some(mem_mb) }
+        Sample { up, load: Some(load), mem: Some(mem), disk: Some(50), latency_ms: Some(10), cpus: Some(cpus), mem_mb: Some(mem_mb), reason: None }
     }
 
     /// Days of exactly 86,400 seconds, starting at 0 (no time zone).
@@ -365,5 +390,46 @@ mod tests {
         assert_eq!((sample.up, sample.load, sample.cpus, sample.mem, sample.mem_mb, sample.disk), (true, None, None, Some(75), Some(2), Some(91)));
         h.status = Status::Unreachable;
         assert!(!Sample::of(&h).up);
+    }
+
+    #[test]
+    fn a_missed_check_keeps_its_reason_and_an_answered_one_none() {
+        let mut h = HostHealth {
+            ip: "192.0.2.2".parse().unwrap(),
+            status: Status::Unreachable,
+            detail: Some("\n  Connection timed out  \nssh: more detail".into()),
+            checked_at: 1,
+            last_seen: None,
+            latency_ms: None,
+            uptime_secs: None,
+            load: None,
+            cpus: None,
+            container: None,
+            memory: None,
+            privilege: None,
+            filesystems: vec![],
+            accepted: None,
+        };
+        assert_eq!(Sample::of(&h).reason.as_deref(), Some("Connection timed out"), "its first line");
+        h.detail = Some("x".repeat(500));
+        let long = Sample::of(&h).reason.unwrap();
+        assert_eq!((long.chars().count(), long.ends_with('…')), (REASON_CHARS, true));
+        h.detail = None;
+        assert_eq!(Sample::of(&h).reason.as_deref(), Some("Unreachable"), "no detail: its status");
+        // Answered: no reason, and none stored.
+        h.status = Status::Ok;
+        h.detail = Some("fine".into());
+        let ok = Sample::of(&h);
+        assert_eq!(ok.reason, None);
+        assert!(!serde_json::to_string(&ok).unwrap().contains("reason"));
+        // A check stored before reasons were kept reads as before.
+        let old: Sample = serde_json::from_str(r#"{"up": false, "load": null, "mem": null, "disk": null, "latency_ms": null}"#).unwrap();
+        assert_eq!((old.up, old.reason), (false, None));
+        // The hourly summaries keep counts only.
+        let missed = Sample { reason: Some("No route to host".into()), ..Sample::default() };
+        let rolled = roll_up(&[(7_200, h.ip, missed.clone()), (7_260, h.ip, missed)]);
+        let hour = rolled[&(7_200, h.ip)];
+        assert_eq!((hour.checks, hour.up), (2, 0));
+        assert!(!serde_json::to_string(&hour).unwrap().contains("No route"));
     }
 }

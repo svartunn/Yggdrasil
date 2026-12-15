@@ -249,7 +249,12 @@ monitored.
 {"up": true, "load": 4, "mem": 14, "disk": 15, "latency_ms": 15, "cpus": 2, "mem_mb": 3328}
 ```
 
-`up`: the host answered (anything but Unreachable or a failed check); `load`: the
+A missed check adds why, from the check's error (its first line, at most 200
+characters): `{"up": false, "reason": "Connection timed out", …}`.
+
+`up`: the host answered (anything but Unreachable or a failed check); `reason`:
+why it wasn't (only on missed checks; ones stored before reasons were kept have
+none); `load`: the
 1-minute load as a % of the CPUs (`null` for containers); `mem`: memory in use,
 % (a VM host's VMs at what they use; before the `memory_load_since` setting, at
 what they hold); `disk`: the fullest filesystem not under `/mnt`, %; `cpus` and `mem_mb` weight
@@ -266,7 +271,9 @@ that's already there) and dropped; summaries older than a year go:
  "latency_sum": 180, "latency_n": 12, "cpus": 2, "mem_mb": 3328}
 ```
 
-Sums and counts, not averages, so two parts of one hour add up exactly. 13 hosts ×
+Sums and counts, not averages, so two parts of one hour add up exactly. Reasons
+aren't summed: an hour older than 30 days says how many checks were missed, not
+why. 13 hosts ×
 24 hours × 365 days ≈ 114,000 rows.
 
 **`meta`**, key = name → number: `schema` (2), `next_run_id`,
