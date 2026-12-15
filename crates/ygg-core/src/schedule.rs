@@ -147,7 +147,7 @@ impl SystemJob {
     pub fn about(self) -> &'static str {
         match self {
             SystemJob::Health => "Checks every host: reachable, disks, memory, load, login (one SSH login each, about a second).",
-            SystemJob::Vulns => "A full ABOM scan of every host, then Fedora's advisories and OSV.dev (about a minute). Fills the Security page.",
+            SystemJob::Vulns => "A full ABOM scan of every host, then Fedora's advisories and OSV.dev, then the watched certificates (about a minute). Fills the Security page.",
         }
     }
 

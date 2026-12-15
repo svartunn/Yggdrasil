@@ -59,6 +59,8 @@ Requires:       openssh-server
 # Logging in to a new host once with a typed password (Ansible's and Yggdrasil's own).
 Requires:       sshpass
 Requires:       iproute
+# Certificates: watched names are checked with openssl s_client.
+Requires:       openssl
 Requires:       util-linux-core
 Requires(post): systemd
 Requires(post): policycoreutils

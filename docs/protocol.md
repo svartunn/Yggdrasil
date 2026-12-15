@@ -19,7 +19,8 @@ Part of [How Yggdrasil works](how-it-works.md).
   can't be added without deciding who may send it.
 - One JSON object per line. Every request is wrapped as `{"v": <protocol>, "req": …}`.
   A different protocol version is refused with a message saying which side is older.
-  The first release is protocol 1 (builds before it counted up to 27).
+  The first release is protocol 1 (builds before it counted up to 27); this one is
+  protocol 3 (probes and extensions brought 2, certificates 3).
 - Requests are answered one at a time per connection, except `FollowRun`, which
   streams a run's events until it finishes.
 - When a device is removed or its role changes, its open connections are closed.
@@ -66,6 +67,9 @@ the socket directly and may send anything.
 | `CreateProbe {id, text}` / `SaveProbe {id, text}` / `DeleteProbe {id}` | Write one of your probes (`id` is its file's name: lowercase letters, digits, `-` and `_`; its header's interpreter picks `.sh` or `.py`), saved only if its header and syntax pass, answered `ProbeSaved {problems}` (empty: saved); saving keeps the version before as a hidden `.<file>.previous` / delete it, kept as a hidden `.<file>.deleted`, forgetting where it ran, its readings and its history. Never a built-in or an extension's (admins) | Playbooks page's Probes section, CLI `probes add`, `update`, `remove` |
 | `ProbeHistory {id, value, since}` | One of a probe's numbers on its hosts since `since` (Unix seconds): `[{at, ip, value}]`, hourly averages for the part past 30 days | CLI `probes history`; extension pages' charts |
 | `Probes` / `Probe {id}` | Every probe: the built-ins (health check, ABOM scan), the files in the probes folder, then the probes of the extensions that load (`<extension>/<probe>`, with `extension`: its name; `extension_hosts` when it runs on the extension's hosts, having none of its own; `settings_only` when only the extension's Settings runs it), each with what its header says and anything wrong with it / one probe and its script ([ADR 0011](adr/0011-probes-are-scripts-streamed-over-ssh.md)) | Playbooks page's Probes section, CLI `probes` |
+| `Certs` | Every certificate: `{watched: [{watch: {name, port}, check?: {name, port, checked_at, cert?: {port, subject, issuer, not_after}, untrusted?, error?}}], hosts: [{ip, scanned_at, cert}]}`, the hosts' from their latest scans ([Certificates](workflows/certificates.md)) | CLI `certs` |
+| `WatchCert {name, port}`, `UnwatchCert {name, port}` | Admins: watch a name's certificate, or stop (its checks go with it). A name that isn't a DNS name or an IP is refused | CLI `certs watch`, `certs unwatch` |
+| `CheckCerts` | Operators: check every watched name now (from the server, with openssl); answers as `Certs` | CLI `certs check` |
 | `Extensions` | Every folder in the extensions folder: `{id, name, version, author, about, icon?, problem?}`, `icon` being its icon's shapes once checked (none: the window draws a plain one), `problem` saying why one isn't loaded (its manifest, icon, probes or playbooks fail their checks, or it's written for a newer Yggdrasil) ([ADR 0010](adr/0010-extensions-are-declarative-and-live-on-the-server.md)) | Status page, CLI `extensions` |
 | `CheckExtension {folder}` / `AddExtension {folder}` | Check an extension's folder on the server (a full path): a copy of it is made in the extensions folder, then checked as every load does, plus `ansible-playbook --syntax-check` on its playbooks; answered `ExtensionChecked {id?, problems}` / the same, and if there are no problems the copy is moved in as `<id>`, an earlier version kept as a hidden `.<id>.replaced` (server only) | CLI `extensions check`, `add` (through `yggdrasil-admin`) |
 | `RemoveExtension {id}` | Remove an extension, kept as a hidden `.<id>.removed`, with its probes' schedules, readings and history, and its settings; its runs stay (server only) | CLI `extensions remove` |

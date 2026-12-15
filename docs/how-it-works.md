@@ -27,6 +27,7 @@ The diagrams are Mermaid; VS Code's Markdown preview and GitHub draw them.
 | [Running a playbook](workflows/playbook-runs.md) | From Run to Ansible to the log, ad-hoc commands too |
 | [Schedules](workflows/schedules.md) | Playbooks on a timer, and the built-in jobs |
 | [Probes](workflows/probes.md) | Short scripts of your own, streamed to hosts over SSH on their own schedule |
+| [Certificates](workflows/certificates.md) | The hosts' own certificates and the names the server watches, by days left |
 | [Extensions](workflows/extensions.md) | A folder on the server that adds a page: its manifest, icon, probes and playbooks |
 | [ABOM scans](workflows/abom-scans.md) | What's on each host: packages, ports, SSH, firewall, certificates |
 | [Vulnerability check](workflows/vulnerability-check.md) | Fedora advisories and OSV.dev against what's installed |

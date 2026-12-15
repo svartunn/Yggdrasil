@@ -439,6 +439,16 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                 Response::Done
             }
             Request::Extensions => Response::Extensions(crate::extensions::list(state).await?),
+            Request::Certs => Response::Certs(crate::certs::list(state).await?),
+            Request::WatchCert { name, port } => {
+                crate::certs::watch(state, &name, port).await?;
+                Response::Done
+            }
+            Request::UnwatchCert { name, port } => {
+                crate::certs::unwatch(state, &name, port).await?;
+                Response::Done
+            }
+            Request::CheckCerts => Response::Certs(crate::certs::check(state).await?),
             Request::ExtensionPage { id } => Response::ExtensionPage(crate::extensions::page(state, &id).await?.map(Box::new)),
             Request::SetExtensionSettings { id, settings } => {
                 crate::extensions::set_settings(state, &id, settings).await?;
@@ -1557,6 +1567,32 @@ mod tests {
         let why = refused(operator.ask(start(&src.join("playbooks/say.yaml"), "192.0.2.10", &[])).await);
         assert!(why.contains("isn't one of the playbooks here"), "{why}");
         assert!(state.store.runs(10).unwrap().is_empty(), "nothing started");
+    }
+
+    #[tokio::test]
+    async fn admins_watch_names_operators_check_them_and_everyone_sees_them() {
+        let (_tmp, socket, _state) = service().await;
+        let certs = |r: Option<Response>| match r {
+            Some(Response::Certs(list)) => list,
+            other => panic!("expected certificates, got {other:?}"),
+        };
+        let mut c = Conn::open(&socket).await;
+        assert!(matches!(c.ask(Request::WatchCert { name: "Plex.Example.com".into(), port: 443 }).await, Some(Response::Done)));
+        assert!(refused(c.ask(Request::WatchCert { name: "plex.example.com".into(), port: 443 }).await).contains("watched already"));
+        assert!(refused(c.ask(Request::WatchCert { name: "-connect".into(), port: 443 }).await).contains("isn't a name"));
+        let list = certs(c.ask(Request::Certs).await);
+        assert_eq!(list.watched.iter().map(|w| (w.watch.label(), w.check.is_some())).collect::<Vec<_>>(), [("plex.example.com:443".to_owned(), false)]);
+
+        let (mut viewer, _) = Conn::device(&socket, VIEWER_KEY).await;
+        assert_eq!(certs(viewer.ask(Request::Certs).await).watched.len(), 1, "every role sees them");
+        refused(viewer.ask(Request::CheckCerts).await);
+        let (mut operator, _) = Conn::device(&socket, OPERATOR_KEY).await;
+        refused(operator.ask(Request::WatchCert { name: "nas.example.com".into(), port: 443 }).await);
+        refused(operator.ask(Request::UnwatchCert { name: "plex.example.com".into(), port: 443 }).await);
+
+        assert!(matches!(c.ask(Request::UnwatchCert { name: "plex.example.com".into(), port: 443 }).await, Some(Response::Done)));
+        assert!(refused(c.ask(Request::UnwatchCert { name: "plex.example.com".into(), port: 443 }).await).contains("isn't watched"));
+        assert!(certs(c.ask(Request::Certs).await).watched.is_empty());
     }
 
     #[tokio::test]

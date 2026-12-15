@@ -34,6 +34,7 @@ asked for. Outside a terminal nothing is asked.
 | `yggdrasil playbook list \| dirs [add\|rm]` | `Playbooks`, `PlaybookDirs`, `SetPlaybookDirs` |
 | `yggdrasil probes add <name> [file]` / `update <name> [file]` / `remove <name>` | `CreateProbe`, `SaveProbe`, `DeleteProbe`: from the file or standard input, saved only if it passes the check |
 | `yggdrasil probes [list \| show <name> \| check <name> \| history <name> <value>]` | `Probes`, `Probe`, `CheckProbe`, `ProbeHistory`: every probe; one's details, where it runs, its latest readings and its script; a round of one now; or one of its numbers over the last `--days` (7) |
+| `yggdrasil certs [list \| check \| watch <name[:port]> \| unwatch <name[:port]>]` | `Certs`; `CheckCerts` (operators); `WatchCert`, `UnwatchCert` (admins) ([Certificates](workflows/certificates.md)) |
 | `yggdrasil extensions [list \| check <folder> \| add <folder> \| remove <id>]` | `Extensions`; on the server only: `CheckExtension`, `AddExtension` (a copy of the folder is checked, and moved in only if it passes, over an earlier version), `RemoveExtension` (kept as a hidden `.<id>.removed`). `sudo yggdrasil-admin extensions …` first copies the folder somewhere the service account can read it |
 | `yggdrasil playbook add <name> [file]` | `CreatePlaybook`: from the file or standard input, saved only if it passes the check |
 | `yggdrasil playbook remove <playbook>` | `Playbooks`, `DeletePlaybook`: by file name or name; kept as a hidden `.<name>.deleted` |

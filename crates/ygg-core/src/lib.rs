@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod abom;
 pub mod accept;
 pub mod appbom;
+pub mod cert;
 pub mod device;
 pub mod docker;
 pub mod extension;

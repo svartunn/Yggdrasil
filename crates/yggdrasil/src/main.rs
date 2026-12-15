@@ -223,6 +223,17 @@ enum Command {
         #[command(subcommand)]
         cmd: Option<ExtensionsCmd>,
     },
+    /// Certificates: the hosts' own and the names the server watches, by days left
+    #[command(after_help = "Examples:\n  \
+        yggdrasil certs                              every certificate, soonest to expire first\n  \
+        yggdrasil certs watch plex.example.com       watch a name on port 443\n  \
+        yggdrasil certs watch mail.example.com:993   or on another port\n  \
+        yggdrasil certs check                        check the watched names now\n  \
+        yggdrasil certs unwatch plex.example.com")]
+    Certs {
+        #[command(subcommand)]
+        cmd: Option<CertsCmd>,
+    },
     /// List scheduled tasks, or run one now (create and edit them in the window)
     #[command(after_help = "Examples:\n  \
         yggdrasil schedules           list them, with their next time\n  \
@@ -705,6 +716,24 @@ enum ExtensionsCmd {
 }
 
 #[derive(Subcommand)]
+enum CertsCmd {
+    /// Every certificate: the hosts' own (from their latest scans) and the watched names, soonest to expire first
+    List,
+    /// Watch a name's certificate, checked from the server every day (admins)
+    Watch {
+        /// name[:port], port 443 when left out: plex.example.com, mail.example.com:993, 192.0.2.10:8443
+        name: String,
+    },
+    /// Stop watching a name (admins)
+    Unwatch {
+        /// name[:port], as `certs` lists it
+        name: String,
+    },
+    /// Check the watched names now
+    Check,
+}
+
+#[derive(Subcommand)]
 enum PlaybookCmd {
     /// Playbooks found in your playbook directories
     List,
@@ -1073,6 +1102,7 @@ fn run() -> Result<()> {
         Command::Playbook(cmd) => playbook(&mut connect()?, cmd)?,
         Command::Probes { cmd } => probes(&mut connect()?, cmd.unwrap_or(ProbesCmd::List))?,
         Command::Extensions { cmd } => extensions(&mut connect()?, cmd.unwrap_or(ExtensionsCmd::List))?,
+        Command::Certs { cmd } => certs(&mut connect()?, cmd.unwrap_or(CertsCmd::List))?,
         Command::Abom { cmd } => {
             // Set by the service when a playbook runs this (bootstrap's init scan):
             // a callback, so it goes to the service on this server.
@@ -1757,6 +1787,73 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
                 out!("{}  {:<15}  {}", ygg_core::schedule::local_time(p.at), p.ip, p.value);
             }
         }
+    }
+    Ok(())
+}
+
+fn certs(client: &mut Client, cmd: CertsCmd) -> Result<()> {
+    use ygg_core::cert::Watched;
+    let list = match cmd {
+        CertsCmd::List => client.certs()?,
+        CertsCmd::Check => client.check_certs()?,
+        CertsCmd::Watch { name } => {
+            let w = Watched::parse(&name).map_err(anyhow::Error::msg)?;
+            client.watch_cert(&w)?;
+            out!("Watching {}: it's checked with the daily vulnerability check, or now with `yggdrasil certs check`.", w.label());
+            return Ok(());
+        }
+        CertsCmd::Unwatch { name } => {
+            let w = Watched::parse(&name).map_err(anyhow::Error::msg)?;
+            client.unwatch_cert(&w)?;
+            out!("Stopped watching {}.", w.label());
+            return Ok(());
+        }
+    };
+    let now = ygg_core::health::now_unix();
+    let hosts: std::collections::HashMap<std::net::IpAddr, String> =
+        client.hosts()?.into_iter().map(|h| (h.ip, h.name.as_deref().map_or_else(|| h.ip.to_string(), |n| format!("{n} ({})", h.ip)))).collect();
+    // Days left (none for one not read), where, who it's for, issuer, status.
+    let mut rows: Vec<(Option<i64>, String, String, String, String)> = Vec::new();
+    let left = |c: &ygg_core::abom::Cert| (c.not_after as i64 - now as i64).div_euclid(86_400);
+    for w in &list.watched {
+        let place = format!("{} (watched)", w.watch.label());
+        match &w.check {
+            None => rows.push((None, place, String::new(), String::new(), "not checked yet".into())),
+            Some(c) => {
+                let status = c.problem(now).unwrap_or_else(|| "fine".into());
+                match &c.cert {
+                    Some(cert) => rows.push((Some(left(cert)), place, cert.name().to_owned(), ygg_core::abom::common_name(&cert.issuer).to_owned(), status)),
+                    None => rows.push((None, place, String::new(), String::new(), status)),
+                }
+            }
+        }
+    }
+    for h in &list.hosts {
+        let place = format!("{} port {}", hosts.get(&h.ip).cloned().unwrap_or_else(|| h.ip.to_string()), h.cert.port);
+        let days = left(&h.cert);
+        let status = if days < 0 {
+            "has expired".to_owned()
+        } else if (days as u64) < ygg_core::abom::CERT_WARN_DAYS {
+            format!("expires in {days} days")
+        } else {
+            "fine".to_owned()
+        };
+        rows.push((Some(days), place, h.cert.name().to_owned(), ygg_core::abom::common_name(&h.cert.issuer).to_owned(), status));
+    }
+    if rows.is_empty() {
+        out!("No certificates yet: hosts' scans find the ones they serve, and `yggdrasil certs watch <name>` watches a name.");
+        return Ok(());
+    }
+    rows.sort_by(|a, b| (a.0.is_none(), a.0, &a.1).cmp(&(b.0.is_none(), b.0, &b.1)));
+    let width = |i: usize| rows.iter().map(|r| [&r.1, &r.2, &r.3][i].chars().count()).max().unwrap_or(0);
+    let (w1, w2, w3) = (width(0), width(1), width(2));
+    for (days, place, for_, issuer, status) in &rows {
+        let days = match days {
+            None => "—".to_owned(),
+            Some(d) if *d < 0 => "expired".to_owned(),
+            Some(d) => format!("{d} days"),
+        };
+        out!("{days:>9}  {place:<w1$}  {for_:<w2$}  {issuer:<w3$}  {status}");
     }
     Ok(())
 }

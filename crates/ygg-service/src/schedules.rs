@@ -213,7 +213,13 @@ pub async fn system(state: Arc<State>, job: ygg_core::schedule::SystemJob) {
             state.scheduler.system_running.lock().unwrap().insert(job);
             let result = match job {
                 SystemJob::Health => crate::health::run(&state, &[]).await.map(|_| ()),
-                SystemJob::Vulns => crate::vulns::check(&state, None).await.map(|_| ()),
+                // The watched names' certificates are checked after it, every
+                // day, whether or not the scan went well.
+                SystemJob::Vulns => {
+                    let scanned = crate::vulns::check(&state, None).await.map(|_| ());
+                    let checked = crate::certs::check(&state).await.map(|_| ());
+                    scanned.and(checked)
+                }
             };
             state.scheduler.system_running.lock().unwrap().remove(&job);
             if let Err(e) = result {

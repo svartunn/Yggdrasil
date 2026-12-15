@@ -6,9 +6,13 @@ Part of the certificates spec (`../spec.md`).
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Against a TLS server the test makes: its subject, issuer and expiry; "self-signed" and a name mismatch read as not trusted; nothing listening reads as can't connect.
-- [ ] Watching is an admin's; checking now an operator's; every role sees the list.
-- [ ] The daily vulnerability check checks the watched names too.
-- [ ] `docs/workflows/certificates.md` (new), `docs/protocol.md`, `docs/cli.md`, `docs/data.md`.
+- [x] Against a TLS server the test makes: its subject, issuer and expiry; "self-signed" and a name mismatch read as not trusted; nothing listening reads as can't connect.
+- [x] Watching is an admin's; checking now an operator's; every role sees the list.
+- [x] The daily vulnerability check checks the watched names too.
+- [x] `docs/workflows/certificates.md` (new), `docs/protocol.md`, `docs/cli.md`, `docs/data.md`.
+
+## Comments
+
+- 2026-12-15: Done on branch `certificates`. `ygg-core/src/cert.rs` (a watched name, parsed and checked so nothing odd reaches openssl's arguments; a check and what needs looking at), `ygg-service/src/certs.rs` (the list in settings; each name checked with `openssl s_client`, `-verify_ip` for an address, 10 seconds, then `openssl x509`; the hosts' certificates come from their latest scans), requests `Certs`, `WatchCert`, `UnwatchCert`, `CheckCerts` (protocol 3), `yggdrasil certs`. The daily vulnerability check checks the watched names afterwards, whether or not its scan went well. Tests run against a TLS server the test makes with `openssl s_server` (self-signed, trusted through a CA file, an address it isn't for, 20 days left, nothing listening). The server package requires `openssl`.

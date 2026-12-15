@@ -762,7 +762,7 @@ fn parse_firewall(lines: &[&str]) -> (Firewall, bool) {
 }
 
 /// `cert PORT|Jan  1 00:00:00 2026 GMT|CN = nas|CN = My CA`
-fn parse_cert(line: &str) -> Option<Cert> {
+pub(crate) fn parse_cert(line: &str) -> Option<Cert> {
     let mut f = line.strip_prefix("cert ")?.splitn(4, '|');
     let port = f.next()?.parse().ok()?;
     let date = f.next()?.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -30,7 +30,7 @@ pub use transport::{LOCAL, Servers, SshServer, Target, allow_passphrase_prompts,
 use transport::TimedRead;
 
 /// Bump on any incompatible change to [`Request`] or [`Response`].
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// A password typed at a prompt, on its way to Ansible. Never stored: it
 /// redacts itself in `Debug` and wipes its memory when dropped.
@@ -204,6 +204,30 @@ pub struct PlaybookInfo {
     /// The extension it comes with, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<String>,
+}
+
+/// Every certificate Yggdrasil knows of: the names it watches, with their
+/// latest checks, and what the hosts' latest scans found on their own ports.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CertList {
+    pub watched: Vec<WatchedCert>,
+    pub hosts: Vec<HostCert>,
+}
+
+/// A watched name, and its latest check (none yet when just added).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchedCert {
+    pub watch: ygg_core::cert::Watched,
+    #[serde(default)]
+    pub check: Option<ygg_core::cert::Checked>,
+}
+
+/// A certificate a host serves on one of its own ports, from its latest scan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostCert {
+    pub ip: IpAddr,
+    pub scanned_at: u64,
+    pub cert: ygg_core::abom::Cert,
 }
 
 /// An extension in the server's extensions folder (ADR 0010).
@@ -506,6 +530,14 @@ pub enum Request {
     ProbeHistory { id: String, value: String, since: u64 },
     /// Every extension in the extensions folder, loaded or not.
     Extensions,
+    /// Every certificate: the watched names and what the hosts' scans found.
+    Certs,
+    /// Watch a name's certificate (`port` 443 unless given).
+    WatchCert { name: String, port: u16 },
+    /// Stop watching one.
+    UnwatchCert { name: String, port: u16 },
+    /// Check every watched name now; answers the list.
+    CheckCerts,
     /// What one loaded extension's page is drawn from: its manifest, hosts,
     /// settings and its probes' latest readings.
     ExtensionPage { id: String },
@@ -702,6 +734,7 @@ impl Request {
             | Request::Probe { .. }
             | Request::ProbeHistory { .. }
             | Request::Extensions
+            | Request::Certs
             | Request::ExtensionPage { .. }
             | Request::PlaybookDirs
             | Request::AppStatus
@@ -727,6 +760,7 @@ impl Request {
             | Request::CancelRun { .. }
             | Request::RunScheduleNow { .. }
             | Request::CheckProbe { .. }
+            | Request::CheckCerts
             | Request::VulnCheck { .. } => Operate,
             // A scan a playbook asks for (it names its run) is the playbook's callback.
             Request::AbomScan { parent: Some(_), .. } => ServerOnly,
@@ -751,6 +785,8 @@ impl Request {
             | Request::SavePlaybook { .. }
             | Request::CreatePlaybook { .. }
             | Request::DeletePlaybook { .. }
+            | Request::WatchCert { .. }
+            | Request::UnwatchCert { .. }
             | Request::SaveSystemSchedule { .. }
             | Request::SaveSetup { .. }
             | Request::ForgetCompose { .. }
@@ -818,6 +854,7 @@ pub enum Response {
     /// A probe saved (`problems` empty) or not, with what the check found.
     ProbeSaved { problems: Vec<String> },
     Extensions(Vec<ExtensionInfo>),
+    Certs(CertList),
     ExtensionPage(Option<Box<ExtensionPage>>),
     ExtensionSuggestions(Suggestions),
     /// An extension's folder checked (and added, for `AddExtension`, when
@@ -1254,6 +1291,34 @@ impl Client {
         let req = if create { Request::CreateProbe { id, text } } else { Request::SaveProbe { id, text } };
         match self.call(req)? {
             Response::ProbeSaved { problems } => Ok(problems),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn certs(&mut self) -> Result<CertList> {
+        match self.call(Request::Certs)? {
+            Response::Certs(list) => Ok(list),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn watch_cert(&mut self, w: &ygg_core::cert::Watched) -> Result<()> {
+        match self.call(Request::WatchCert { name: w.name.clone(), port: w.port })? {
+            Response::Done => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn unwatch_cert(&mut self, w: &ygg_core::cert::Watched) -> Result<()> {
+        match self.call(Request::UnwatchCert { name: w.name.clone(), port: w.port })? {
+            Response::Done => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn check_certs(&mut self) -> Result<CertList> {
+        match self.call(Request::CheckCerts)? {
+            Response::Certs(list) => Ok(list),
             other => Err(unexpected(other)),
         }
     }
