@@ -12,7 +12,9 @@ Yggdrasil sees certificates two ways:
   reverse proxy, a service on a port the scan skips), and the server checks
   each one itself.
 
-`yggdrasil certs` lists both, soonest to expire first.
+Both are on the Security page's **Certificates** tab ([window](../window.md)),
+and `yggdrasil certs` lists them: one that can't be checked first, then
+soonest to expire.
 
 ## Watching names
 
@@ -42,7 +44,13 @@ security scan does on hosts. It keeps, in the setting `cert_watch_results`:
 Schedules page's built-in), and on `yggdrasil certs check` (operators).
 
 **What needs looking at,** worst first: it can't be checked, it has expired,
-it isn't trusted, it has under 30 days left.
+it isn't trusted, it has under 30 days left. A watched name that does is a
+security alert (the shield in the title bar, and the Overview): expired or not
+trusted in red, the others in gold. A host's own expiring certificate is a
+finding of that host instead.
+
+In the window, admins add a name with **Watch a name…** (checked straight
+away) and remove one with **Stop watching**; operators have **Check now**.
 
 | Command | Who |
 |---|---|

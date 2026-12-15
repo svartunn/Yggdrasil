@@ -8,6 +8,7 @@
 
 mod abom;
 mod accepted;
+mod certs;
 mod data;
 mod docker;
 mod extensions;
@@ -46,6 +47,8 @@ pub enum SecurityTab {
     #[default]
     Abom,
     Vulns,
+    /// Every certificate: the hosts' own and the watched names.
+    Certs,
     /// Accepted risks, every kind on every host.
     Accepted,
 }
@@ -242,6 +245,15 @@ pub struct State {
     pub vuln_filter: vulns::Filter,
     /// Check now is running.
     pub vuln_checking: bool,
+    /// Every certificate (the watched names' and the hosts' own), and the
+    /// Certificates tab's rows built from them.
+    pub certs: ygg_ipc::CertList,
+    pub cert_rows: Vec<certs::Row>,
+    pub certs_table: TableState,
+    /// The certificates' Check now is running.
+    pub certs_checking: bool,
+    /// The "Watch a name" dialog, while it's open.
+    pub cert_watch: Option<certs::WatchForm>,
     /// The security alerts list (the shield in the title bar) is open.
     pub security_alerts_open: bool,
 
@@ -726,6 +738,7 @@ impl State {
                 self.abom = snap.abom;
                 self.docker = snap.docker;
                 self.vulns = snap.vulns;
+                self.certs = snap.certs;
                 self.setup = snap.setup;
                 self.system_schedules = snap.system_schedules;
                 self.trends = snap.trends;
@@ -861,6 +874,30 @@ impl State {
                 }
                 None => self.error = Some(e),
             },
+            Msg::CertWatched(Ok(w)) => {
+                // Checked straight away, so it doesn't sit there "Not checked yet".
+                self.cert_watch = None;
+                self.certs_table.select(format!("w/{}", w.label()));
+                self.certs_checking = true;
+                self.send(Cmd::CheckCerts);
+            }
+            Msg::CertWatched(Err(e)) => match &mut self.cert_watch {
+                Some(f) => {
+                    f.saving = false;
+                    f.error = Some(e);
+                }
+                None => self.error = Some(e),
+            },
+            Msg::CertsChecked(result) => {
+                self.certs_checking = false;
+                match result {
+                    Ok(list) => {
+                        self.certs = list;
+                        self.cert_rows = certs::rows(&self.certs, ygg_core::health::now_unix());
+                    }
+                    Err(e) => self.error = Some(format!("Certificate check failed: {e}")),
+                }
+            }
             Msg::VulnCheckFailed(e) => {
                 self.vuln_checking = false;
                 self.error = Some(format!("Vulnerability check failed: {e}"));
@@ -1199,6 +1236,11 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         vulns_table: TableState::new(),
         vuln_filter: vulns::Filter::default(),
         vuln_checking: false,
+        certs: Default::default(),
+        cert_rows: Vec::new(),
+        certs_table: TableState::new(),
+        certs_checking: false,
+        cert_watch: None,
         security_alerts_open: false,
         docker: Vec::new(),
         docker_rows: Vec::new(),
@@ -1331,6 +1373,7 @@ impl State {
         let labels: HashMap<IpAddr, String> = self.hosts.iter().map(|h| (h.ip, h.to_string())).collect();
         self.docker_rows = docker::rows_matching(&self.docker, &n, &labels);
         self.vuln_rows = vulns::rows(self);
+        self.cert_rows = certs::rows(&self.certs, ygg_core::health::now_unix());
     }
 }
 
@@ -1726,6 +1769,37 @@ fn fixture(s: &mut State) {
         not_monitored: Vec::new(),
         started_by: Some("laptop".into()),
     }];
+    // Certificates: three watched names (one expiring, one not trusted, one
+    // out of reach) and what two hosts serve (Security → Certificates).
+    let cert = |port, cn: &str, issuer: &str, days: i64| ygg_core::abom::Cert {
+        port,
+        subject: format!("CN = {cn}"),
+        issuer: format!("C = US, O = {issuer}, CN = {issuer}"),
+        not_after: (now as i64 + days * 86_400 + 3600) as u64,
+    };
+    let checked = |name: &str, c: Option<ygg_core::abom::Cert>, untrusted: Option<&str>, error: Option<&str>| ygg_ipc::WatchedCert {
+        watch: ygg_core::cert::Watched::new(name, 443).unwrap(),
+        check: Some(ygg_core::cert::Checked {
+            name: name.into(),
+            port: 443,
+            checked_at: now - 5 * 3600,
+            cert: c,
+            untrusted: untrusted.map(Into::into),
+            error: error.map(Into::into),
+        }),
+    };
+    let self_signed = |port, cn: &str, days| ygg_core::abom::Cert { issuer: format!("CN = {cn}"), ..cert(port, cn, "", days) };
+    s.certs = ygg_ipc::CertList {
+        watched: vec![
+            checked("media.example.com", Some(cert(443, "media.example.com", "YE2", 18)), None, None),
+            checked("wiki.example.com", Some(cert(443, "proxy.example.lan", "YE1", 61)), Some("hostname mismatch"), None),
+            checked("files.example.com", None, None, Some("Connection refused")),
+        ],
+        hosts: vec![
+            ygg_ipc::HostCert { ip: "192.0.2.11".parse().unwrap(), scanned_at: now - 3 * 3600, cert: cert(443, "vps.example.com", "YE2", 52) },
+            ygg_ipc::HostCert { ip: "192.0.2.10".parse().unwrap(), scanned_at: now - 3 * 3600, cert: self_signed(8006, "media.example.lan", 640) },
+        ],
+    };
     fixture_extension(s, now);
     s.refilter();
 }
@@ -2046,6 +2120,20 @@ fn scene_abom(s: &mut State) {
         let want = std::env::var("YGG_SNAP_VULN").ok().or_else(|| s.vuln_rows.first().map(|r| r.id.clone()));
         if let Some(id) = want {
             s.vulns_table.select(id);
+        }
+    }
+    // `YGG_SNAP_TAB=certs` shows the Certificates tab; `YGG_SNAP_ROW=<row id>`
+    // picks one (the first when not given), `YGG_SNAP_WATCH=<name>` opens Watch a name….
+    if std::env::var("YGG_SNAP_TAB").as_deref() == Ok("certs") {
+        s.security_tab = SecurityTab::Certs;
+        let want = std::env::var("YGG_SNAP_ROW").ok().or_else(|| s.cert_rows.first().map(|r| r.id.clone()));
+        if let Some(id) = want {
+            s.certs_table.select(id);
+        }
+        if let Ok(name) = std::env::var("YGG_SNAP_WATCH") {
+            let mut f = certs::WatchForm::new();
+            f.name = TextEdit::new(name);
+            s.cert_watch = Some(f);
         }
     }
     // `YGG_SNAP_TAB=accepted` shows the Accepted tab.
@@ -4358,6 +4446,7 @@ mod tests {
             abom: vec![],
             docker: vec![],
             vulns: vec![],
+            certs: Default::default(),
             setup: Default::default(),
             system_schedules: vec![],
             trends: Default::default(),
@@ -4727,6 +4816,123 @@ mod tests {
         assert!(rt.state.schedule_form.as_ref().unwrap().hosts.contains(&"198.51.100.226".parse().unwrap()));
         assert!(rt.find("on-divider").is_some(), "groups and hosts are divided");
         drop(rx);
+    }
+
+    /// The Certificates tab with the screenshot data, for this role.
+    fn certs_state(role: ygg_core::device::Role) -> (State, mpsc::Receiver<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        let mut s = init();
+        fixture(&mut s);
+        s.cmd = Some(tx);
+        s.me = (Some("laptop".into()), role);
+        s.page = Page::Abom;
+        s.security_tab = SecurityTab::Certs;
+        (s, rx)
+    }
+
+    #[test]
+    fn certificates_are_listed_by_days_left_with_their_status() {
+        let (s, _rx) = certs_state(ygg_core::device::Role::Viewer);
+        let rows: Vec<(&str, certs::Status)> = s.cert_rows.iter().map(|r| (r.id.as_str(), r.status.clone())).collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("w/files.example.com:443", certs::Status::Unreachable("Connection refused".into())),
+                ("w/media.example.com:443", certs::Status::Expiring(18)),
+                ("h/192.0.2.11/443", certs::Status::Valid),
+                ("w/wiki.example.com:443", certs::Status::Untrusted("hostname mismatch".into())),
+                ("h/192.0.2.10/8006", certs::Status::Valid),
+            ],
+            "one that can't be checked first, then by days left"
+        );
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        for want in ["Certificates (3)", "wiki.example.com (watched)", "vps, port 443", "Not trusted", "18 days left", "Self-signed"] {
+            assert!(t.iter().any(|x| x == want), "{want}: {t:?}");
+        }
+        // Why, in full, beside it.
+        rt.update(|s, _| s.certs_table.select("w/wiki.example.com:443".to_owned()));
+        rt.frame(0.0);
+        assert!(texts(&rt).iter().any(|x| x == "Not trusted: hostname mismatch"));
+    }
+
+    #[test]
+    fn certificate_buttons_go_by_role() {
+        use ygg_core::device::Role;
+        for (role, watch, check) in [(Role::Viewer, false, false), (Role::Operator, false, true), (Role::Admin, true, true)] {
+            let (mut s, rx) = certs_state(role);
+            s.certs_table.select("w/files.example.com:443".to_owned());
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            assert_eq!(rt.find("cert-watch").is_some(), watch, "{role:?}: Watch a name…");
+            assert_eq!(rt.find("cert-unwatch").is_some(), watch, "{role:?}: Stop watching");
+            assert_eq!(rt.find("cert-check").is_some(), check, "{role:?}: Check now");
+            if check {
+                click(&mut rt, "cert-check");
+                assert!(rx.try_iter().any(|c| matches!(c, Cmd::CheckCerts)), "{role:?} checks");
+                assert!(rt.state.certs_checking);
+            }
+            if watch {
+                click(&mut rt, "cert-unwatch");
+                let gone = rx.try_iter().find_map(|c| if let Cmd::UnwatchCert(w) = c { Some(w) } else { None });
+                assert_eq!(gone.map(|w| w.label()).as_deref(), Some("files.example.com:443"));
+            }
+        }
+    }
+
+    #[test]
+    fn watching_asks_for_a_name_and_port_and_refuses_a_bad_one() {
+        let (s, rx) = certs_state(ygg_core::device::Role::Admin);
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "cert-watch");
+        settle(&mut rt);
+        click(&mut rt, "cert-watch-submit");
+        assert!(texts(&rt).iter().any(|t| t.starts_with("Give the name to check")), "an empty name");
+        type_into(&mut rt, "cert-watch-name", "not a name");
+        click(&mut rt, "cert-watch-submit");
+        assert!(rt.find("cert-watch-error").is_some(), "refused");
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::WatchCert(_))), "nothing sent");
+
+        rt.update(|s, _| {
+            let f = s.cert_watch.as_mut().unwrap();
+            f.name = TextEdit::new("Plex.Example.com");
+            f.port = TextEdit::new("99999");
+        });
+        click(&mut rt, "cert-watch-submit");
+        assert!(texts(&rt).iter().any(|t| t.contains("isn't a port")), "{:?}", texts(&rt));
+        rt.update(|s, _| s.cert_watch.as_mut().unwrap().port = TextEdit::new("8443"));
+        click(&mut rt, "cert-watch-submit");
+        let w = rx.try_iter().find_map(|c| if let Cmd::WatchCert(w) = c { Some(w) } else { None }).expect("sent");
+        assert_eq!(w.label(), "plex.example.com:8443");
+
+        // Watched: the dialog closes, its row is picked and it's checked now.
+        rt.update(|s, _| s.apply(Msg::CertWatched(Ok(w))));
+        assert!(rt.state.cert_watch.is_none());
+        assert_eq!(rt.state.certs_table.selected().next().map(|id| id.to_string()).as_deref(), Some("w/plex.example.com:8443"));
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::CheckCerts)));
+    }
+
+    #[test]
+    fn a_watched_certificate_that_needs_looking_at_is_a_security_alert() {
+        let (mut s, _rx) = certs_state(ygg_core::device::Role::Viewer);
+        s.page = Page::Overview;
+        let certs: Vec<(bool, String)> =
+            vulns::security_alerts(&s).into_iter().filter(|a| matches!(a.shows, vulns::Shows::Cert(_))).map(|a| (a.critical, a.msg)).collect();
+        assert_eq!(
+            certs,
+            vec![
+                (true, "Certificate on wiki.example.com isn't trusted: hostname mismatch.".to_owned()),
+                (false, "Certificate on media.example.com expires in 18 days.".to_owned()),
+                (false, "Certificate on files.example.com can't be checked: Connection refused.".to_owned()),
+            ],
+            "not trusted in red first; the hosts' own certificates are host findings, not here"
+        );
+        let wiki = vulns::security_alerts(&s).into_iter().find(|a| a.msg.contains("wiki")).unwrap();
+        vulns::show(&mut s, &wiki.shows);
+        assert!(s.page == Page::Abom && s.security_tab == SecurityTab::Certs);
+        assert_eq!(s.certs_table.selected().next().map(|id| id.to_string()).as_deref(), Some("w/wiki.example.com:443"));
     }
 
     fn texts(rt: &Runtime<State>) -> Vec<String> {

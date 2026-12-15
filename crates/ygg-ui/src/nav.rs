@@ -202,19 +202,18 @@ pub fn security_alerts(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let quiet = if s.vulns.is_empty() {
             "Not checked yet: Security → Vulnerabilities → Check now.".to_owned()
         } else {
-            "No Critical vulnerabilities with a fix waiting, and no High ones overdue.".to_owned()
+            "No Critical vulnerabilities with a fix waiting, no High ones overdue, and no watched certificate needing attention.".to_owned()
         };
         menu = menu.item(rune_kit::MenuItem::new(quiet).disabled(true));
     }
-    for crate::vulns::SecurityAlert { msg, id } in alerts {
-        let crit = msg.starts_with("Critical");
+    for crate::vulns::SecurityAlert { msg, critical, shows } in alerts {
         menu = menu.item(
             rune_kit::MenuItem::new(msg)
                 // Critical takes the danger ink (red); the rest are gold (`alert_ink`).
-                .danger(crit)
+                .danger(critical)
                 .on_select(move |s: &mut State| {
                     s.security_alerts_open = false;
-                    crate::vulns::open(s, &id);
+                    crate::vulns::show(s, &shows);
                 }),
         );
     }

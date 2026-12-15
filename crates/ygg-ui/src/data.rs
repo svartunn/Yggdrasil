@@ -46,6 +46,12 @@ pub enum Cmd {
     /// Scan and check for vulnerabilities (on its own thread: it takes a while).
     /// These hosts; every host when empty.
     VulnCheck(Vec<IpAddr>),
+    /// Watch a name's certificate (then refresh).
+    WatchCert(ygg_core::cert::Watched),
+    /// Stop watching one.
+    UnwatchCert(ygg_core::cert::Watched),
+    /// Check the watched names now (on its own thread: up to 10 s each).
+    CheckCerts,
     /// Runs whose log mentions this (lower-case) text.
     SearchRuns(String),
     /// Open a playbook in the editor.
@@ -129,6 +135,10 @@ pub enum Msg {
     /// The runs search's answer: the text it was for, and the matching runs.
     RunMatches(String, Vec<RunId>),
     VulnCheckFailed(String),
+    /// A name is watched now, or why not (shown in its dialog).
+    CertWatched(Result<ygg_core::cert::Watched, String>),
+    /// The watched names' check: every certificate, or why it didn't run.
+    CertsChecked(Result<ygg_ipc::CertList, String>),
     AbomLoaded(Option<Box<Abom>>),
     /// Why saving a schedule failed (shown in its form).
     ScheduleFailed(String),
@@ -177,6 +187,8 @@ pub struct Snapshot {
     pub abom: Vec<AbomSummary>,
     pub docker: Vec<ygg_core::docker::DockerHost>,
     pub vulns: Vec<ygg_core::vuln::HostVulns>,
+    /// Every certificate: the watched names' and the hosts' own.
+    pub certs: ygg_ipc::CertList,
     pub setup: ygg_core::setup::SetupInfo,
     pub system_schedules: Vec<ygg_ipc::SystemScheduleView>,
     /// The environment's uptime and trends (the Overview).
@@ -407,6 +419,24 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
                 Err(e) => out.send(Msg::VulnCheckFailed(e.to_string())),
             });
         }
+        Cmd::WatchCert(w) => {
+            let result = Client::open(target).and_then(|mut c| c.watch_cert(&w)).map(|()| w).map_err(|e| e.to_string());
+            refresh(target, out);
+            out.send(Msg::CertWatched(result));
+        }
+        Cmd::UnwatchCert(w) => {
+            if let Err(e) = Client::open(target).and_then(|mut c| c.unwatch_cert(&w)) {
+                out.send(Msg::Error(format!("couldn't stop watching {}: {e}", w.label())));
+            }
+            refresh(target, out);
+        }
+        Cmd::CheckCerts => {
+            let (target, out) = (target.clone(), out.clone());
+            std::thread::spawn(move || {
+                let result = Client::open(&target).and_then(|mut c| c.check_certs()).map_err(|e| e.to_string());
+                out.send(Msg::CertsChecked(result));
+            });
+        }
         Cmd::OpenPlaybook(path) => match Client::open(target).and_then(|mut c| c.read_playbook(path.clone())) {
             Ok(text) => out.send(Msg::PlaybookOpened(path, text)),
             Err(e) => out.send(Msg::PlaybookEditFailed(format!("couldn't open it: {e}"))),
@@ -601,6 +631,7 @@ pub fn fetch(target: &Target) -> Result<Snapshot, ygg_ipc::Error> {
         },
         docker: c.docker()?,
         vulns: c.vulns()?,
+        certs: c.certs()?,
         setup: c.setup()?,
         system_schedules: c.system_schedules()?,
         trends: c.trends()?,

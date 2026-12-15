@@ -1,7 +1,8 @@
 //! The Security page: its ABOM tab (the old ABOM page) and its
 //! Vulnerabilities tab (Critical and High vulnerabilities from the service's
-//! check, one row per vulnerability across hosts), plus the security alerts
-//! behind the shield in the title bar.
+//! check, one row per vulnerability across hosts), its Certificates and
+//! Accepted tabs (`certs`, `accepted`), plus the security alerts behind the
+//! shield in the title bar.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -180,16 +181,19 @@ fn tier_text(t: Tier, ports: &[u16]) -> String {
 pub fn security_view(s: &State, k: &Kit) -> PageView {
     let counted = s.vulns.iter().flat_map(|v| &v.findings).filter(|f| f.counts()).count();
     let accepted = s.accepted.len();
+    let certs = s.cert_rows.iter().filter(|r| r.status.needs_you()).count();
     let tabs = SegmentedControl::new(
         &[
             "ABOM".to_owned(),
             if counted > 0 { format!("Vulnerabilities ({counted})") } else { "Vulnerabilities".to_owned() },
+            if certs > 0 { format!("Certificates ({certs})") } else { "Certificates".to_owned() },
             if accepted > 0 { format!("Accepted ({accepted})") } else { "Accepted".to_owned() },
         ],
         Some(match s.security_tab {
             SecurityTab::Abom => 0,
             SecurityTab::Vulns => 1,
-            SecurityTab::Accepted => 2,
+            SecurityTab::Certs => 2,
+            SecurityTab::Accepted => 3,
         }),
     )
     .fit()
@@ -198,6 +202,7 @@ pub fn security_view(s: &State, k: &Kit) -> PageView {
         s.security_tab = match i {
             0 => SecurityTab::Abom,
             1 => SecurityTab::Vulns,
+            2 => SecurityTab::Certs,
             _ => SecurityTab::Accepted,
         };
     })
@@ -206,6 +211,7 @@ pub fn security_view(s: &State, k: &Kit) -> PageView {
     let mut page = match s.security_tab {
         SecurityTab::Abom => crate::abom::view(s, k),
         SecurityTab::Vulns => view(s, k),
+        SecurityTab::Certs => crate::certs::view(s, k),
         SecurityTab::Accepted => crate::accepted::view(s, k),
     };
     page.main = col().w_full().grow(1.0).min_h(0.0).gap(14.0).child(row().child(tabs)).child(page.main);
@@ -521,11 +527,29 @@ fn details(s: &State, k: &Kit) -> El {
 }
 
 /// Security alerts for the shield in the title bar: alerting findings,
-/// grouped by package and fix ("9 Critical in linux on web1: reboot").
+/// grouped by package and fix ("9 Critical in linux on web1: reboot"), and
+/// watched certificates that need looking at.
 pub struct SecurityAlert {
     pub msg: String,
-    /// The table row to show.
-    pub id: String,
+    /// Shown in red: Critical, or a certificate expired or not trusted.
+    pub critical: bool,
+    /// What picking it shows.
+    pub shows: Shows,
+}
+
+/// A row on the Security page.
+#[derive(Clone)]
+pub enum Shows {
+    Vuln(String),
+    Cert(String),
+}
+
+/// Shows what an alert is about.
+pub fn show(s: &mut State, what: &Shows) {
+    match what {
+        Shows::Vuln(id) => open(s, id),
+        Shows::Cert(id) => crate::certs::open(s, id),
+    }
 }
 
 pub fn security_alerts(s: &State) -> Vec<SecurityAlert> {
@@ -553,7 +577,7 @@ pub fn security_alerts(s: &State) -> Vec<SecurityAlert> {
             }
         }
     }
-    let mut out: Vec<(bool, SecurityAlert)> = groups
+    let mut out: Vec<SecurityAlert> = groups
         .into_iter()
         .map(|((package, fix), Group { ids, ips, critical: crit })| {
             let first = ids[0].clone();
@@ -565,11 +589,12 @@ pub fn security_alerts(s: &State) -> Vec<SecurityAlert> {
                 Fix::UpdateReady => "update ready",
                 _ => "no fix yet",
             };
-            (crit > 0, SecurityAlert { msg: format!("{sev}: {what} in {package} on {}: {todo}.", hosts.join(", ")), id: first })
+            SecurityAlert { msg: format!("{sev}: {what} in {package} on {}: {todo}.", hosts.join(", ")), critical: crit > 0, shows: Shows::Vuln(first) }
         })
         .collect();
-    out.sort_by_key(|(crit, _)| !crit);
-    out.into_iter().map(|(_, a)| a).collect()
+    out.extend(crate::certs::alerts(s).into_iter().map(|(critical, msg, id)| SecurityAlert { msg, critical, shows: Shows::Cert(id) }));
+    out.sort_by_key(|a| !a.critical);
+    out
 }
 
 /// Shows one vulnerability on the Security page.

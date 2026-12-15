@@ -257,10 +257,11 @@ health|vulns --cron '…' [--on|--off]` changes them.
 | New / Edit | Name, description, Enabled, cron, steps in order, groups, hosts (only hosts that can run unattended) | `SaveSchedule` |
 | Run now / Delete | | `RunScheduleNow`, `DeleteSchedule` |
 
-## Security (ABOM and Vulnerabilities)
+## Security (ABOM, Vulnerabilities, Certificates)
 
-The sidebar's shield. Three tabs; the shield in the title bar (beside ⓘ) lists
-security alerts only.
+The sidebar's shield. Four tabs; the shield in the title bar (beside ⓘ) lists
+security alerts only: vulnerabilities, and watched certificates that need
+looking at (expired or not trusted in red; expiring or out of reach in gold).
 
 **ABOM tab**
 
@@ -280,6 +281,17 @@ security alerts only.
 | Table | One row per vulnerability across hosts: id (gold when alerting), severity and score, package, hosts, fix, exposure | `Vulns` |
 | Details | Rating and who rated it, summary, other ids, link; each host's installed → fixed version, fix, exposure, first seen; **Install updates on N hosts** (install-available-updates.yaml on the ones with an update ready); reboot or TrueNAS notes; Yggdrasil's own: the `cargo update` to make | `StartRun` |
 | Check now | Scan and check every host (a run; 30 s to a minute and a half) | `VulnCheck` |
+
+**Certificates tab** ([Certificates](workflows/certificates.md)); its label
+counts the ones that need looking at.
+
+| Part | Shows | From |
+|---|---|---|
+| Summary | How many on hosts' own ports and watched by name, how many need looking at | `Certs` |
+| Table | Every certificate, the hosts' own (from their latest scans) and the watched names: where (host and port, or the name and port, "watched"), who it's for, issuer ("Self-signed"), expires (date and days left), status (can't be checked, expired, not trusted and why, days left under 30, valid, not checked yet). One that can't be checked first, then by days left | `Certs` |
+| Details | Status in full, who it's for, the issuer in full, when it expires; where it's from (the server's check, or the host's scan) and how long ago; **Stop watching** (admins) | `UnwatchCert` |
+| Watch a name… (admins) | A name (or IP) and a port (443); a bad one is refused in the dialog. Once watched, it's checked straight away | `WatchCert`, `CheckCerts` |
+| Check now (operators) | Checks every watched name from the server (up to 10 s each) | `CheckCerts` |
 
 **Accepted tab** ([Accepted risks](workflows/accepted-risks.md))
 
@@ -439,6 +451,7 @@ the service gathers it:
 | **ABOM** | **Only when a scan runs** (see [ABOM scans](workflows/abom-scans.md)) | as old as the last scan |
 | **Docker** | From the ABOM scan; Refresh scans all hosts | as old as the last scan |
 | **Security → Vulnerabilities** | The built-in **Vulnerability check** schedule (default every day at 05:00, with a full ABOM scan), Check now, and after a scan that changed a host's packages | about a day |
+| **Security → Certificates** | Hosts' own: as the ABOM. Watched names: after the vulnerability check, and Check now | about a day |
 
 A run's per-host tally in the Runs table is saved when the run finishes; while it
 runs, the live log is the place to look.

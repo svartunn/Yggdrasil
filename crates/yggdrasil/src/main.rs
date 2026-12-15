@@ -1844,7 +1844,13 @@ fn certs(client: &mut Client, cmd: CertsCmd) -> Result<()> {
         out!("No certificates yet: hosts' scans find the ones they serve, and `yggdrasil certs watch <name>` watches a name.");
         return Ok(());
     }
-    rows.sort_by(|a, b| (a.0.is_none(), a.0, &a.1).cmp(&(b.0.is_none(), b.0, &b.1)));
+    // One that can't be checked first, then by days left, then the ones not checked yet (as the window).
+    let rank = |r: &(Option<i64>, String, String, String, String)| match r.0 {
+        Some(_) => 1,
+        None if r.4 == "not checked yet" => 2,
+        None => 0,
+    };
+    rows.sort_by(|a, b| (rank(a), a.0, &a.1).cmp(&(rank(b), b.0, &b.1)));
     let width = |i: usize| rows.iter().map(|r| [&r.1, &r.2, &r.3][i].chars().count()).max().unwrap_or(0);
     let (w1, w2, w3) = (width(0), width(1), width(2));
     for (days, place, for_, issuer, status) in &rows {

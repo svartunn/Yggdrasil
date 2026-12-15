@@ -89,9 +89,9 @@ fn needs_you(s: &State, k: &Kit) -> El {
     // lists; the first few always, the rest with "Show all".
     let mut rows: Vec<El> = Vec::new();
     for (i, a) in sec.into_iter().enumerate() {
-        let ink = theme::color(if a.msg.starts_with("Critical") { theme::EMBER } else { theme::GOLD });
-        let id = a.id;
-        rows.push(alert_row(k, format!("ov-sec-{i}"), a.msg, ink, move |s: &mut State| crate::vulns::open(s, &id)));
+        let ink = theme::color(if a.critical { theme::EMBER } else { theme::GOLD });
+        let shows = a.shows;
+        rows.push(alert_row(k, format!("ov-sec-{i}"), a.msg, ink, move |s: &mut State| crate::vulns::show(s, &shows)));
     }
     for (i, a) in host.into_iter().enumerate() {
         let (ip, docker_row) = (a.ip, a.docker_row);
