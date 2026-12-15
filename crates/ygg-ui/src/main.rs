@@ -2537,6 +2537,19 @@ mod tests {
     }
 
     #[test]
+    fn a_hosts_certificates_say_who_issued_them_by_name() {
+        let (mut s, _rx) = password_finding_state(ygg_core::device::Role::Viewer);
+        let cert = |port, subject: &str, issuer: &str| ygg_core::abom::Cert { port, subject: subject.into(), issuer: issuer.into(), not_after: u64::MAX / 2 };
+        s.abom_detail.as_mut().unwrap().certs =
+            vec![cert(443, "CN = media.example.com", "C = US, O = Let's Encrypt, CN = YR2"), cert(8006, "CN = media.example.lan", "CN = media.example.lan")];
+        let mut rt = Runtime::new(s, view, (1320.0, 1400.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let t = texts(&rt);
+        assert!(t.iter().any(|t| t == "issued by Let's Encrypt (YR2)"), "{t:?}");
+        assert!(t.iter().any(|t| t == "self-signed"), "{t:?}");
+    }
+
+    #[test]
     fn a_password_finding_says_why_and_offers_its_fix_to_operators() {
         use ygg_core::device::Role;
         let (s, _rx) = password_finding_state(Role::Viewer);

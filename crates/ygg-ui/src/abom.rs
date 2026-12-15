@@ -519,7 +519,7 @@ fn security_panel(s: &State, a: &Abom, k: &Kit) -> El {
             } else {
                 (format!("expires {}", date(c.not_after)), base)
             };
-            let from = if c.self_signed() { "self-signed".to_owned() } else { format!("issued by {}", ygg_core::abom::common_name(&c.issuer)) };
+            let from = if c.self_signed() { "self-signed".to_owned() } else { format!("issued by {}", crate::certs::issued_by_in_full(s, c)) };
             list = list.child(
                 col()
                     .key(format!("cert-{}", c.port))

@@ -168,7 +168,7 @@ fn issuer(s: &State, c: &Cert) -> String {
 
 /// "Let's Encrypt (YE2)": who, and the certificate that signed it when that
 /// says more; "Itself (self-signed)".
-fn issued_by_in_full(s: &State, c: &Cert) -> String {
+pub(crate) fn issued_by_in_full(s: &State, c: &Cert) -> String {
     if c.self_signed() {
         return "Itself (self-signed)".into();
     }
