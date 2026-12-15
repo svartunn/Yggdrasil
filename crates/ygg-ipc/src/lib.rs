@@ -230,6 +230,21 @@ pub struct HostCert {
     pub cert: ygg_core::abom::Cert,
 }
 
+/// Your CA, once made, and every certificate it signed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CaStatus {
+    pub ca: Option<ygg_core::ca::Ca>,
+    #[serde(default)]
+    pub issued: Vec<ygg_core::ca::Issued>,
+}
+
+/// A certificate your CA signed (PEM), and the CA's own to go with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedCert {
+    pub cert: String,
+    pub ca: String,
+}
+
 /// An extension in the server's extensions folder (ADR 0010).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtensionInfo {
@@ -538,6 +553,13 @@ pub enum Request {
     UnwatchCert { name: String, port: u16 },
     /// Check every watched name now; answers the list.
     CheckCerts,
+    /// Your CA, if one was made, and what it issued.
+    Ca,
+    /// Make your CA, for these domains only. Refused when there's one.
+    CreateCa { name: String, domains: Vec<String> },
+    /// Sign a certificate request (PEM) with your CA: every name in it must
+    /// be within the CA's domains.
+    SignCsr { csr: String },
     /// What one loaded extension's page is drawn from: its manifest, hosts,
     /// settings and its probes' latest readings.
     ExtensionPage { id: String },
@@ -735,6 +757,7 @@ impl Request {
             | Request::ProbeHistory { .. }
             | Request::Extensions
             | Request::Certs
+            | Request::Ca
             | Request::ExtensionPage { .. }
             | Request::PlaybookDirs
             | Request::AppStatus
@@ -787,6 +810,8 @@ impl Request {
             | Request::DeletePlaybook { .. }
             | Request::WatchCert { .. }
             | Request::UnwatchCert { .. }
+            | Request::CreateCa { .. }
+            | Request::SignCsr { .. }
             | Request::SaveSystemSchedule { .. }
             | Request::SaveSetup { .. }
             | Request::ForgetCompose { .. }
@@ -855,6 +880,8 @@ pub enum Response {
     ProbeSaved { problems: Vec<String> },
     Extensions(Vec<ExtensionInfo>),
     Certs(CertList),
+    Ca(CaStatus),
+    Signed(SignedCert),
     ExtensionPage(Option<Box<ExtensionPage>>),
     ExtensionSuggestions(Suggestions),
     /// An extension's folder checked (and added, for `AddExtension`, when
@@ -1319,6 +1346,27 @@ impl Client {
     pub fn check_certs(&mut self) -> Result<CertList> {
         match self.call(Request::CheckCerts)? {
             Response::Certs(list) => Ok(list),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn ca(&mut self) -> Result<CaStatus> {
+        match self.call(Request::Ca)? {
+            Response::Ca(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn create_ca(&mut self, name: &str, domains: &[String]) -> Result<CaStatus> {
+        match self.call(Request::CreateCa { name: name.to_owned(), domains: domains.to_vec() })? {
+            Response::Ca(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn sign_csr(&mut self, csr: &str) -> Result<SignedCert> {
+        match self.call(Request::SignCsr { csr: csr.to_owned() })? {
+            Response::Signed(signed) => Ok(signed),
             other => Err(unexpected(other)),
         }
     }

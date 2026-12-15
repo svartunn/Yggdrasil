@@ -60,6 +60,40 @@ away) and remove one with **Stop watching**; operators have **Check now**.
 
 The server package requires `openssl` for this.
 
+## Your own CA
+
+A certificate authority on the server for your internal domains, so internal
+services get certificates your devices trust, without a public CA.
+
+```sh
+yggdrasil ca create --name "Home Lab CA" --domain example.lan --domain home.arpa
+yggdrasil ca                     # its name, domains, expiry, SHA-256 fingerprint, what it issued
+yggdrasil ca cert > ca.crt       # its certificate, to trust on devices
+```
+
+- **Made once, by an admin,** with at least one domain; nothing is assumed. Its
+  key is ECDSA P-256, made on the server by openssl, and never leaves it; its
+  certificate lasts 10 years. Its name constraints permit only the domains
+  given (each with everything under it) and no IP addresses, so even a
+  certificate it signed by mistake isn't trusted for anything else.
+- **It signs certificate requests only,** so a host's key is made on the host
+  and never travels: `yggdrasil ca sign < nas.csr > nas.crt` (`--chain` adds the
+  CA's certificate after it). Every name in the request must be a DNS name
+  (`nas.example.lan`, or a wildcard `*.nas.example.lan`) within the domains, or
+  it's refused, naming the one that isn't. The names are the request's
+  alternative names, or its CN when it has none; the certificate's subject is
+  the first name, whatever the request said. Certificates last 397 days, the
+  longest browsers accept, and are for servers and clients, never another CA.
+- **Signing is an admin's** (or the server's own, as a playbook's run does);
+  everyone sees the CA and what it issued.
+- **What it issued is kept:** names, serial, expiry, and the device that asked.
+- **Trusting it** on a device is that device's business: compare the
+  fingerprint `yggdrasil ca` shows with the one the device shows before
+  trusting it.
+
+Its files are in the CA folder (`YGG_CA`, `/var/lib/ratatoskr/ca` on a packaged
+server; [data](../data.md)).
+
 ## Renewing
 
 `renew-certificates.yaml` ([playbooks](../playbooks.md)) renews a host's
@@ -101,4 +135,5 @@ only after a change (a new key, other names), not to test.
 Code: `ygg-core/src/cert.rs` (a watched name, a check and what it says),
 `ygg-service/src/certs.rs` (the list, the checks), `yggdrasil` (`certs`),
 `ygg-ui/src/certs.rs` (the tab), `playbooks/renew-certificates.yaml` and
-`playbooks/roles/cert_renew/files/cert-renew.sh` (renewing).
+`playbooks/roles/cert_renew/files/cert-renew.sh` (renewing), `ygg-core/src/ca.rs`
+and `ygg-service/src/ca.rs` (your CA).

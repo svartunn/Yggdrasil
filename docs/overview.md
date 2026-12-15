@@ -123,6 +123,7 @@ As installed from the packages ([Remote access](remote-access.md#setting-up-the-
 | `/usr/share/yggdrasil/playbooks`, `/var/lib/ratatoskr/playbooks` | Yggdrasil's own playbooks (read only), and yours (until you pick other folders) | service lists, runs, edits and creates them |
 | `/var/lib/ratatoskr/probes` | Your probes: one `.sh` or `.py` script each, with its header (`YGG_PROBES`) | service lists them |
 | `/var/lib/ratatoskr/extensions` | Extensions: one folder each, with its manifest, icon, probes and playbooks (`YGG_EXTENSIONS`, folder 0700) | `yggdrasil-admin extensions` adds and removes them; service reads them |
+| `/var/lib/ratatoskr/ca` | Your CA, once made: its key (0600), certificate, and what it issued (`YGG_CA`, folder 0700) | **service only** |
 | `/var/lib/ratatoskr/.ssh/` | Yggdrasil's own key, `known_hosts` (the host keys it trusts) and `authorized_keys` (one line per device, allowed only to run the bridge) | the service |
 
 **On a device** (`yggdrasil-cli`, plus `yggdrasil-gui` for the window):
@@ -135,7 +136,7 @@ As installed from the packages ([Remote access](remote-access.md#setting-up-the-
 | `$XDG_RUNTIME_DIR/yggdrasil-ssh/` | `ssh`'s shared connection to the server (0700) | `ssh` |
 
 Run by hand instead (`cargo build`), every path can be moved with an environment
-variable (`YGG_SOCKET`, `YGG_DATABASE`, `YGG_TREEROOT`, `YGG_SAPLINGS`, `YGG_PROBES`, `YGG_EXTENSIONS`; see
+variable (`YGG_SOCKET`, `YGG_DATABASE`, `YGG_TREEROOT`, `YGG_SAPLINGS`, `YGG_PROBES`, `YGG_EXTENSIONS`, `YGG_CA`; see
 `ygg-core/src/paths.rs`); without them the service uses `$XDG_RUNTIME_DIR/yggdrasil.sock`,
 `~/.local/share/yggdrasil/yggdrasil.redb` and `~/.treeroot`.
 | `$XDG_RUNTIME_DIR/yggdrasil-ssh/` (device) | The shared SSH connection's socket (0700) | `ssh` |

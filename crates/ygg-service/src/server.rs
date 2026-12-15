@@ -449,6 +449,9 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                 Response::Done
             }
             Request::CheckCerts => Response::Certs(crate::certs::check(state).await?),
+            Request::Ca => Response::Ca(crate::ca::status(&state.paths.ca).await?),
+            Request::CreateCa { name, domains } => Response::Ca(crate::ca::create(&state.paths.ca, &name, &domains).await?),
+            Request::SignCsr { csr } => Response::Signed(crate::ca::sign(&state.paths.ca, &csr, peer.device()).await?),
             Request::ExtensionPage { id } => Response::ExtensionPage(crate::extensions::page(state, &id).await?.map(Box::new)),
             Request::SetExtensionSettings { id, settings } => {
                 crate::extensions::set_settings(state, &id, settings).await?;
@@ -987,6 +990,7 @@ mod tests {
                 socket: socket.clone(),
                 probes: tmp.path().join("probes"),
                 extensions: tmp.path().join("extensions"),
+                ca: tmp.path().join("ca"),
             },
             started_at: 0,
             last_health_round: Default::default(),
@@ -1593,6 +1597,22 @@ mod tests {
         assert!(matches!(c.ask(Request::UnwatchCert { name: "plex.example.com".into(), port: 443 }).await, Some(Response::Done)));
         assert!(refused(c.ask(Request::UnwatchCert { name: "plex.example.com".into(), port: 443 }).await).contains("isn't watched"));
         assert!(certs(c.ask(Request::Certs).await).watched.is_empty());
+    }
+
+    #[tokio::test]
+    async fn admins_make_and_use_the_ca_and_everyone_sees_it() {
+        let (_tmp, socket, _state) = service().await;
+        let mut c = Conn::open(&socket).await;
+        let (mut viewer, _) = Conn::device(&socket, VIEWER_KEY).await;
+        let (mut operator, _) = Conn::device(&socket, OPERATOR_KEY).await;
+        assert!(matches!(viewer.ask(Request::Ca).await, Some(Response::Ca(ygg_ipc::CaStatus { ca: None, .. }))), "none yet, and viewers may look");
+        refused(operator.ask(Request::CreateCa { name: "Lab".into(), domains: vec!["example.lan".into()] }).await);
+        let Some(Response::Ca(made)) = c.ask(Request::CreateCa { name: "Lab".into(), domains: vec!["example.lan".into()] }).await else { panic!("made") };
+        let pem = made.ca.expect("made").pem;
+        let Some(Response::Ca(seen)) = viewer.ask(Request::Ca).await else { panic!("seen") };
+        assert_eq!(seen.ca.map(|ca| ca.pem), Some(pem), "its certificate, for everyone to trust");
+        assert!(refused(operator.ask(Request::SignCsr { csr: "x".into() }).await).contains("admin"));
+        assert!(refused(c.ask(Request::SignCsr { csr: "x".into() }).await).contains("isn't a certificate request"));
     }
 
     #[tokio::test]

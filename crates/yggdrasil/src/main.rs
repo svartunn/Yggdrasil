@@ -234,6 +234,17 @@ enum Command {
         #[command(subcommand)]
         cmd: Option<CertsCmd>,
     },
+    /// Your own certificate authority, for your internal domains
+    #[command(after_help = "Examples:\n  \
+        yggdrasil ca                                              the CA, its fingerprint and what it issued\n  \
+        yggdrasil ca create --name \"Home Lab CA\" --domain example.lan\n  \
+        yggdrasil ca cert > home-lab-ca.crt                       its certificate, to trust on devices\n  \
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout nas.key \\\n      \
+          -subj /CN=nas.example.lan -addext subjectAltName=DNS:nas.example.lan | yggdrasil ca sign --chain > nas.crt")]
+    Ca {
+        #[command(subcommand)]
+        cmd: Option<CaCmd>,
+    },
     /// List scheduled tasks, or run one now (create and edit them in the window)
     #[command(after_help = "Examples:\n  \
         yggdrasil schedules           list them, with their next time\n  \
@@ -734,6 +745,29 @@ enum CertsCmd {
 }
 
 #[derive(Subcommand)]
+enum CaCmd {
+    /// The CA: its name, domains, expiry, SHA-256 fingerprint, and every certificate it issued
+    Show,
+    /// Its certificate (PEM), to trust on hosts and devices
+    Cert,
+    /// Make the CA (admins, once): an ECDSA P-256 key that never leaves the server, and a certificate for 10 years limited to these domains
+    Create {
+        /// What devices show for it: "Home Lab CA"
+        #[arg(long)]
+        name: String,
+        /// A domain it may sign for, with everything under it (repeat for more): example.lan
+        #[arg(long = "domain", required = true)]
+        domains: Vec<String>,
+    },
+    /// Sign a certificate request (PEM, on standard input) for 397 days (admins): every name in it must be within the CA's domains
+    Sign {
+        /// Follow the certificate with the CA's, as servers send them
+        #[arg(long)]
+        chain: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum PlaybookCmd {
     /// Playbooks found in your playbook directories
     List,
@@ -1103,6 +1137,7 @@ fn run() -> Result<()> {
         Command::Probes { cmd } => probes(&mut connect()?, cmd.unwrap_or(ProbesCmd::List))?,
         Command::Extensions { cmd } => extensions(&mut connect()?, cmd.unwrap_or(ExtensionsCmd::List))?,
         Command::Certs { cmd } => certs(&mut connect()?, cmd.unwrap_or(CertsCmd::List))?,
+        Command::Ca { cmd } => ca(&mut connect()?, cmd.unwrap_or(CaCmd::Show))?,
         Command::Abom { cmd } => {
             // Set by the service when a playbook runs this (bootstrap's init scan):
             // a callback, so it goes to the service on this server.
@@ -1860,6 +1895,49 @@ fn certs(client: &mut Client, cmd: CertsCmd) -> Result<()> {
             Some(d) => format!("{d} days"),
         };
         out!("{days:>9}  {place:<w1$}  {for_:<w2$}  {issuer:<w3$}  {status}");
+    }
+    Ok(())
+}
+
+fn ca(client: &mut Client, cmd: CaCmd) -> Result<()> {
+    use std::io::IsTerminal;
+    let status = match cmd {
+        CaCmd::Cert => {
+            let Some(ca) = client.ca()?.ca else { bail!("there's no CA yet: an admin makes one with `yggdrasil ca create`") };
+            print!("{}", ca.pem);
+            return Ok(());
+        }
+        CaCmd::Sign { chain } => {
+            if std::io::stdin().is_terminal() {
+                bail!("pipe the certificate request in: yggdrasil ca sign < nas.csr");
+            }
+            let signed = client.sign_csr(&std::io::read_to_string(std::io::stdin())?)?;
+            print!("{}", signed.cert);
+            if chain {
+                print!("{}", signed.ca);
+            }
+            return Ok(());
+        }
+        CaCmd::Create { name, domains } => client.create_ca(&name, &domains)?,
+        CaCmd::Show => client.ca()?,
+    };
+    let Some(ca) = status.ca else {
+        out!("No CA yet. An admin makes one, limited to your internal domains: yggdrasil ca create --name \"Home Lab CA\" --domain example.lan");
+        return Ok(());
+    };
+    let date = ygg_core::abom::date;
+    out!("{}, for {} and everything under them", ca.name, ca.domains.join(", "));
+    out!("Made {}, valid until {}", date(ca.created_at), date(ca.not_after));
+    out!("SHA-256 fingerprint: {}", ca.fingerprint);
+    out!("Its certificate, to trust on devices: yggdrasil ca cert > ca.crt (compare the fingerprint first)");
+    if status.issued.is_empty() {
+        out!("It hasn't issued any certificates yet.");
+    } else {
+        out!("Issued:");
+        for i in status.issued.iter().rev() {
+            let by = i.by.as_deref().map_or_else(String::new, |d| format!(", asked by {d}"));
+            out!("  {}  until {}  serial {}{by}", i.names.join(", "), date(i.not_after), i.serial);
+        }
     }
     Ok(())
 }

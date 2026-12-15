@@ -6,9 +6,13 @@ Part of the certificates spec (`../spec.md`).
 
 **Blocked by:** 01 (Watch names)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A created CA's certificate carries its name constraints; creating needs at least one domain; a second create is refused.
-- [ ] A CSR within the domains is signed and verifies against the CA with `openssl verify`; one outside is refused, naming the name.
-- [ ] The issued list grows; roles are held.
-- [ ] Packaging (the folder, `YGG_CA`); `docs/workflows/certificates.md`, `docs/protocol.md`, `docs/cli.md`, `docs/data.md`, `docs/trust-boundaries.md`.
+- [x] A created CA's certificate carries its name constraints; creating needs at least one domain; a second create is refused.
+- [x] A CSR within the domains is signed and verifies against the CA with `openssl verify`; one outside is refused, naming the name.
+- [x] The issued list grows; roles are held.
+- [x] Packaging (the folder, `YGG_CA`); `docs/workflows/certificates.md`, `docs/protocol.md`, `docs/cli.md`, `docs/data.md`, `docs/trust-boundaries.md`.
+
+## Comments
+
+- 2026-12-15: Built with the openssl command line (no new crates). `ygg-core/src/ca.rs` (name, domains, which names a request may get, openssl's settings), `ygg-service/src/ca.rs` (the CA folder: `ca.key` 0600, `ca.crt`, `ca.json`, `issued.json`; one lock for creating and recording), requests `Ca` (everyone), `CreateCa` and `SignCsr` (admins; the issued record keeps the device that asked), CLI `yggdrasil ca [show | cert | create | sign [--chain]]`. `ca show` prints the summary and fingerprint; the PEM is `ca cert`, so it can be redirected to a file cleanly. Name constraints also exclude every IP address; IP alternative names are refused. The subject is set to the first name (`x509 -req -subj`, OpenSSL 3+), and the request's own extensions are never copied. Protocol stays 3 (unreleased on this branch). Tested: unit tests, a service test against openssl (verify, constraints, refusals, the issued list), roles, and end to end with a temporary local service.

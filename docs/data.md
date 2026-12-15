@@ -26,6 +26,13 @@ One redb file; values are JSON.
 Only the **latest** health and ABOM scan of each host is kept; runs and their logs
 are kept in full.
 
+Your CA isn't in the database: it's the CA folder (`YGG_CA`,
+`/var/lib/ratatoskr/ca` on a packaged server, 0700), files private to the service
+account: `ca.key` (its key, 0600, never sent anywhere), `ca.crt` (its
+certificate), `ca.json` (`{name, domains, created_at, not_after, fingerprint}`)
+and `issued.json` (every certificate it signed: `[{names, serial, issued_at,
+not_after, by?}]`) ([Certificates](workflows/certificates.md#your-own-ca)).
+
 ## Data formats
 
 Every value is a Rust type from `ygg-core`, saved with `serde_json`. The type

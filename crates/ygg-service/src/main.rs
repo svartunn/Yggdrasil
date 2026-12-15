@@ -8,6 +8,7 @@
 //!   plus the path overrides in `ygg_core::paths`.
 
 mod abom;
+mod ca;
 mod certs;
 mod devices;
 mod events;

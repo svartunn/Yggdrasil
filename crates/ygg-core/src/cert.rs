@@ -55,10 +55,7 @@ impl Watched {
     /// hyphens and dots that doesn't start with a hyphen.
     pub fn new(name: &str, port: u16) -> Result<Watched, String> {
         let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-        let dns = !name.is_empty()
-            && name.len() <= 253
-            && name.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-        if name.parse::<IpAddr>().is_err() && !dns {
+        if name.parse::<IpAddr>().is_err() && !is_dns_name(&name) {
             return Err(format!("{name:?} isn't a name to look up (like plex.example.com) or an IP address"));
         }
         if port == 0 {
@@ -79,6 +76,14 @@ impl Watched {
             _ => format!("{}:{}", self.name, self.port),
         }
     }
+}
+
+/// A DNS name: labels of letters, digits and hyphens, none starting with a
+/// hyphen, joined by dots.
+pub fn is_dns_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
 /// What one check of a watched name found.

@@ -7,3 +7,4 @@ f /var/lib/ratatoskr/.ssh/authorized_keys 0600 ratatoskr ratatoskr -
 d /var/lib/ratatoskr/playbooks 0700 ratatoskr ratatoskr -
 d /var/lib/ratatoskr/probes 0700 ratatoskr ratatoskr -
 d /var/lib/ratatoskr/extensions 0700 ratatoskr ratatoskr -
+d /var/lib/ratatoskr/ca 0700 ratatoskr ratatoskr -
