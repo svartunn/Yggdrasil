@@ -718,14 +718,33 @@ fn monitored(s: &State) -> Vec<&Host> {
 }
 
 /// "99.8%", "100%".
+/// An uptime share as text: "100%" only when every check was answered;
+/// otherwise rounded down, to two decimals from 99% ("99.96%", one missed
+/// check of 2520) and one below ("98.3%"), so a missed check never reads as
+/// 100% beside the colour that says some were missed.
 fn percent(f: f32) -> String {
-    let p = f * 100.0;
-    if p >= 99.95 { "100%".to_owned() } else { format!("{p:.1}%") }
+    if f >= 1.0 {
+        return "100%".to_owned();
+    }
+    let p = f64::from(f) * 100.0;
+    if p >= 99.0 { format!("{:.2}%", (p * 100.0).floor() / 100.0) } else { format!("{:.1}%", (p * 10.0).floor() / 10.0) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uptime_reads_100_only_when_every_check_was_answered() {
+        assert_eq!(percent(1.0), "100%");
+        // A day with one check missed of 2520: gold, so not "100%".
+        assert_eq!(percent(2519.0 / 2520.0), "99.96%");
+        assert_eq!(percent(0.99999), "99.99%");
+        assert_eq!(percent(2590.0 / 2592.0), "99.92%");
+        assert_eq!(percent(0.99), "99.00%");
+        assert_eq!(percent(0.98362), "98.3%");
+        assert_eq!(percent(0.92388), "92.3%");
+    }
 
     #[test]
     fn scales_go_up_in_tens() {
