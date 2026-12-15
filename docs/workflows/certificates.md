@@ -60,5 +60,45 @@ away) and remove one with **Stop watching**; operators have **Check now**.
 
 The server package requires `openssl` for this.
 
+## Renewing
+
+`renew-certificates.yaml` ([playbooks](../playbooks.md)) renews a host's
+certificates with the ACME client it already has; it gets no new ones. On each
+host it's run on (operators; it refuses to run without `-l`):
+
+- **certbot:** `certbot renew`, which renews what certbot says is due (30 days
+  before expiry, for Let's Encrypt's), or with `renew_which=all`
+  `certbot renew --force-renewal`, every one. certbot's own hooks run.
+- **acme.sh** (root's, in `~/.acme.sh`): `acme.sh --cron`, or with `all`
+  `acme.sh --renew-all --force`.
+- **Caddy, Traefik, nginx-proxy-manager** (running programs or containers)
+  renew their own certificates: they're named, never touched.
+
+After a renewal it reloads nginx, Apache and HAProxy where they're running,
+reports each certificate's new expiry, then scans the host again and checks
+the watched names, so the Certificates tab shows it. A host with neither client
+says so and doesn't fail. One renewal that fails fails the host, after the
+others and the scan.
+
+A dry run (**Dry run** in the form, `--check`) is certbot's test renewal,
+`certbot renew --dry-run`: it gets test certificates from Let's Encrypt's
+staging server and saves nothing (certbot still runs its pre and post hooks, as
+it would to renew). acme.sh has no dry run, so a dry run only lists its
+certificates.
+
+```sh
+yggdrasil run renew-certificates -l 192.0.2.10 --check
+yggdrasil run renew-certificates -l 192.0.2.10
+yggdrasil run renew-certificates -l 192.0.2.10 -e renew_which=all
+```
+
+In the window, a host's certificate on the Certificates tab has **Renew…**
+(operators), which opens the playbook's form for that host.
+
+Let's Encrypt allows 5 certificates for the same names a week: renew every one
+only after a change (a new key, other names), not to test.
+
 Code: `ygg-core/src/cert.rs` (a watched name, a check and what it says),
-`ygg-service/src/certs.rs` (the list, the checks), `yggdrasil` (`certs`).
+`ygg-service/src/certs.rs` (the list, the checks), `yggdrasil` (`certs`),
+`ygg-ui/src/certs.rs` (the tab), `playbooks/renew-certificates.yaml` and
+`playbooks/roles/cert_renew/files/cert-renew.sh` (renewing).

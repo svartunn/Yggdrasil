@@ -1,0 +1,23 @@
+---
+# Renews the host's certificates with the ACME client it already has (certbot,
+# acme.sh), or in a dry run (--check) tests that renewal works, with
+# files/cert-renew.sh streamed in (nothing is left on the host). Names the
+# servers that renew their own (Caddy, Traefik, nginx-proxy-manager) and
+# reloads nginx, Apache and HAProxy after a renewal. Registers cert_renew,
+# changed when something was renewed; rc 3 when a renewal failed, which the
+# playbook fails the host for once it has rescanned what did renew.
+
+- name: Renew certificates (a dry run tests renewal, saving nothing)
+  ansible.builtin.command:
+    argv: [sh, -s, --, "{{ 'check' if ansible_check_mode else 'renew' }}", "{{ cert_renew_which }}"]
+    stdin: "{{ lookup('ansible.builtin.file', 'cert-renew.sh') }}"
+  register: cert_renew
+  check_mode: false  # in a dry run the script only tests renewal
+  failed_when: false
+  changed_when: cert_renew.stdout is match('Renewed')
+  # A renewal answers a challenge from the CA: give it time, not forever.
+  timeout: 900
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ cert_renew.stdout | trim if cert_renew.stdout | trim else cert_renew.stderr | trim | split('\n') | last }}"

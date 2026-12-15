@@ -1,0 +1,3 @@
+---
+# due: renew what each client says is due; all: renew every certificate now.
+cert_renew_which: due

@@ -4882,6 +4882,43 @@ mod tests {
     }
 
     #[test]
+    fn a_hosts_certificate_offers_renew_to_operators_for_that_host() {
+        use ygg_core::device::Role;
+        for role in [Role::Viewer, Role::Operator] {
+            let (mut s, rx) = certs_state(role);
+            s.playbooks.push(PlaybookInfo {
+                path: "/usr/share/yggdrasil/playbooks/renew-certificates.yaml".into(),
+                title: Some("Renew certificates".into()),
+                fields: vec![],
+                asks_password: false,
+                vars_help: vec![],
+                builtin: true,
+                extension: None,
+            });
+            s.certs_table.select("h/192.0.2.11/443".to_owned());
+            let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            if role == Role::Viewer {
+                assert!(rt.find("cert-renew").is_none(), "viewers run nothing");
+                continue;
+            }
+            click(&mut rt, "cert-renew");
+            settle(&mut rt);
+            assert_eq!(rt.state.form.limit.text, "192.0.2.11", "that host");
+            assert!(texts(&rt).iter().any(|t| t == "Dry run (check)"), "Dry run there, to test first");
+            click(&mut rt, "run-dialog-run");
+            settle(&mut rt);
+            let start = rx.try_iter().find_map(|c| if let Cmd::Start(start) = c { Some(start) } else { None }).expect("a run");
+            assert!(matches!(&start.kind, RunKind::Playbook { path } if path.ends_with("renew-certificates.yaml")), "{:?}", start.kind);
+
+            // A watched name isn't a host: nothing to renew from here.
+            rt.update(|s, _| s.certs_table.select("w/media.example.com:443".to_owned()));
+            rt.frame(0.0);
+            assert!(rt.find("cert-renew").is_none());
+        }
+    }
+
+    #[test]
     fn watching_asks_for_a_name_and_port_and_refuses_a_bad_one() {
         let (s, rx) = certs_state(ygg_core::device::Role::Admin);
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });

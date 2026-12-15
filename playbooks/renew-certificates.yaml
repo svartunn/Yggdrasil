@@ -1,0 +1,76 @@
+---
+# Renews a host's certificates with the ACME client it already has: certbot
+# (certbot renew) and acme.sh (root's: acme.sh --cron). Changes certificates
+# and reloads nginx, Apache and HAProxy after a renewal; a dry run (--check)
+# runs certbot's test renewal instead, which saves nothing.
+#
+#   yggdrasil run renew-certificates -l 192.0.2.10 --check
+#   yggdrasil run renew-certificates -l 192.0.2.10
+#   yggdrasil run renew-certificates -l 192.0.2.10 -e renew_which=all
+#
+# Only what's due is renewed (as each client decides) unless renew_which is
+# all. Caddy, Traefik and nginx-proxy-manager renew their own certificates:
+# they're named, never touched. A host with no client says so and doesn't
+# fail. Each renewal answers the CA's challenge, so it may take a minute; it
+# stops after 15. A renewal is followed by a security scan of the host and a
+# check of the watched names, so the Security page's Certificates tab shows it,
+# even when another renewal on the host failed (the host fails after them).
+
+- name: Renew certificates
+  hosts: all
+  gather_facts: false
+  # Root logins don't need sudo (and a bare container may not have it).
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    renew_which: due
+    _cli: "{{ lookup('ansible.builtin.env', 'YGG_CLI') | default('yggdrasil', true) }}"
+    yggdrasil_form:
+      fields:
+        - name: renew_which
+          label: Renew
+          type: choice
+          choices:
+            - value: due
+              label: What's due
+              help: certbot renew and acme.sh --cron, which renew only the certificates close to expiry
+            - value: all
+              label: Every certificate now
+              help: certbot renew --force-renewal and acme.sh --renew-all --force
+          help: >-
+            What's due is what the clients' own timers renew. Every certificate is for after a
+            change, such as a new key or names; Let's Encrypt allows 5 renewals of the same
+            names a week.
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the host(s) with -l, e.g. -l 192.0.2.50"
+        quiet: true
+      run_once: true
+
+  roles:
+    - role: cert_renew
+      vars:
+        cert_renew_which: "{{ renew_which }}"
+
+  post_tasks:
+    - name: Scan it again, so the Security page shows the new expiry
+      ansible.builtin.include_role:
+        name: abom_scan
+      when: cert_renew is changed
+
+    - name: Check the watched names again
+      ansible.builtin.command:
+        argv: ["{{ _cli }}", certs, check]
+      delegate_to: localhost
+      connection: local
+      become: false
+      run_once: true
+      changed_when: false
+      when: ansible_play_hosts | map('extract', hostvars, 'cert_renew') | select('changed') | list | length > 0
+
+    - name: Stop where it couldn't
+      ansible.builtin.fail:
+        msg: "{{ cert_renew.stderr | trim | split('\n') | last }}"
+      when: cert_renew.rc != 0

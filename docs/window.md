@@ -289,7 +289,7 @@ counts the ones that need looking at.
 |---|---|---|
 | Summary | How many on hosts' own ports and watched by name, how many need looking at | `Certs` |
 | Table | Every certificate, the hosts' own (from their latest scans) and the watched names: where (host and port, or the name and port, "watched"), who it's for, issuer ("Self-signed"), expires (date and days left), status (can't be checked, expired, not trusted and why, days left under 30, valid, not checked yet). One that can't be checked first, then by days left | `Certs` |
-| Details | Status in full, who it's for, the issuer in full, when it expires; where it's from (the server's check, or the host's scan) and how long ago; **Stop watching** (admins) | `UnwatchCert` |
+| Details | Status in full, who it's for, the issuer in full, when it expires; where it's from (the server's check, or the host's scan) and how long ago; **Stop watching** (admins) on a watched name; **Renew…** (operators) on a host's, which opens the run form of `renew-certificates.yaml` for the host, Dry run included | `UnwatchCert`, `StartRun` |
 | Watch a name… (admins) | A name (or IP) and a port (443); a bad one is refused in the dialog. Once watched, it's checked straight away | `WatchCert`, `CheckCerts` |
 | Check now (operators) | Checks every watched name from the server (up to 10 s each) | `CheckCerts` |
 

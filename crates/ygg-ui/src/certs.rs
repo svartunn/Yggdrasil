@@ -15,6 +15,9 @@ use ygg_ipc::CertList;
 use crate::data::Cmd;
 use crate::{Page, PageView, SecurityTab, State, field, rows as cells, section, status_text, theme};
 
+/// Yggdrasil's playbook that renews a host's certificates: a host row's Renew….
+pub const RENEW_PLAYBOOK: &str = "renew-certificates.yaml";
+
 /// Where a certificate stands, worst first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -324,6 +327,22 @@ fn details(s: &State, k: &Kit, now: u64) -> El {
         _ => String::new(),
     };
     let mut about = section(k, "cert-from", "Where it's from").child(text(from).font(k.ty.ui).color(theme::muted()).wrap());
+    // A host's own: renew it there, with the client it has (operators).
+    let playbook = s.playbooks.iter().find(|p| p.builtin && p.path.file_name().is_some_and(|n| n == RENEW_PLAYBOOK));
+    if let (Some(ip), Some(p), true) = (r.ip, playbook, s.can_operate()) {
+        let (label, path) = (p.title.clone().unwrap_or_else(|| "Renew certificates".into()), p.path.clone());
+        about = about.child(
+            row().pt(6.0).child(
+                Button::new("Renew…")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| crate::playbooks::open_run_dialog(s, label.clone(), path.clone(), ip))
+                    .build(k)
+                    .help("Renew this host's certificates with the client it has, certbot or acme.sh (its form has Dry run, to test renewal first)")
+                    .key("cert-renew"),
+            ),
+        );
+    }
     if let (Some(w), true) = (&r.watched, s.can_admin()) {
         let w = w.clone();
         about = about.child(

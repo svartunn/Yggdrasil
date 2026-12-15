@@ -28,12 +28,14 @@ can't be changed or deleted ([The window](window.md#playbooks)).
 | `update-running-docker-containers.yaml` | Update Docker containers | Updates every running Compose project ([Docker updates](workflows/docker.md#docker-updates-scheduled)) | `-l` |
 | `health-hosts-fallback.yaml` | Host health check (fallback) | The service's health check through Ansible, stored like the service's own ([Health checks](workflows/health-checks.md)) | optional `-l` |
 | `turn-off-ssh-password-logins.yaml` | Turn off SSH password logins | Turns `PasswordAuthentication` (and keyboard-interactive) off in Yggdrasil's own sshd file, judged by `sshd -T` (a commented-out line sets nothing; OpenSSH's default is yes). Changes nothing when it would lock someone out: an account with a password and no SSH key (unless `keyless_accounts` is `anyway`), or logins that need a password as well. Checked with `sshd -t`, read back, undone if it doesn't take; a security scan follows. A dry run says what it would do, and whom it would lock out. The Security page's **Turn off…** on a password finding opens it | `-l`; optional `keyless_accounts` (`stop`, `anyway`) |
+| `renew-certificates.yaml` | Renew certificates | Renews the host's certificates with the client it has: certbot (`certbot renew`; `--force-renewal` for every one) and root's acme.sh (`--cron`; `--renew-all --force`). Names Caddy, Traefik and nginx-proxy-manager as renewing their own, never touching them. After a renewal, reloads nginx, Apache and HAProxy where they run, then a security scan of the host and a check of the watched names follow. A dry run is certbot's test renewal (`--dry-run`, nothing saved); acme.sh has none, so it's only listed. A host with neither says so. The Certificates tab's **Renew…** on a host's certificate opens it ([Certificates](workflows/certificates.md)) | `-l`; optional `renew_which` (`due`, `all`) |
 | `health-docker-containers.yaml` | Docker container health | Read-only: problem containers (unhealthy, crash-looping, errored, out of memory), self-restarts, newer images on the registry ([Docker health](workflows/docker.md#docker-health-read-only)). Hosts without Docker, or with it turned off, just say so | optional `-l`, `docker_health_check_images` |
 
 Roles: `ssh_access` (install a key and check it), `updates` (apt/dnf list and
 install; sudo only for non-root logins), `abom_scan` (ask Yggdrasil to scan this
 host), `docker_update` ([Docker updates](workflows/docker.md#docker-updates-scheduled)),
 `ssh_passwords` (turn SSH password logins off, with `files/ssh-passwords.sh`
+streamed in), `cert_renew` (renew certificates, with `files/cert-renew.sh`
 streamed in).
 
 **Waits that have limits** (nothing else does; a run can take as long as it takes):
@@ -43,5 +45,6 @@ streamed in).
 | Opening an SSH connection | 10 s | that host is unreachable |
 | apt/dpkg's lock (another apt running) | 60 s | that host fails |
 | A host coming back after a reboot | 15 min | that host fails, the rest carry on |
+| Renewing a host's certificates | 15 min | that host fails, the rest carry on |
 | ABOM scan of one host | 2 min | that host's scan has a problem |
 | Health check of one host | 5 s connect + 25 s probe | that host is unreachable / check failed |
