@@ -254,6 +254,11 @@ pub struct State {
     pub certs_checking: bool,
     /// The "Watch a name" dialog, while it's open.
     pub cert_watch: Option<certs::WatchForm>,
+    /// Your CA and what it issued; "Make a CA" while it's open; the
+    /// certificate was just copied.
+    pub ca: ygg_ipc::CaStatus,
+    pub ca_form: Option<certs::CaForm>,
+    pub ca_copied: bool,
     /// The security alerts list (the shield in the title bar) is open.
     pub security_alerts_open: bool,
 
@@ -739,6 +744,7 @@ impl State {
                 self.docker = snap.docker;
                 self.vulns = snap.vulns;
                 self.certs = snap.certs;
+                self.ca = snap.ca;
                 self.setup = snap.setup;
                 self.system_schedules = snap.system_schedules;
                 self.trends = snap.trends;
@@ -882,6 +888,17 @@ impl State {
                 self.send(Cmd::CheckCerts);
             }
             Msg::CertWatched(Err(e)) => match &mut self.cert_watch {
+                Some(f) => {
+                    f.saving = false;
+                    f.error = Some(e);
+                }
+                None => self.error = Some(e),
+            },
+            Msg::CaCreated(Ok(status)) => {
+                self.ca = status;
+                self.ca_form = None;
+            }
+            Msg::CaCreated(Err(e)) => match &mut self.ca_form {
                 Some(f) => {
                     f.saving = false;
                     f.error = Some(e);
@@ -1241,6 +1258,9 @@ fn new_state(target: Option<ygg_ipc::Target>, error: Option<String>) -> State {
         certs_table: TableState::new(),
         certs_checking: false,
         cert_watch: None,
+        ca: Default::default(),
+        ca_form: None,
+        ca_copied: false,
         security_alerts_open: false,
         docker: Vec::new(),
         docker_rows: Vec::new(),
@@ -1725,6 +1745,9 @@ fn fixture(s: &mut State) {
     };
     s.playbooks = vec![
         pb("/usr/share/yggdrasil/playbooks/check-for-updates.yaml", "Check for updates", true),
+        pb("/usr/share/yggdrasil/playbooks/renew-certificates.yaml", "Renew certificates", true),
+        pb("/usr/share/yggdrasil/playbooks/get-certificate-from-yggdrasil-ca.yaml", "Get a certificate from Yggdrasil's CA", true),
+        pb("/usr/share/yggdrasil/playbooks/trust-yggdrasil-ca.yaml", "Trust Yggdrasil's CA", true),
         pb("/var/lib/ratatoskr/playbooks/restart-plex-server.yaml", "Restart Plex server", false),
     ];
     // The built-in probes, then one of the user's.
@@ -1799,6 +1822,25 @@ fn fixture(s: &mut State) {
             ygg_ipc::HostCert { ip: "192.0.2.11".parse().unwrap(), scanned_at: now - 3 * 3600, cert: cert(443, "vps.example.com", "YE2", 52) },
             ygg_ipc::HostCert { ip: "192.0.2.10".parse().unwrap(), scanned_at: now - 3 * 3600, cert: self_signed(8006, "media.example.lan", 640) },
         ],
+    };
+    // Your CA, and two certificates it issued.
+    let issued = |names: &[&str], days: u64, by: Option<&str>| ygg_core::ca::Issued {
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+        serial: "3f1c9a0d5e7b2c4a8f6e1d0b9a7c5e3f".into(),
+        issued_at: now - days * 86_400,
+        not_after: now + (397 - days) * 86_400,
+        by: by.map(Into::into),
+    };
+    s.ca = ygg_ipc::CaStatus {
+        ca: Some(ygg_core::ca::Ca {
+            name: "Home Lab CA".into(),
+            domains: vec!["example.lan".into(), "home.arpa".into()],
+            created_at: now - 30 * 86_400,
+            not_after: now + 3620 * 86_400,
+            fingerprint: "8C:87:7F:B0:1D:73:65:78:5C:AA:78:ED:F5:B7:FE:8D:C2:77:FB:27:7F:54:4D:54:B0:15:B5:5D:CC:9B:5A:2B".into(),
+            pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
+        }),
+        issued: vec![issued(&["media.example.lan"], 20, None), issued(&["nas.example.lan", "*.nas.example.lan"], 2, Some("laptop"))],
     };
     fixture_extension(s, now);
     s.refilter();
@@ -2123,7 +2165,8 @@ fn scene_abom(s: &mut State) {
         }
     }
     // `YGG_SNAP_TAB=certs` shows the Certificates tab; `YGG_SNAP_ROW=<row id>`
-    // picks one (the first when not given), `YGG_SNAP_WATCH=<name>` opens Watch a name….
+    // picks one (the first when not given), `YGG_SNAP_WATCH=<name>` opens Watch a name…,
+    // `YGG_SNAP_DIALOG=ca` Make a CA….
     if std::env::var("YGG_SNAP_TAB").as_deref() == Ok("certs") {
         s.security_tab = SecurityTab::Certs;
         let want = std::env::var("YGG_SNAP_ROW").ok().or_else(|| s.cert_rows.first().map(|r| r.id.clone()));
@@ -2134,6 +2177,11 @@ fn scene_abom(s: &mut State) {
             let mut f = certs::WatchForm::new();
             f.name = TextEdit::new(name);
             s.cert_watch = Some(f);
+        }
+        // `YGG_SNAP_DIALOG=ca`: no CA yet, and Make a CA… open.
+        if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("ca") {
+            s.ca = Default::default();
+            s.ca_form = Some(certs::CaForm::new());
         }
     }
     // `YGG_SNAP_TAB=accepted` shows the Accepted tab.
@@ -4447,6 +4495,7 @@ mod tests {
             docker: vec![],
             vulns: vec![],
             certs: Default::default(),
+            ca: Default::default(),
             setup: Default::default(),
             system_schedules: vec![],
             trends: Default::default(),
@@ -4916,6 +4965,64 @@ mod tests {
             rt.frame(0.0);
             assert!(rt.find("cert-renew").is_none());
         }
+    }
+
+    #[test]
+    fn your_ca_by_role() {
+        use ygg_core::device::Role;
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            let (s, rx) = certs_state(role);
+            let mut rt = Runtime::new(s, view, (1320.0, 1000.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            let t = texts(&rt);
+            let what = format!("Home Lab CA, for example.lan, home.arpa and everything under them. Valid until {}.", ygg_core::abom::date(rt.state.ca.ca.as_ref().unwrap().not_after));
+            assert!(t.contains(&what), "{t:?}");
+            assert!(t.iter().any(|x| x.starts_with("8C:87:7F")), "its fingerprint, for everyone");
+            assert!(t.iter().any(|x| x.starts_with("nas.example.lan, *.nas.example.lan: until ") && x.ends_with(", asked by laptop")), "newest first: {t:?}");
+            assert!(rt.find("ca-copy").is_some(), "{role:?} copies its certificate");
+            let operate = role != Role::Viewer;
+            assert_eq!((rt.find("ca-get").is_some(), rt.find("ca-trust").is_some()), (operate, operate), "{role:?}");
+            assert!(rt.find("ca-make").is_none(), "made once");
+            if operate {
+                click(&mut rt, "ca-trust");
+                settle(&mut rt);
+                assert!(rt.state.run_dialog.as_ref().is_some_and(|d| d.path.ends_with("trust-yggdrasil-ca.yaml")));
+                assert_eq!(rt.state.form.limit.text, "", "the hosts are picked in the form");
+                drop(rx);
+            }
+        }
+        // None yet: admins make one; the rest are told who can.
+        for (role, make) in [(Role::Operator, false), (Role::Admin, true)] {
+            let (mut s, _rx) = certs_state(role);
+            s.ca = Default::default();
+            let mut rt = Runtime::new(s, view, (1320.0, 1000.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            assert_eq!(rt.find("ca-make").is_some(), make, "{role:?}");
+            assert_eq!(texts(&rt).iter().any(|t| t == "There's none yet: an admin can make one."), !make);
+        }
+    }
+
+    #[test]
+    fn making_a_ca_asks_for_its_name_and_domains() {
+        let (mut s, rx) = certs_state(ygg_core::device::Role::Admin);
+        s.ca = Default::default();
+        let mut rt = Runtime::new(s, view, (1320.0, 1000.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        click(&mut rt, "ca-make");
+        settle(&mut rt);
+        type_into(&mut rt, "ca-form-name", "Home Lab CA");
+        click(&mut rt, "ca-form-make");
+        assert!(texts(&rt).iter().any(|t| t.contains("at least one domain")), "{:?}", texts(&rt));
+        rt.update(|s, _| s.ca_form.as_mut().unwrap().domains = TextEdit::new("192.0.2.1"));
+        click(&mut rt, "ca-form-make");
+        assert!(rt.find("ca-form-error").is_some());
+        assert!(!rx.try_iter().any(|c| matches!(c, Cmd::CreateCa { .. })), "nothing sent");
+        rt.update(|s, _| s.ca_form.as_mut().unwrap().domains = TextEdit::new("Example.lan, home.arpa"));
+        click(&mut rt, "ca-form-make");
+        let sent = rx.try_iter().find_map(|c| if let Cmd::CreateCa { name, domains } = c { Some((name, domains)) } else { None });
+        assert_eq!(sent, Some(("Home Lab CA".to_owned(), vec!["example.lan".to_owned(), "home.arpa".to_owned()])));
+        rt.update(|s, _| s.apply(Msg::CaCreated(Err("there's a CA already".into()))));
+        assert_eq!(rt.state.ca_form.as_ref().and_then(|f| f.error.as_deref()), Some("there's a CA already"), "said in the dialog");
     }
 
     #[test]

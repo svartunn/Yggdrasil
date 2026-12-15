@@ -52,6 +52,8 @@ pub enum Cmd {
     UnwatchCert(ygg_core::cert::Watched),
     /// Check the watched names now (on its own thread: up to 10 s each).
     CheckCerts,
+    /// Make your CA, for these domains.
+    CreateCa { name: String, domains: Vec<String> },
     /// Runs whose log mentions this (lower-case) text.
     SearchRuns(String),
     /// Open a playbook in the editor.
@@ -139,6 +141,8 @@ pub enum Msg {
     CertWatched(Result<ygg_core::cert::Watched, String>),
     /// The watched names' check: every certificate, or why it didn't run.
     CertsChecked(Result<ygg_ipc::CertList, String>),
+    /// Your CA was made, or why not (shown in its dialog).
+    CaCreated(Result<ygg_ipc::CaStatus, String>),
     AbomLoaded(Option<Box<Abom>>),
     /// Why saving a schedule failed (shown in its form).
     ScheduleFailed(String),
@@ -189,6 +193,8 @@ pub struct Snapshot {
     pub vulns: Vec<ygg_core::vuln::HostVulns>,
     /// Every certificate: the watched names' and the hosts' own.
     pub certs: ygg_ipc::CertList,
+    /// Your CA and what it issued.
+    pub ca: ygg_ipc::CaStatus,
     pub setup: ygg_core::setup::SetupInfo,
     pub system_schedules: Vec<ygg_ipc::SystemScheduleView>,
     /// The environment's uptime and trends (the Overview).
@@ -430,6 +436,10 @@ fn handle(cmd: Cmd, target: &Target, out: &Out) {
             }
             refresh(target, out);
         }
+        Cmd::CreateCa { name, domains } => {
+            let result = Client::open(target).and_then(|mut c| c.create_ca(&name, &domains)).map_err(|e| e.to_string());
+            out.send(Msg::CaCreated(result));
+        }
         Cmd::CheckCerts => {
             let (target, out) = (target.clone(), out.clone());
             std::thread::spawn(move || {
@@ -632,6 +642,7 @@ pub fn fetch(target: &Target) -> Result<Snapshot, ygg_ipc::Error> {
         docker: c.docker()?,
         vulns: c.vulns()?,
         certs: c.certs()?,
+        ca: c.ca()?,
         setup: c.setup()?,
         system_schedules: c.system_schedules()?,
         trends: c.trends()?,

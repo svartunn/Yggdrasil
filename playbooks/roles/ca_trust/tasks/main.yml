@@ -1,0 +1,23 @@
+---
+# Adds Yggdrasil's CA (ca_trust_pem) to the host's trusted certificates, or in
+# a dry run (--check) says where it would, with files/ca-trust.sh streamed in
+# (nothing else is left on the host). Registers ca_trust, changed when it
+# added it.
+
+- name: Trust the CA (a dry run only says where)
+  ansible.builtin.command:
+    argv: [sh, -s, --, "{{ 'check' if ansible_check_mode else 'add' }}", "{{ ca_trust_pem }}"]
+    stdin: "{{ lookup('ansible.builtin.file', 'ca-trust.sh') }}"
+  register: ca_trust
+  check_mode: false  # in a dry run the script only reads
+  failed_when: false
+  changed_when: ca_trust.rc == 0 and ca_trust.stdout is match('Trusted:')
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ ca_trust.stdout | trim if ca_trust.rc == 0 else ca_trust.stderr | trim | split('\n') | last }}"
+
+- name: Stop where it couldn't
+  ansible.builtin.fail:
+    msg: "{{ ca_trust.stderr | trim | split('\n') | last }}"
+  when: ca_trust.rc != 0

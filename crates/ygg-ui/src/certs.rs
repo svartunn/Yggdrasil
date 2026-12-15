@@ -18,6 +18,14 @@ use crate::{Page, PageView, SecurityTab, State, field, rows as cells, section, s
 /// Yggdrasil's playbook that renews a host's certificates: a host row's Renew….
 pub const RENEW_PLAYBOOK: &str = "renew-certificates.yaml";
 
+/// Yggdrasil's playbooks for your CA: a host gets a certificate from it, or
+/// trusts it.
+pub const GET_CERT_PLAYBOOK: &str = "get-certificate-from-yggdrasil-ca.yaml";
+pub const TRUST_CA_PLAYBOOK: &str = "trust-yggdrasil-ca.yaml";
+
+/// How many of what it issued the section lists (newest first).
+const ISSUED_SHOWN: usize = 5;
+
 /// Where a certificate stands, worst first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -234,6 +242,7 @@ pub fn view(s: &State, k: &Kit) -> PageView {
     if !s.cert_rows.is_empty() {
         main = main.child(table(s, k, now));
     }
+    main = main.child(your_ca(s, k));
     let inspector = col()
         .key("cert-panel")
         .w_full()
@@ -242,6 +251,7 @@ pub fn view(s: &State, k: &Kit) -> PageView {
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(details(s, k, now)));
     let mut overlays = Vec::new();
     dialog(s, k, &mut overlays);
+    ca_dialog(s, k, &mut overlays);
     PageView { main, actions: Some(actions), inspector: Some(inspector), overlays }
 }
 
@@ -357,6 +367,206 @@ fn details(s: &State, k: &Kit, now: u64) -> El {
         );
     }
     panel.child(about)
+}
+
+/// One of Yggdrasil's own playbooks, by file name: its title and path.
+fn builtin(s: &State, file: &str, title: &str) -> Option<(String, std::path::PathBuf)> {
+    let p = s.playbooks.iter().find(|p| p.builtin && p.path.file_name().is_some_and(|n| n == file))?;
+    Some((p.title.clone().unwrap_or_else(|| title.to_owned()), p.path.clone()))
+}
+
+/// Your CA: making it (admins); its certificate and fingerprint, what it
+/// issued, and getting a certificate from it or trusting it on hosts (operators).
+fn your_ca(s: &State, k: &Kit) -> El {
+    let mut out = section(k, "your-ca", "Your CA");
+    let muted = |t: String| text(t).font(k.ty.ui).color(theme::muted()).wrap();
+    let Some(ca) = &s.ca.ca else {
+        out = out.child(muted(
+            "A certificate authority of your own signs certificates for your internal domains, which your hosts and devices can then trust. Its key stays on the server.".into(),
+        ));
+        if s.can_admin() {
+            out = out.child(
+                row().pt(4.0).child(
+                    Button::new("Make a CA…")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.ca_form = Some(CaForm::new()))
+                        .build(k)
+                        .key("ca-make"),
+                ),
+            );
+        } else {
+            out = out.child(muted("There's none yet: an admin can make one.".into()));
+        }
+        return out;
+    };
+    out = out
+        .child(
+            text(format!("{}, for {} and everything under them. Valid until {}.", ca.name, ca.domains.join(", "), date(ca.not_after)))
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .wrap()
+                .key("ca-what"),
+        )
+        .child(
+            col().w_full().gap(2.0).child(text("SHA-256 fingerprint, to compare before trusting it on a device").font(k.ty.text_xsmall).color(theme::muted())).child(
+                text(ca.fingerprint.clone())
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .selectable(true)
+                    .selection_color(k.selection())
+                    .wrap_anywhere()
+                    .key("ca-fingerprint"),
+            ),
+        );
+
+    let pem = ca.pem.clone();
+    let mut buttons = row().gap(8.0).pt(4.0).wrap().child(
+        Button::new(if s.ca_copied { "Copied" } else { "Copy its certificate" })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut State, tx| {
+                tx.copy(pem.clone());
+                s.ca_copied = true;
+            })
+            .build(k)
+            .key("ca-copy"),
+    );
+    if s.can_operate() {
+        for (file, title, label, key) in [
+            (GET_CERT_PLAYBOOK, "Get a certificate from Yggdrasil's CA", "Get a certificate…", "ca-get"),
+            (TRUST_CA_PLAYBOOK, "Trust Yggdrasil's CA", "Trust on hosts…", "ca-trust"),
+        ] {
+            if let Some((title, path)) = builtin(s, file, title) {
+                buttons = buttons.child(
+                    Button::new(label)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| crate::playbooks::open_run_dialog_on(s, title.clone(), path.clone(), ""))
+                        .build(k)
+                        .key(key),
+                );
+            }
+        }
+    }
+    out = out.child(buttons);
+
+    let issued = &s.ca.issued;
+    if issued.is_empty() {
+        return out.child(muted("It hasn't issued any certificates yet.".into()).key("ca-issued"));
+    }
+    let mut list = col().key("ca-issued").w_full().gap(2.0).pt(4.0).child(
+        text(format!("Issued {}", theme::count(issued.len(), "certificate", "certificates"))).font(k.ty.ui).color(theme::muted()),
+    );
+    for i in issued.iter().rev().take(ISSUED_SHOWN) {
+        let by = i.by.as_deref().map_or_else(String::new, |d| format!(", asked by {d}"));
+        list = list.child(text(format!("{}: until {}{by}", i.names.join(", "), date(i.not_after))).font(k.ty.text_small).color(k.c.text_base).wrap_anywhere());
+    }
+    if issued.len() > ISSUED_SHOWN {
+        list = list.child(text(format!("and {} more (yggdrasil ca lists them all).", issued.len() - ISSUED_SHOWN)).font(k.ty.text_small).color(theme::muted()));
+    }
+    out.child(list)
+}
+
+/// The "Make a CA" dialog's state.
+pub struct CaForm {
+    pub name: TextEdit,
+    pub domains: TextEdit,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl CaForm {
+    pub fn new() -> Self {
+        CaForm { name: TextEdit::new(""), domains: TextEdit::new(""), saving: false, error: None }
+    }
+}
+
+fn ca_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(f) = &s.ca_form else { return };
+    let label = |t: &str| text(t.to_owned()).font(k.ty.ui).color(theme::muted()).pt(4.0).a11y_hidden();
+    let mut body = col()
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(10.0)
+        .child(
+            text("Its key is made on the server and never leaves it. It signs only for the domains you name here, and everything under them, for 10 years. It's made once: the certificates it signs and the hosts that trust it depend on it.")
+                .font(k.ty.ui)
+                .color(theme::muted())
+                .wrap(),
+        )
+        .child(label("Name"))
+        .child(
+            TextInput::new(&f.name)
+                .label("Name")
+                .placeholder("What devices show for it: Home Lab CA")
+                .on_edit(|s: &mut State| match s.ca_form.as_mut() {
+                    Some(f) => &mut f.name,
+                    None => &mut s.spare_edit,
+                })
+                .on_submit(|s: &mut State, _| ca_submit(s))
+                .build(k)
+                .w_full()
+                .key("ca-form-name"),
+        )
+        .child(label("Domains"))
+        .child(
+            TextInput::new(&f.domains)
+                .label("Domains")
+                .placeholder("Separated by commas: example.lan, home.arpa")
+                .on_edit(|s: &mut State| match s.ca_form.as_mut() {
+                    Some(f) => &mut f.domains,
+                    None => &mut s.spare_edit,
+                })
+                .on_submit(|s: &mut State, _| ca_submit(s))
+                .build(k)
+                .w_full()
+                .key("ca-form-domains"),
+        );
+    if let Some(e) = &f.error {
+        body = body.child(text(e.clone()).font(k.ty.ui).color(theme::color(theme::EMBER)).wrap().key("ca-form-error"));
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .pt(4.0)
+            .justify_end()
+            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.ca_form = None).build(k).key("ca-form-cancel"))
+            .child(
+                Button::new(if f.saving { "Making…" } else { "Make the CA" })
+                    .variant(if f.saving { ButtonVariant::Loading } else { ButtonVariant::Contrast })
+                    .disabled(f.saving)
+                    .on_press(ca_submit)
+                    .build(k)
+                    .key("ca-form-make"),
+            ),
+    );
+    Dialog::new("ca-form", "Make a CA")
+        .open(true)
+        .fit()
+        .width(480.0)
+        .on_close(|s: &mut State| s.ca_form = None)
+        .child(body)
+        .build(k, layer);
+}
+
+fn ca_submit(s: &mut State) {
+    let Some(f) = s.ca_form.as_mut() else { return };
+    if f.saving {
+        return;
+    }
+    let domains: Vec<String> = f.domains.text.split([',', ' ', '\n']).map(str::trim).filter(|d| !d.is_empty()).map(str::to_owned).collect();
+    let checked = ygg_core::ca::check_name(&f.name.text).and_then(|name| ygg_core::ca::check_domains(&domains).map(|d| (name, d)));
+    match checked {
+        Err(e) => f.error = Some(e),
+        Ok((name, domains)) => {
+            f.saving = true;
+            f.error = None;
+            s.send(Cmd::CreateCa { name, domains });
+        }
+    }
 }
 
 /// The "Watch a name" dialog's state.

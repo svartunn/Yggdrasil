@@ -440,6 +440,39 @@ choose to go ahead. Otherwise it turns password logins off in a file of its own
 (delete it and reload sshd to undo), checks sshd takes it, and scans the host
 again.
 
+### Certificates
+
+The **Certificates** tab lists every certificate Yggdrasil knows of, soonest to
+expire first: the ones your hosts serve on their own ports (from their latest
+scans), and names you ask the server to watch, such as a public site behind a
+reverse proxy. A watched name is checked from the server every day, after the
+vulnerability check, as a visitor would: who it's for, who issued it, when it
+expires, and whether it's trusted and matches its name. One that has expired,
+isn't trusted, has under 30 days left or can't be reached is a security alert.
+
+| Task | In the window | On the command line |
+|---|---|---|
+| See every certificate | **Security**, Certificates tab | `yggdrasil certs` |
+| Watch a name (admins) | **Watch a name…** | `yggdrasil certs watch plex.example.com` |
+| Check the watched names now | **Check now** | `yggdrasil certs check` |
+| Renew a host's certificates | Select it: **Renew…** | `yggdrasil run renew-certificates -l 192.0.2.10` |
+| Make your own CA (admins, once) | **Make a CA…** | `yggdrasil ca create --name "Home Lab CA" --domain example.lan` |
+| Give a host a certificate from it | **Get a certificate…** | `yggdrasil run get-certificate-from-yggdrasil-ca -l 192.0.2.10 -e cert_names=nas.example.lan -e cert_dir=/etc/ssl/yggdrasil` |
+| Make hosts trust it | **Trust on hosts…** | `yggdrasil run trust-yggdrasil-ca -l lan` |
+
+**Renew…** uses the client the host already has (certbot or acme.sh) and renews
+only what's due unless you choose every certificate; try it with **Dry run**
+first. Caddy, Traefik and nginx-proxy-manager renew their own and are left
+alone.
+
+**Your own CA** signs certificates for the internal domains you name when you
+make it, and nothing else. Its key never leaves the server, and a host's key
+never leaves the host: only a certificate request travels. Before trusting it
+on a device, compare the fingerprint the tab shows with the one the device
+shows (**Copy its certificate** to take it there).
+
+![The Certificates tab: every certificate by days left, with your CA below.](images/certificates.png)
+
 ## Docker
 
 **Docker** shows each host's containers and Compose projects, with newer images

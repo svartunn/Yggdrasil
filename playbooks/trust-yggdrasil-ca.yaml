@@ -1,0 +1,48 @@
+---
+# Makes hosts trust Yggdrasil's own CA (yggdrasil ca): adds its certificate to
+# the system's trusted certificates, so the host accepts the certificates it
+# signed. Changes the host's trust store; a dry run (--check) says where it
+# would add it instead.
+#
+#   yggdrasil run trust-yggdrasil-ca -l 192.0.2.10 --check
+#   yggdrasil run trust-yggdrasil-ca -l lan
+#
+# Fedora and RHEL: /etc/pki/ca-trust/source/anchors/yggdrasil-ca.crt, then
+# update-ca-trust; Debian and Ubuntu: /usr/local/share/ca-certificates/
+# yggdrasil-ca.crt, then update-ca-certificates. Afterwards openssl must
+# verify the CA from the system's store, or the host fails. A host with
+# neither tool says so and doesn't fail. To stop trusting it, delete that file
+# and run the same tool. Programs with their own store (Firefox, Java) aren't
+# covered.
+
+- name: Trust Yggdrasil's CA
+  hosts: all
+  gather_facts: false
+  # Root logins don't need sudo (and a bare container may not have it).
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    _cli: "{{ lookup('ansible.builtin.env', 'YGG_CLI') | default('yggdrasil', true) }}"
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the host(s) with -l, e.g. -l 192.0.2.50"
+        quiet: true
+      run_once: true
+
+    - name: Get the CA's certificate from Yggdrasil
+      ansible.builtin.command:
+        argv: ["{{ _cli }}", ca, cert]
+      register: ca_cert
+      delegate_to: localhost
+      connection: local
+      become: false
+      run_once: true
+      changed_when: false
+      check_mode: false
+
+  roles:
+    - role: ca_trust
+      vars:
+        ca_trust_pem: "{{ ca_cert.stdout }}"

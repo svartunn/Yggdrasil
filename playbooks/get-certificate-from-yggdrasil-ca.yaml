@@ -1,0 +1,202 @@
+---
+# Gets a host a certificate from Yggdrasil's own CA (yggdrasil ca): makes a key
+# on the host (or uses the one there), sends Yggdrasil only a certificate
+# request for the names given, and installs what the CA signs beside the key.
+# Changes files in the folder given, and reloads a service if asked; a dry
+# run (--check) says what it would do instead.
+#
+#   yggdrasil run get-certificate-from-yggdrasil-ca -l 192.0.2.10 --check \
+#     -e cert_names=nas.example.lan -e cert_dir=/etc/ssl/yggdrasil
+#   yggdrasil run get-certificate-from-yggdrasil-ca -l 192.0.2.10 \
+#     -e 'cert_names="nas.example.lan, *.nas.example.lan"' -e cert_dir=/etc/ssl/yggdrasil -e cert_reload=nginx
+#
+# The files are <first name>.key (0600, or 0640 for cert_key_group) and
+# <first name>.crt (the certificate, then the CA's), "*." written as
+# "wildcard.". The key never leaves the host; run it again for a new
+# certificate with the same key (they last 397 days). Every name must be
+# within the CA's domains, or the CA refuses it. One host at a time: the
+# names are its own.
+
+- name: Get a certificate from Yggdrasil's CA
+  hosts: all
+  gather_facts: false
+  # Root logins don't need sudo (and a bare container may not have it).
+  become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    cert_names: ""
+    cert_dir: ""
+    cert_reload: ""
+    cert_key_group: ""
+    _cli: "{{ lookup('ansible.builtin.env', 'YGG_CLI') | default('yggdrasil', true) }}"
+    _names: >-
+      {{ ((cert_names | regex_replace('[,\s]+', ' ') | trim).split(' ') if cert_names is string else cert_names)
+         | map('lower') | select | unique | list }}
+    _base: "{{ _names[0] | regex_replace('^\\*\\.', 'wildcard.') }}"
+    _key: "{{ cert_dir | regex_replace('/+$', '') }}/{{ _base }}.key"
+    _crt: "{{ cert_dir | regex_replace('/+$', '') }}/{{ _base }}.crt"
+    yggdrasil_form:
+      fields:
+        - name: cert_names
+          label: Names
+          required: true
+          help: >-
+            The names it's for, separated by commas: nas.example.lan, *.nas.example.lan. Each must be
+            within the CA's domains (yggdrasil ca lists them).
+        - name: cert_dir
+          label: Folder on the host
+          required: true
+          help: >-
+            Where the key and certificate go, a full path, made if it isn't there:
+            /etc/ssl/yggdrasil, for example. Point your service at the two files.
+        - name: cert_reload
+          label: Reload afterwards
+          help: A systemd service to reload once it's installed, so it serves the new certificate (nginx, haproxy).
+      vars_help:
+        - { name: cert_key_group, help: "A group that may read the key (0640), for a service that runs as its own user (none: root only)." }
+
+  pre_tasks:
+    - name: Refuse to run without an explicit host limit
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        fail_msg: "Pick the host with -l, e.g. -l 192.0.2.50"
+        quiet: true
+      run_once: true
+
+    - name: One host at a time
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | length == 1
+        fail_msg: "Pick one host: the certificate's names and key are its own."
+        quiet: true
+      run_once: true
+
+    - name: Check what was given
+      ansible.builtin.assert:
+        that:
+          - _names | length > 0
+          - _names | select('match', '^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$') | list | length == _names | length
+          - cert_dir is match('^/[^\n]*$') and '/../' not in cert_dir ~ '/'
+          - cert_reload == '' or cert_reload is match('^[A-Za-z0-9@._-]+$')
+          - cert_key_group == '' or cert_key_group is match('^[a-z_][a-z0-9_-]*$')
+        fail_msg: >-
+          Give the names (DNS names like nas.example.lan, separated by commas), the folder on the host
+          as a full path, and, if it's to be reloaded, a service's name.
+        quiet: true
+
+  tasks:
+    - name: Look for a key there
+      ansible.builtin.stat:
+        path: "{{ _key }}"
+      register: key_there
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          Dry run: would {{ 'use the key at' if key_there.stat.exists else 'make a key at' }} {{ _key }},
+          ask Yggdrasil's CA to sign a request for {{ _names | join(', ') }}, and install the certificate at
+          {{ _crt }}{{ ', then reload ' ~ cert_reload if cert_reload else '' }}.
+      when: ansible_check_mode
+
+    - name: Stop here in a dry run
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    - name: Look for the folder
+      ansible.builtin.stat:
+        path: "{{ cert_dir }}"
+      register: dir_there
+
+    - name: Make the folder
+      ansible.builtin.file:
+        path: "{{ cert_dir }}"
+        state: directory
+        mode: "0755"
+      when: not dir_there.stat.exists
+
+    - name: Make a key (it never leaves the host)
+      ansible.builtin.command:
+        argv: [sh, -c, 'umask 077 && exec openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"', sh, "{{ _key }}"]
+        creates: "{{ _key }}"
+      register: key_made
+
+    - name: Let the group read the key
+      ansible.builtin.file:
+        path: "{{ _key }}"
+        group: "{{ cert_key_group }}"
+        mode: "0640"
+      when: cert_key_group != ''
+
+    - name: Make the certificate request
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -new
+          - -key
+          - "{{ _key }}"
+          - -subj
+          - "/CN={{ _names[0] }}"
+          - -addext
+          - "subjectAltName={{ _names | map('regex_replace', '^', 'DNS:') | join(',') }}"
+      register: csr
+      changed_when: false
+
+    - name: Have Yggdrasil's CA sign it
+      ansible.builtin.command:
+        argv: ["{{ _cli }}", ca, sign, --chain]
+        stdin: "{{ csr.stdout }}"
+      register: signed
+      delegate_to: localhost
+      connection: local
+      become: false
+      changed_when: false
+      failed_when: false
+
+    - name: Take back a key made for a request the CA refused
+      ansible.builtin.file:
+        path: "{{ _key }}"
+        state: absent
+      when: signed.rc != 0 and key_made is changed
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "Yggdrasil's CA didn't sign it: {{ signed.stderr | trim | split('\n') | last | regex_replace('^Error: ', '') }}"
+      when: signed.rc != 0
+
+    - name: Stop where it couldn't
+      ansible.builtin.fail:
+        msg: "Yggdrasil's CA didn't sign it: {{ signed.stderr | trim | split('\n') | last | regex_replace('^Error: ', '') }}"
+      when: signed.rc != 0
+
+    - name: Install the certificate, then the CA's
+      ansible.builtin.copy:
+        content: "{{ signed.stdout }}\n"
+        dest: "{{ _crt }}"
+        mode: "0644"
+      register: installed
+
+    - name: Reload the service
+      ansible.builtin.systemd_service:
+        name: "{{ cert_reload }}"
+        state: reloaded
+      register: reloaded
+      when: cert_reload != '' and installed is changed
+
+    - name: Read its expiry
+      ansible.builtin.command:
+        argv: [openssl, x509, -in, "{{ _crt }}", -noout, -enddate]
+      register: enddate
+      changed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          Installed a certificate for {{ _names | join(', ') }}, valid until
+          {{ (enddate.stdout.split('=', 1)[1] | regex_replace('\s+', ' ') | to_datetime('%b %d %H:%M:%S %Y GMT')).strftime('%-d %b %Y') }}:
+          {{ _crt }}, the CA's after it. Its key: {{ _key }}{{ ', made here' if key_made is changed else '' }}; it never left the host.
+          {{ 'Reloaded ' ~ cert_reload ~ '.' if reloaded is changed else ('Reload the service that uses it, so it serves the new one.' if cert_reload == '' else '') }}
+
+  post_tasks:
+    - name: Scan it again, so the Security page shows what it serves
+      ansible.builtin.include_role:
+        name: abom_scan
+      when: reloaded is changed

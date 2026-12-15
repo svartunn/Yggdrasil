@@ -804,4 +804,138 @@ printf 'plex.example.com %s\nwiki.example.com %s\n' "$(date -u -d '+10 days' '+%
         assert!(report.starts_with("Renewed 2: "), "{report}");
         assert!(ran.iter().any(|t| t == "abom_scan : Scan with ABOM") && ran.iter().any(|t| t == "Check the watched names again"), "{ran:?}");
     }
+
+    /// Runs a playbook here (-c local) with `env`, the CLI it calls being `cli`:
+    /// whether it passed, each task's message (by task name, last wins), and
+    /// the tasks that ran.
+    fn play(playbook: &str, args: &[&str], cli: &Path, env: &[(&str, String)]) -> (bool, std::collections::HashMap<String, String>, Vec<String>) {
+        let playbooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        let mut cmd = std::process::Command::new("ansible-playbook");
+        cmd.arg(playbooks.join(playbook))
+            .args(["-i", "localhost,", "-c", "local", "--limit=localhost"])
+            .args(args)
+            .current_dir(&playbooks)
+            .env("ANSIBLE_STDOUT_CALLBACK", "ansible.posix.jsonl")
+            .env("ANSIBLE_LOCALHOST_WARNING", "0")
+            .env("ANSIBLE_RETRY_FILES_ENABLED", "0")
+            .env("ANSIBLE_PYTHON_INTERPRETER", "auto_silent")
+            .env("YGG_CLI", cli);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("ansible-playbook runs");
+        let (mut said, mut ran) = (std::collections::HashMap::new(), Vec::new());
+        for event in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+            let (Some(task), result) = (event["task"]["name"].as_str(), &event["hosts"]["localhost"]) else { continue };
+            if !result.is_object() || result["skipped"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            if let Some(msg) = result["msg"].as_str() {
+                said.insert(task.to_owned(), msg.to_owned());
+            }
+            ran.push(task.to_owned());
+        }
+        (out.status.success(), said, ran)
+    }
+
+    /// A CA made by the service's own code, and a stand-in for the CLI that
+    /// signs with it as `yggdrasil ca sign --chain` does, keeping what it was
+    /// sent; a name under example.com is refused.
+    async fn ca_and_cli(dir: &Path) -> PathBuf {
+        let ca = dir.join("ca");
+        crate::ca::create(&ca, "Home Lab CA", &["example.lan".into()]).await.unwrap();
+        let cli = dir.join("ygg");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+case "$1 $2" in
+"ca cert") cat '{ca}/ca.crt' ;;
+"ca sign")
+  cat > '{dir}/sent.csr'
+  sans=$(openssl req -in '{dir}/sent.csr' -noout -text | grep -A1 'Subject Alternative Name' | tail -n 1 | tr -d ' ')
+  case $sans in *example.com*) echo "Error: x.example.com isn't within this CA's domains (example.lan)" >&2; exit 1 ;; esac
+  printf 'subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\n' "$sans" > '{dir}/ext'
+  openssl x509 -req -in '{dir}/sent.csr' -CA '{ca}/ca.crt' -CAkey '{ca}/ca.key' -set_serial 7 -days 397 -extfile '{dir}/ext' 2>/dev/null || exit 1
+  cat '{ca}/ca.crt' ;;
+"abom scan") ;;
+*) exit 2 ;;
+esac
+"#
+            .replace("{ca}", &ca.display().to_string())
+            .replace("{dir}", &dir.display().to_string()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        cli
+    }
+
+    #[tokio::test]
+    async fn getting_a_certificate_from_the_ca_keeps_the_key_on_the_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = ca_and_cli(tmp.path()).await;
+        let certs = tmp.path().join("certs");
+        let dir = format!("cert_dir={}", certs.display());
+        let names = r#"cert_names="NAS.example.lan, *.nas.example.lan""#;
+
+        let (ok, said, _) = play("get-certificate-from-yggdrasil-ca.yaml", &["--check", "-e", names, "-e", &dir], &cli, &[]);
+        assert!(ok, "{said:?}");
+        assert!(said["Report"].starts_with(&format!("Dry run: would make a key at {}/nas.example.lan.key, ask Yggdrasil's CA to sign a request for nas.example.lan, *.nas.example.lan", certs.display())), "{said:?}");
+        assert!(!certs.exists(), "a dry run makes nothing");
+
+        let (ok, said, _) = play("get-certificate-from-yggdrasil-ca.yaml", &["-e", names, "-e", &dir], &cli, &[]);
+        assert!(ok, "{said:?}");
+        assert!(said["Report"].starts_with("Installed a certificate for nas.example.lan, *.nas.example.lan, valid until "), "{said:?}");
+        let (key, crt) = (certs.join("nas.example.lan.key"), certs.join("nas.example.lan.crt"));
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&key).unwrap().permissions()) & 0o777, 0o600);
+        let sent = std::fs::read_to_string(tmp.path().join("sent.csr")).unwrap();
+        assert!(sent.starts_with("-----BEGIN CERTIFICATE REQUEST-----") && !sent.contains("PRIVATE KEY"), "only the request was sent");
+        let ca = tmp.path().join("ca/ca.crt");
+        let verify = std::process::Command::new("openssl").arg("verify").arg("-CAfile").arg(&ca).arg(&crt).output().unwrap();
+        assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
+        assert_eq!(std::fs::read_to_string(&crt).unwrap().matches("BEGIN CERTIFICATE").count(), 2, "the certificate, then the CA's");
+
+        // Again: the same key, a new certificate.
+        let before = std::fs::read(&key).unwrap();
+        let (ok, said, _) = play("get-certificate-from-yggdrasil-ca.yaml", &["-e", names, "-e", &dir], &cli, &[]);
+        assert!(ok && !said["Report"].contains("made here"), "{said:?}");
+        assert_eq!(std::fs::read(&key).unwrap(), before);
+
+        // Refused: said plainly, and the key made for it taken back.
+        let (ok, said, _) = play("get-certificate-from-yggdrasil-ca.yaml", &["-e", "cert_names=x.example.com", "-e", &dir], &cli, &[]);
+        assert!(!ok);
+        assert_eq!(said["Report"], "Yggdrasil's CA didn't sign it: x.example.com isn't within this CA's domains (example.lan)");
+        assert!(!certs.join("x.example.com.key").exists());
+
+        // What isn't a name, or a folder that isn't a full path: refused before anything happens.
+        let (ok, _, ran) = play("get-certificate-from-yggdrasil-ca.yaml", &["-e", "cert_names=a;b", "-e", "cert_dir=relative"], &cli, &[]);
+        assert!(!ok && !ran.iter().any(|t| t.starts_with("Make")), "{ran:?}");
+    }
+
+    #[tokio::test]
+    async fn trusting_the_ca_adds_it_where_the_system_looks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = ca_and_cli(tmp.path()).await;
+        let anchors = tmp.path().join("anchors");
+        let env = |verify: &str| vec![("CA_TRUST_DIR", anchors.display().to_string()), ("CA_TRUST_VERIFY", verify.to_owned())];
+        let file = anchors.join("yggdrasil-ca.crt");
+
+        let (ok, said, _) = play("trust-yggdrasil-ca.yaml", &["--check"], &cli, &env("true"));
+        assert!(ok);
+        assert_eq!(said["ca_trust : Report"], format!("Dry run: would add the CA to {} and run true.", file.display()));
+        assert!(!file.exists());
+
+        // Added, then openssl must trust it: here, from the file itself.
+        let (ok, said, _) = play("trust-yggdrasil-ca.yaml", &[], &cli, &env(r#"openssl verify -CAfile "$1""#));
+        assert!(ok, "{said:?}");
+        assert!(said["ca_trust : Report"].starts_with("Trusted: added the CA to"), "{said:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), std::fs::read_to_string(tmp.path().join("ca/ca.crt")).unwrap());
+        let (_, said, _) = play("trust-yggdrasil-ca.yaml", &[], &cli, &env("true"));
+        assert_eq!(said["ca_trust : Report"], format!("Trusted already: {}.", file.display()));
+
+        // Not trusted afterwards: it fails, saying so.
+        std::fs::remove_file(&file).unwrap();
+        let (ok, said, _) = play("trust-yggdrasil-ca.yaml", &[], &cli, &env("false"));
+        assert!(!ok);
+        assert!(said["ca_trust : Report"].ends_with("but openssl doesn't trust it yet: it gave no reason"), "{said:?}");
+    }
 }

@@ -94,6 +94,32 @@ yggdrasil ca cert > ca.crt       # its certificate, to trust on devices
 Its files are in the CA folder (`YGG_CA`, `/var/lib/ratatoskr/ca` on a packaged
 server; [data](../data.md)).
 
+**On hosts,** two playbooks ([playbooks](../playbooks.md)), run by operators:
+
+- `get-certificate-from-yggdrasil-ca.yaml` gets one host a certificate: it makes
+  a key in the folder you give (or uses the one there), sends Yggdrasil only a
+  certificate request for the names you give, has the CA sign it through the
+  server's own command line, and installs it beside the key:
+  `<first name>.key` and `<first name>.crt` (the certificate, then the CA's,
+  as servers send them; `*.` is written `wildcard.`). It can reload a service
+  afterwards. Run it again before the 397 days are up for a new certificate
+  with the same key.
+- `trust-yggdrasil-ca.yaml` makes hosts trust the CA: `yggdrasil-ca.crt` in
+  `/etc/pki/ca-trust/source/anchors` with `update-ca-trust` (Fedora, RHEL), or
+  in `/usr/local/share/ca-certificates` with `update-ca-certificates` (Debian,
+  Ubuntu), then openssl must verify it from the system's store. Programs with
+  stores of their own (Firefox, Java) aren't covered.
+
+```sh
+yggdrasil run get-certificate-from-yggdrasil-ca -l 192.0.2.10 \
+  -e 'cert_names="nas.example.lan, *.nas.example.lan"' -e cert_dir=/etc/ssl/yggdrasil -e cert_reload=nginx
+yggdrasil run trust-yggdrasil-ca -l lan
+```
+
+In the window, the Certificates tab's **Your CA** section has both (**Get a
+certificate…**, **Trust on hosts…**), **Copy its certificate** and the
+fingerprint, and **Make a CA…** for admins.
+
 ## Renewing
 
 `renew-certificates.yaml` ([playbooks](../playbooks.md)) renews a host's
@@ -136,4 +162,5 @@ Code: `ygg-core/src/cert.rs` (a watched name, a check and what it says),
 `ygg-service/src/certs.rs` (the list, the checks), `yggdrasil` (`certs`),
 `ygg-ui/src/certs.rs` (the tab), `playbooks/renew-certificates.yaml` and
 `playbooks/roles/cert_renew/files/cert-renew.sh` (renewing), `ygg-core/src/ca.rs`
-and `ygg-service/src/ca.rs` (your CA).
+and `ygg-service/src/ca.rs` (your CA), `playbooks/get-certificate-from-yggdrasil-ca.yaml`
+and `playbooks/trust-yggdrasil-ca.yaml` (your CA on hosts).

@@ -1035,8 +1035,13 @@ pub struct RunDialog {
 
 /// Opens a playbook's run form in a dialog, with its limit set to one host.
 pub fn open_run_dialog(s: &mut State, label: String, path: std::path::PathBuf, ip: std::net::IpAddr) {
+    open_run_dialog_on(s, label, path, &ip.to_string());
+}
+
+/// The same, limited to `limit` (empty: the hosts are picked in the form).
+pub fn open_run_dialog_on(s: &mut State, label: String, path: std::path::PathBuf, limit: &str) {
     let asks = s.playbooks.iter().find(|p| p.path == path).is_some_and(|p| p.asks_password);
-    s.form = RunForm { limit: TextEdit::new(ip.to_string()), ask_pass: asks, ..RunForm::default() };
+    s.form = RunForm { limit: TextEdit::new(limit), ask_pass: asks, ..RunForm::default() };
     s.run_dialog = Some(RunDialog { label, path, opened: crate::opening() });
 }
 

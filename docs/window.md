@@ -292,6 +292,7 @@ counts the ones that need looking at.
 | Details | Status in full, who it's for, the issuer in full, when it expires; where it's from (the server's check, or the host's scan) and how long ago; **Stop watching** (admins) on a watched name; **Renew…** (operators) on a host's, which opens the run form of `renew-certificates.yaml` for the host, Dry run included | `UnwatchCert`, `StartRun` |
 | Watch a name… (admins) | A name (or IP) and a port (443); a bad one is refused in the dialog. Once watched, it's checked straight away | `WatchCert`, `CheckCerts` |
 | Check now (operators) | Checks every watched name from the server (up to 10 s each) | `CheckCerts` |
+| Your CA | None yet: what it's for, and **Make a CA…** (admins: a name and its domains, checked in the dialog). Made: its name, domains and expiry, its SHA-256 fingerprint (selectable), **Copy its certificate**, and for operators **Get a certificate…** and **Trust on hosts…**, which open the run forms of `get-certificate-from-yggdrasil-ca.yaml` and `trust-yggdrasil-ca.yaml` (the hosts picked in the form); what it issued, newest first (the latest 5) | `Ca`, `CreateCa`, `StartRun` |
 
 **Accepted tab** ([Accepted risks](workflows/accepted-risks.md))
 
