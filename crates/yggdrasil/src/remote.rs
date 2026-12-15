@@ -102,13 +102,17 @@ pub fn servers(cmd: Option<crate::ServersCmd>) -> Result<()> {
             if name == ygg_ipc::LOCAL {
                 bail!("`local` always means this computer; pick another name");
             }
+            if let Some(key) = server.identity.as_ref().filter(|k| !k.is_file()) {
+                bail!("there's no key file {}: give this device's private key (ssh-keygen -t ed25519 makes one)", key.display());
+            }
+            let replaced = saved.servers.iter().any(|s| s.name == name);
             saved.servers.retain(|s| s.name != name);
             saved.servers.push(server);
             if default || saved.servers.len() == 1 {
                 saved.default = Some(name.clone());
             }
             saved.save().map_err(anyhow::Error::msg)?;
-            crate::out!("Saved {name}{}.", if saved.default.as_deref() == Some(&name) { " as the default" } else { "" });
+            crate::out!("{} {name}{}.", if replaced { "Replaced" } else { "Saved" }, if saved.default.as_deref() == Some(&name) { " as the default" } else { "" });
             crate::out!("Check it: yggdrasil servers test {name}");
         }
         Some(ServersCmd::Remove { name }) => {

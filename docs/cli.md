@@ -21,8 +21,8 @@ asked for. Outside a terminal nothing is asked.
 
 | Command | Request(s) |
 |---|---|
-| `yggdrasil init` | none (writes the master key) |
-| `yggdrasil secret set\|get\|list\|rm` | none (encrypted files) |
+| `yggdrasil init` | none (writes the master key, on the server: `sudo yggdrasil-admin init`) |
+| `yggdrasil secret set\|get\|list\|rm` | none (encrypted files on the server: `sudo yggdrasil-admin secret …`; from a device it says so instead) |
 | `yggdrasil status` | `Ping`, `AppStatus` |
 | `yggdrasil inventory add\|import\|export\|list\|name\|rm\|ansible` | `AddHost`, `ImportSeed`, `ExportSeed`, `Hosts`+`Health`, `SetName`, `RemoveHost`, `AnsibleList`/`AnsibleHost` |
 | `yggdrasil health [check [ip] \| show <ip>]` | `Health`, `HealthCheck` |
@@ -32,6 +32,7 @@ asked for. Outside a terminal nothing is asked.
 | `yggdrasil adhoc <pattern> -m <module> [-a …]` | `StartRun` (ad-hoc), `FollowRun` |
 | `yggdrasil runs [show\|log\|cancel\|retry <id>]` | `Runs`, `FollowRun`, `CancelRun`; `retry`: `Run`, then `StartRun` with the same settings on the hosts that failed or were unreachable |
 | `yggdrasil playbook list \| dirs [add\|rm]` | `Playbooks`, `PlaybookDirs`, `SetPlaybookDirs` |
+| `yggdrasil probes hosts <name> [hosts and groups…] [--every 15m] [--off]` | `SetProbeSchedule`: where and how often one of your probes (or an extension's) runs, replacing what was set; no hosts: it doesn't run (admins) |
 | `yggdrasil probes add <name> [file]` / `update <name> [file]` / `remove <name>` | `CreateProbe`, `SaveProbe`, `DeleteProbe`: from the file or standard input, saved only if it passes the check |
 | `yggdrasil probes [list \| show <name> \| check <name> \| history <name> <value>]` | `Probes`, `Probe`, `CheckProbe`, `ProbeHistory`: every probe; one's details, where it runs, its latest readings and its script; a round of one now; or one of its numbers over the last `--days` (7) |
 | `yggdrasil certs [list \| check \| watch <name[:port]> \| unwatch <name[:port]>]` | `Certs`; `CheckCerts` (operators); `WatchCert`, `UnwatchCert` (admins) ([Certificates](workflows/certificates.md)) |

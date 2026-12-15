@@ -835,18 +835,14 @@ pub(crate) async fn listed_playbooks(state: &Arc<State>) -> Result<Vec<ygg_ipc::
 /// Replaces a host's details. The IP is the identity, so it must already exist;
 /// changing an IP is a new host. Variables set elsewhere (e.g. the seed file)
 /// are kept unless the update brings its own.
+/// Saves a changed host, whole: its variables are the ones sent, so taking
+/// off the last one (forwarded ports, "runs on") takes it off.
 fn update_host(store: &Store, mut host: Host) -> Result<()> {
     let Some(existing) = store.host(host.ip)? else {
         bail!("no host {}; a new IP is added as a new host", host.ip);
     };
     for g in &host.groups {
         validate_group_name(g).map_err(anyhow::Error::msg)?;
-    }
-    if host.vars.is_empty() {
-        host.vars = existing.vars.clone();
-        // Except monitoring: no `monitor` means monitored, so an update that
-        // turned it back on (leaving no variables at all) is taken at its word.
-        host.vars.remove(ygg_core::MONITOR);
     }
     // Turned back on: its checks count from now (the earlier ones are kept).
     host.note_monitoring(existing.monitored(), ygg_core::health::now_unix());
@@ -2500,20 +2496,28 @@ while True:
     }
 
     #[test]
-    fn update_keeps_ip_and_vars() {
+    fn an_update_saves_the_host_as_sent() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(&tmp.path().join("db.redb")).unwrap();
         let mut h = Host::new("198.51.100.60".parse().unwrap());
-        h.vars.insert("http_port".into(), serde_json::json!(8080));
+        ygg_core::vuln::Exposure::Ports(vec![443]).apply(&mut h);
         store.put_host(&h).unwrap();
 
-        let mut changed = Host::new(h.ip);
+        let mut changed = h.clone();
         changed.name = Some("nas.example.com".into());
         changed.groups.insert("storage".into());
         update_host(&store, changed).unwrap();
         let saved = store.host(h.ip).unwrap().unwrap();
         assert_eq!(saved.name.as_deref(), Some("nas.example.com"));
-        assert_eq!(saved.vars["http_port"], 8080, "existing variables are kept");
+        assert!(saved.vars.contains_key("exposed_ports"), "its variables, as sent");
+
+        // Back to internal: the forwarded ports, its only variable, go too.
+        let mut internal = saved.clone();
+        ygg_core::vuln::Exposure::Internal.apply(&mut internal);
+        update_host(&store, internal).unwrap();
+        let saved = store.host(h.ip).unwrap().unwrap();
+        assert!(saved.vars.is_empty(), "{:?}", saved.vars);
+        assert_eq!(ygg_core::vuln::Exposure::of(&saved), ygg_core::vuln::Exposure::Internal);
 
         assert!(update_host(&store, Host::new("10.9.9.9".parse().unwrap())).is_err(), "unknown IPs aren't created");
         let mut bad = Host::new(h.ip);

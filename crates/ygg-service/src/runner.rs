@@ -201,7 +201,8 @@ pub async fn start_as(state: &Arc<State>, mut req: StartRun, schedule: Option<u6
         live.publish(RunEvent::Output { line: format!("Targeting by name: {}", names.join("; ")) });
     }
     state.runner.live.lock().unwrap().insert(id, live.clone());
-    tokio::spawn(drive(state.clone(), live, child, record, Parser::new(redact)));
+    let parser = Parser::new(redact).adhoc(matches!(record.kind, RunKind::AdHoc { .. }));
+    tokio::spawn(drive(state.clone(), live, child, record, parser));
     Ok(id)
 }
 

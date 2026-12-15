@@ -168,8 +168,25 @@ pub fn execute(client: &mut Client, mut start: StartRun, printer: &Printer) -> R
             "Run #{id} started. Ctrl-C stops watching; the run keeps going \
              (stop it with `yggdrasil runs cancel {id}`)."
         );
-        let record = client.follow_run(id, |ev| printer.event(ev))?;
+        // Hosts whose sudo wanted a password the run wasn't given.
+        let mut need_sudo: Vec<String> = Vec::new();
+        let record = client.follow_run(id, |ev| {
+            if let RunEvent::HostResult { host, outcome: Outcome::Failed, msg: Some(m), .. } = ev
+                && m.contains("Missing sudo password")
+                && !need_sudo.contains(host)
+            {
+                need_sudo.push(host.clone());
+            }
+            printer.event(ev)
+        })?;
         printer.recap(&record);
+        if !need_sudo.is_empty() && !record.used_become_password {
+            let names: Vec<String> = need_sudo.iter().map(|h| printer.host(h)).collect();
+            say!(
+                "\nsudo asked for a password on {}: run it again with -K to be asked for it (never stored).",
+                names.join(", ")
+            );
+        }
 
         let bad_keys = record.host_key_problem_hosts();
         if !bad_keys.is_empty() {
@@ -219,6 +236,7 @@ pub fn list(runs: &[RunRecord]) {
         return;
     }
     let now = now_unix();
+    let width = runs.iter().map(|r| r.kind.label().chars().count()).max().unwrap_or(0);
     for r in runs {
         let took = r.finished_at.unwrap_or(now).saturating_sub(r.started_at);
         let (mut failed, mut unreachable) = (0, 0);
@@ -226,7 +244,7 @@ pub fn list(runs: &[RunRecord]) {
             failed += u32::from(h.failed > 0);
             unreachable += u32::from(h.unreachable > 0);
         }
-        let mut notes = vec![format!("{} hosts", r.hosts.len())];
+        let mut notes = vec![crate::count(r.hosts.len(), "host", "hosts")];
         if failed > 0 {
             notes.push(format!("{failed} failed"));
         }
@@ -247,7 +265,7 @@ pub fn list(runs: &[RunRecord]) {
             notes.push(format!("retry of #{of}"));
         }
         say!(
-            "#{:<4} {:<10} {:>4} ago  {:>4}  {:<28}  {}",
+            "#{:<4} {:<10} {:>4} ago  {:>4}  {:<width$}  {}",
             r.id,
             r.status.label(),
             short_duration(now.saturating_sub(r.started_at)),
@@ -279,7 +297,9 @@ pub fn retry(client: &mut Client, id: RunId) -> Result<()> {
         bail!(match rec.status {
             RunStatus::Running => format!("run #{id} is still running"),
             RunStatus::Succeeded => format!("run #{id} succeeded: nothing to retry"),
-            RunStatus::Cancelled => format!("run #{id} was cancelled: start it again with yggdrasil run"),
+            RunStatus::Cancelled => {
+                format!("run #{id} was cancelled: start it again with yggdrasil {}", if matches!(rec.kind, RunKind::AdHoc { .. }) { "adhoc" } else { "run" })
+            }
             _ if !matches!(rec.kind, RunKind::Playbook { .. } | RunKind::AdHoc { .. }) => {
                 format!("run #{id} is {}: only playbook and command runs can be retried", rec.kind.label())
             }

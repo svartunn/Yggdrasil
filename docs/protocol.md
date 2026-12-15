@@ -51,7 +51,7 @@ the socket directly and may send anything.
 |---|---|---|
 | `Ping` | Version, protocol, build ID | CLI `status` |
 | `Hosts`, `Host` | Read the inventory | everything |
-| `AddHost`, `UpdateHost`, `SetName`, `RemoveHost` | Change the inventory (`RemoveHost` also deletes its health and ABOM/Docker data) | Hosts page, CLI `inventory` |
+| `AddHost`, `UpdateHost`, `SetName`, `RemoveHost` | Change the inventory. `UpdateHost` saves the host as sent, its variables included, so taking off the last one (forwarded ports, "runs on") takes it off; `RemoveHost` also deletes its health and ABOM/Docker data | Hosts page, CLI `inventory` |
 | `ImportSeed` | Import a seed YAML (adds/updates, never deletes) | CLI `inventory import` |
 | `ExportSeed` | The whole inventory as seed YAML (a string in `Json`) | CLI `inventory export` |
 | `AnsibleList`, `AnsibleHost` | The inventory as Ansible JSON | `yggdrasil-inventory`, CLI `inventory ansible` |

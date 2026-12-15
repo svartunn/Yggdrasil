@@ -368,7 +368,7 @@ pub async fn check(state: &Arc<State>, id: &str) -> Result<Vec<Reading>> {
     if targets.is_empty() {
         match &info.extension {
             Some(extension) => bail!("{} has no hosts yet: pick them in Settings on the {extension} page", info.name),
-            None => bail!("{} has no hosts yet: pick them on the Schedules page", info.name),
+            None => bail!("{} has no hosts yet: pick them on the Schedules page, or with yggdrasil probes hosts {} <hosts>", info.name, info.id),
         }
     }
     round(state, probe, targets).await

@@ -24,7 +24,7 @@ const MAX_NAME_LEN: usize = 128;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{path}: {source}")]
+    #[error("{path}")]
     Io { path: PathBuf, source: io::Error },
     #[error("{path} has mode {mode:o}; expected {expected:o} or stricter (fix: chmod {expected:o} {path})")]
     LoosePermissions { path: PathBuf, mode: u32, expected: u32 },
@@ -34,7 +34,7 @@ pub enum Error {
     NotADirectory(PathBuf),
     #[error("master key {0} already exists; refusing to overwrite it")]
     KeyExists(PathBuf),
-    #[error("master key {0} does not exist; run `yggdrasil init` first")]
+    #[error("there's no master key yet ({0}): make it with `yggdrasil init` (on a server from the packages, `sudo yggdrasil-admin init`)")]
     KeyMissing(PathBuf),
     #[error("master key {0} is not a valid age identity")]
     BadKey(PathBuf),
@@ -159,6 +159,10 @@ impl std::fmt::Debug for Vault {
 
 impl Vault {
     pub fn open(paths: &Paths) -> Result<Self> {
+        // No master key folder yet: no master key, said as such.
+        if !paths.treeroot.exists() {
+            return Err(Error::KeyMissing(paths.heartwood()));
+        }
         check_private_dir(&paths.treeroot)?;
         check_private_dir(&paths.saplings)?;
 

@@ -23,11 +23,19 @@ pub struct Parser {
     task: String,
     /// Strings that must never appear in events (prompted passwords).
     redact: Vec<String>,
+    /// An ad-hoc run: what a module returned is its output (facts, a ping).
+    adhoc: bool,
 }
 
 impl Parser {
     pub fn new(redact: Vec<String>) -> Self {
-        Self { task: String::new(), redact: redact.into_iter().filter(|s| !s.is_empty()).collect() }
+        Self { task: String::new(), redact: redact.into_iter().filter(|s| !s.is_empty()).collect(), adhoc: false }
+    }
+
+    /// For an ad-hoc run: a module's result is shown when it printed nothing.
+    pub fn adhoc(mut self, adhoc: bool) -> Self {
+        self.adhoc = adhoc;
+        self
     }
 
     /// Replaces any redacted string with `********`.
@@ -140,7 +148,9 @@ impl Parser {
         }
     }
 
-    /// stdout/stderr of command-style modules; failures prefer stderr.
+    /// stdout/stderr of command-style modules; failures prefer stderr. A
+    /// failed command that printed nothing gives its exit code; in an ad-hoc
+    /// run, another module gives what it returned.
     fn output(&self, r: &Value, outcome: Outcome) -> Option<String> {
         let get = |k: &str| r[k].as_str().filter(|s| !s.trim().is_empty());
         let picked = if outcome == Outcome::Failed {
@@ -148,7 +158,32 @@ impl Parser {
         } else {
             get("stdout").or_else(|| get("stderr"))
         };
-        picked.map(|s| self.text(s))
+        if let Some(s) = picked {
+            return Some(self.text(s));
+        }
+        match (outcome, r["rc"].as_i64()) {
+            (Outcome::Failed, Some(rc)) if rc != 0 => Some(format!("exit code {rc}")),
+            (Outcome::Ok | Outcome::Changed, _) if self.adhoc => self.returned(r),
+            _ => None,
+        }
+    }
+
+    /// What a module returned, without Ansible's own bookkeeping, as JSON.
+    fn returned(&self, r: &Value) -> Option<String> {
+        const ANSIBLES: [&str; 10] = ["invocation", "changed", "failed", "action", "msg", "warnings", "deprecations", "stdout_lines", "stderr_lines", "rc"];
+        let mut shown: serde_json::Map<String, Value> =
+            r.as_object()?.iter().filter(|(k, _)| !k.starts_with('_') && !ANSIBLES.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        // Which Python Ansible found is its own note, not the module's answer.
+        if let Some(Value::Object(facts)) = shown.get_mut("ansible_facts") {
+            facts.remove("discovered_interpreter_python");
+            if facts.is_empty() {
+                shown.remove("ansible_facts");
+            }
+        }
+        if shown.is_empty() {
+            return None;
+        }
+        Some(self.text(&serde_json::to_string_pretty(&Value::Object(shown)).ok()?))
     }
 }
 
@@ -205,6 +240,19 @@ mod tests {
         assert_eq!(*outcome, Outcome::Failed);
         assert_eq!(msg.as_deref(), Some("non-zero return code"));
         assert_eq!(output.as_deref(), Some("oops ********"), "passwords are redacted");
+
+        // A command that failed silently: its exit code.
+        let silent = events(&mut p, r#"{"_event":"v2_runner_on_failed","task":{"name":"x"},"hosts":{"h":{"msg":"non-zero return code","stdout":"","stderr":"","rc":3}}}"#);
+        let RunEvent::HostResult { output, .. } = &silent[0] else { panic!() };
+        assert_eq!(output.as_deref(), Some("exit code 3"));
+
+        // What a module returned: shown in an ad-hoc run, not in a playbook's.
+        let facts = r#"{"_event":"v2_runner_on_ok","task":{"name":"setup"},"hosts":{"h":{"ansible_facts":{"ansible_distribution":"Fedora"},"changed":false,"invocation":{"module_args":{}},"_ansible_no_log":false}}}"#;
+        let RunEvent::HostResult { output, .. } = &events(&mut p, facts)[0] else { panic!() };
+        assert_eq!(*output, None, "a playbook's log stays small");
+        let mut adhoc = Parser::new(vec![]).adhoc(true);
+        let RunEvent::HostResult { output, .. } = &events(&mut adhoc, facts)[0] else { panic!() };
+        assert_eq!(output.as_deref(), Some("{\n  \"ansible_facts\": {\n    \"ansible_distribution\": \"Fedora\"\n  }\n}"));
 
         let Parsed::Stats(stats) = p.stdout_line(
             r#"{"_event":"v2_playbook_on_stats","stats":{"h":{"changed":2,"failures":0,"ignored":1,"ok":3,"rescued":0,"skipped":1,"unreachable":0}}}"#,

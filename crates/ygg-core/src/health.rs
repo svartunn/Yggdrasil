@@ -363,6 +363,12 @@ impl HostHealth {
             let (status, msg) = classify_ssh_error(&r.stderr);
             return fail(h, status, msg);
         }
+        // Nothing it can read (a login shell that printed nothing, a report
+        // without the probe's output): not a healthy host.
+        if !r.stdout.contains("@@") {
+            let why = r.stderr.lines().rev().find(|l| !l.trim().is_empty()).map_or("it printed nothing".to_owned(), |l| l.trim().to_owned());
+            return fail(h, Status::Error, format!("the health check's output couldn't be read: {why}"));
+        }
         // Through a terminal (Ansible's raw) lines end in \r\n.
         parse_probe(&r.stdout.replace("\r\n", "\n"), &mut h);
         let full: Vec<String> = h
@@ -600,6 +606,8 @@ MemTotal:       2000 kB\nMemAvailable:    1000 kB\n@@\n2\n@@\nnone\n@@\nroot\n";
         assert_eq!(HostHealth::from_probe(ip, 9, None, &denied).status, Status::AuthFailed);
         let timed_out = ProbeReport { error: Some("ssh timed out".into()), ..Default::default() };
         assert_eq!(HostHealth::from_probe(ip, 9, None, &timed_out).status, Status::Error);
+        let empty = HostHealth::from_probe(ip, 9, None, &ProbeReport { rc: Some(0), ..Default::default() });
+        assert_eq!((empty.status, empty.detail.as_deref()), (Status::Error, Some("the health check's output couldn't be read: it printed nothing")), "nothing to read isn't healthy");
     }
 
     #[test]

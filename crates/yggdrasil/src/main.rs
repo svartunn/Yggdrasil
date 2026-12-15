@@ -124,8 +124,8 @@ enum Command {
         after_help = "Examples:\n  \
             yggdrasil health                         latest results\n  \
             yggdrasil health check                   check every host now\n  \
-            yggdrasil health check 192.0.2.10    check one host now\n  \
-            yggdrasil health show 192.0.2.50      everything about one host, every filesystem\n\n\
+            yggdrasil health check 192.0.2.10        check one host now\n  \
+            yggdrasil health show 192.0.2.50         everything about one host, every filesystem\n\n\
             Mounts under /mnt are listed by `health show` but left out of the summary \
             and never mark a host degraded."
     )]
@@ -283,8 +283,8 @@ enum Command {
             Ones with no fix released yet are listed with --all but don't count, unless they score 10.0. \
             Alerts: every Critical with a fix; a High with a fix in an exposed service at once, others \
             after 7 days. Set exposure with `yggdrasil inventory exposure`.\n\n\
-            Checked once a day (YGG_VULN_INTERVAL), after an ABOM scan that changed a host's packages, \
-            and with `yggdrasil vulns check`.",
+            Checked by the built-in Vulnerability check (daily at 05:00 unless changed: `yggdrasil schedules`), \
+            after an ABOM scan that changed a host's packages, and with `yggdrasil vulns check`.",
         after_help = "Examples:\n  \
             yggdrasil vulns                        what counts, by host\n  \
             yggdrasil vulns --all                  with the ones that have no fix yet\n  \
@@ -438,6 +438,7 @@ pub(crate) enum ServersCmd {
         name: String,
         /// Its service account: ratatoskr@ygg.example.lan
         destination: String,
+        /// Its SSH port, when it isn't 22
         #[arg(long)]
         port: Option<u16>,
         /// This device's private key (absolute path); ssh's agent and defaults otherwise
@@ -448,11 +449,20 @@ pub(crate) enum ServersCmd {
         default: bool,
     },
     /// Forget a server
-    Remove { name: String },
+    Remove {
+        /// Its name, as `yggdrasil servers` lists it
+        name: String,
+    },
     /// Use this server unless another is named (`local`: this computer's service)
-    Default { name: String },
+    Default {
+        /// Its name, as `yggdrasil servers` lists it, or `local`
+        name: String,
+    },
     /// Connect and say which device and role you are there
-    Test { name: String },
+    Test {
+        /// Its name, as `yggdrasil servers` lists it
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -493,9 +503,17 @@ pub(crate) enum DevicesCmd {
         key_file: Option<PathBuf>,
     },
     /// Change a device's role
-    Role { name: String, role: String },
+    Role {
+        /// Its name, as `yggdrasil devices` lists it
+        name: String,
+        /// viewer, operator or admin
+        role: String,
+    },
     /// Stop allowing a device
-    Remove { name: String },
+    Remove {
+        /// Its name, as `yggdrasil devices` lists it
+        name: String,
+    },
 }
 
 /// Where an acceptance applies, as `accept add` and `accept remove` take it.
@@ -580,6 +598,7 @@ enum VulnsCmd {
     },
     /// One vulnerability (CVE or advisory id) on every host it's on
     Show {
+        /// Its id, as `yggdrasil vulns` lists it: CVE-2026-1234, FEDORA-2026-0abc12de34
         id: String,
     },
 }
@@ -687,6 +706,24 @@ enum ProbesCmd {
         name: String,
         /// The script, header and all; standard input when left out
         file: Option<PathBuf>,
+    },
+    /// Where and how often one of your probes runs (admins): its hosts and groups, replacing what was set
+    #[command(after_help = "Examples:\n  \
+        yggdrasil probes hosts disk-temp nas lan              on nas and every host in lan, as its header suggests\n  \
+        yggdrasil probes hosts disk-temp nas --every 1h       every hour\n  \
+        yggdrasil probes hosts disk-temp nas --off            only when checked (yggdrasil probes check disk-temp)\n  \
+        yggdrasil probes hosts disk-temp                      on no hosts: it stops running")]
+    Hosts {
+        /// Its name in the list
+        name: String,
+        /// Hosts (names, short names, IPs) and groups it runs on; none: it doesn't run
+        hosts: Vec<String>,
+        /// How often: 1m to 24h (5m, 1h); as its header suggests when left out
+        #[arg(long)]
+        every: Option<String>,
+        /// Don't run it on its own; `probes check` still does
+        #[arg(long)]
+        off: bool,
     },
     /// Delete one of your probes (kept hidden beside the others), with where it ran, its readings and its history
     Remove {
@@ -963,6 +1000,7 @@ enum InventoryCmd {
     /// Show the SSH host keys a host offers, or trust one you've compared with the host's own
     #[command(name = "hostkey")]
     HostKey {
+        /// Host IP
         ip: IpAddr,
         /// The fingerprint to trust (SHA256:…), once it matches what the host itself shows
         #[arg(long)]
@@ -1016,6 +1054,13 @@ macro_rules! out {
 }
 pub(crate) use out;
 
+/// "1 host", "3 hosts".
+pub(crate) fn count(n: impl std::fmt::Display, one: &str, many: &str) -> String {
+    let n = n.to_string();
+    let word = if n == "1" { one } else { many };
+    format!("{n} {word}")
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -1054,9 +1099,22 @@ fn run() -> Result<()> {
     };
     // Callbacks from the server's own playbooks always go to the service here.
     let local = || -> Result<Client> { Ok(Client::connect(&paths.socket)?) };
+    // Secrets and their master key are files on the server, used there and
+    // never sent anywhere: from a device, say where to run it.
+    let on_the_server = |run_there: &str| -> Result<()> {
+        let target = ygg_ipc::Servers::load().map_err(anyhow::Error::msg)?.target(server.as_deref(), Some(paths.socket.clone())).map_err(anyhow::Error::msg)?;
+        if let ygg_ipc::Target::Ssh(_) = target {
+            bail!(
+                "secrets and their master key are kept on the server, {}, and never leave it: sign in to it and run `sudo yggdrasil-admin {run_there}`",
+                target.describe()
+            );
+        }
+        Ok(())
+    };
 
     match cli.command {
         Command::Init => {
+            on_the_server("init")?;
             let public = ygg_secrets::init(&paths)?;
             out!("Master key created: {}", paths.heartwood().display());
             out!("Public key: {public}");
@@ -1073,7 +1131,15 @@ fn run() -> Result<()> {
         }
         Command::Status => print_status(&connect()?.app_status()?)?,
         Command::Setup { user, key, groups, networks, show, clear } => setup(&mut connect()?, user, key, groups, networks, show, clear)?,
-        Command::Secret(cmd) => secret(&paths, cmd)?,
+        Command::Secret(cmd) => {
+            on_the_server(&match &cmd {
+                SecretCmd::Set { name, .. } => format!("secret set {name}"),
+                SecretCmd::Get { name, .. } => format!("secret get {name} --reveal"),
+                SecretCmd::List => "secret list".into(),
+                SecretCmd::Rm { name } => format!("secret rm {name}"),
+            })?;
+            secret(&paths, cmd)?
+        }
         Command::Inventory(cmd) => inventory(&mut connect()?, cmd)?,
         Command::Health { cmd: Some(HealthCmd::Probe) } => out!("{}", ygg_core::health::PROBE),
         Command::Health { cmd: Some(HealthCmd::Report { ip }) } => {
@@ -1247,7 +1313,7 @@ fn run() -> Result<()> {
                                 c.port,
                                 c.name(),
                                 ygg_core::abom::date(c.not_after),
-                                if left < 0 { "expired".into() } else { format!("{left} days") },
+                                if left < 0 { "expired".into() } else { count(left, "day", "days") },
                                 if c.self_signed() { "self-signed".into() } else { format!("issued by {}", ygg_core::abom::common_name(&c.issuer)) },
                             );
                         }
@@ -1350,6 +1416,9 @@ fn run() -> Result<()> {
             let label = |ip: IpAddr| if ip == ygg_core::appbom::APP_IP { "Yggdrasil (this app)".to_owned() } else { hosts.iter().find(|h| h.ip == ip).map_or_else(|| ip.to_string(), ToString::to_string) };
             let list = match &cmd {
                 Some(VulnsCmd::Check { ips }) => {
+                    if let Some(ip) = ips.iter().find(|ip| !hosts.iter().any(|h| h.ip == **ip)) {
+                        bail!("no host {ip} (`yggdrasil inventory list` shows them)");
+                    }
                     let which = if ips.is_empty() { "every host".to_owned() } else { ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ") };
                     eprintln!("Scanning and checking {which}…");
                     client.vuln_check(ips)?
@@ -1454,7 +1523,9 @@ fn run() -> Result<()> {
                 }
                 None => {
                     out!("Built in");
-                    for v in client.system_schedules()? {
+                    let system = client.system_schedules()?;
+                    let cron_width = system.iter().map(|v| v.timing.cron.len() + 2).max().unwrap_or(0);
+                    for v in system {
                         let when = if v.timing.enabled {
                             ygg_core::schedule::describe(&v.timing.cron).unwrap_or_else(|_| v.timing.cron.clone())
                         } else {
@@ -1463,10 +1534,10 @@ fn run() -> Result<()> {
                         let next = v.next_fire.map(|t| format!("next {}", ygg_core::schedule::local_time(t))).unwrap_or_default();
                         let last = v.last_ran.map(|t| format!("last {} ago", short_duration(now_unix().saturating_sub(t)))).unwrap_or_else(|| "never run".into());
                         out!(
-                            "  {:<22} {:<32} [{}]  {}  {}{}",
+                            "  {:<22} {:<32} {:<cron_width$}  {}  {}{}",
                             v.job.label(),
                             when,
-                            v.timing.cron,
+                            format!("[{}]", v.timing.cron),
                             next,
                             last,
                             if v.running { "  (running)" } else { "" }
@@ -1576,7 +1647,11 @@ fn accept(client: &mut Client, cmd: Option<AcceptCmd>) -> Result<()> {
                     Some(e) => format!("for {} more", short_duration(e - now)),
                 };
                 let exposed = if a.internet_facing { ", internet-facing hosts too" } else { "" };
-                out!("{}  {}  ({})", label(&a.scope), a.what, a.key);
+                if a.what == a.key {
+                    out!("{}  {}", label(&a.scope), a.key);
+                } else {
+                    out!("{}  {}  ({})", label(&a.scope), a.what, a.key);
+                }
                 out!("    accepted {} ago, {until}{exposed}{}", short_duration(now.saturating_sub(a.accepted_at)), a.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default());
             }
         }
@@ -1640,7 +1715,7 @@ fn accept(client: &mut Client, cmd: Option<AcceptCmd>) -> Result<()> {
             // What it is, in words: from what's alerting, else the key itself (accepted ahead of time).
             let what = open.iter().find(|(k, _, _)| *k == key).map_or_else(|| key.clone(), |(_, w, _)| w.clone());
             client.accept(ygg_ipc::Accept { scope: scope.clone(), key, what: what.clone(), reason, days, internet_facing })?;
-            out!("Accepted {}: {what}, {}.", on(&scope), days.map_or("until revoked".into(), |d| format!("for {d} days")));
+            out!("Accepted {}: {what}, {}.", on(&scope), days.map_or("until revoked".into(), |d| format!("for {}", count(d, "day", "days"))));
             if !matches!(scope, Scope::Host(_)) && !internet_facing {
                 let left_out = hosts.iter().filter(|h| h.groups.contains(ygg_core::vuln::INTERNET_FACING) && (matches!(&scope, Scope::All) || matches!(&scope, Scope::Group(g) if h.groups.contains(g)))).count();
                 if left_out > 0 {
@@ -1794,9 +1869,22 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
                 out!("Can't run: {problem}");
             }
             if p.source != ygg_ipc::ProbeSource::BuiltIn {
+                let hosts = client.hosts()?;
                 let mut on: Vec<String> = p.schedule.groups.iter().map(|g| format!("group {g}")).collect();
-                on.extend(p.schedule.hosts.iter().map(ToString::to_string));
-                out!("{}", if on.is_empty() { "No hosts yet (pick them on the Schedules page), so it doesn't run.".to_owned() } else { format!("Runs on: {}.", on.join(", ")) });
+                on.extend(p.schedule.hosts.iter().map(|ip| hosts.iter().find(|h| h.ip == *ip).map_or_else(|| ip.to_string(), ToString::to_string)));
+                let how = match (p.schedule.off, p.schedule.every_secs) {
+                    (true, _) => ", only when checked (off)".to_owned(),
+                    (false, Some(every)) => format!(", every {}", ygg_core::health::short_duration(every)),
+                    (false, None) => String::new(),
+                };
+                out!(
+                    "{}",
+                    if on.is_empty() {
+                        format!("No hosts yet (the Schedules page, or yggdrasil probes hosts {} <hosts>), so it doesn't run.", p.id)
+                    } else {
+                        format!("Runs on: {}{how}.", on.join(", "))
+                    }
+                );
             }
             print_readings(&probe.readings)?;
             out!("");
@@ -1805,6 +1893,36 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
         ProbesCmd::Check { name } => {
             let readings = client.check_probe(name)?;
             print_readings(&readings)?;
+        }
+        ProbesCmd::Hosts { name, hosts: wanted, every, off } => {
+            let hosts = client.hosts()?;
+            let mut schedule = ygg_core::probe::ProbeSchedule { off, ..Default::default() };
+            for w in &wanted {
+                if hosts.iter().any(|h| h.groups.contains(w)) {
+                    schedule.groups.insert(w.clone());
+                } else {
+                    let h = ygg_core::find_host(&hosts, w).with_context(|| format!("no host or group called {w} (`yggdrasil inventory list` shows them)"))?;
+                    schedule.hosts.insert(h.ip);
+                }
+            }
+            if let Some(every) = &every {
+                let secs = ygg_core::probe::parse_duration(every)
+                    .filter(|s| ygg_core::probe::EVERY_RANGE.contains(s))
+                    .with_context(|| format!("`{every}` isn't how often a probe can run: 1m to 24h, like 5m or 1h"))?;
+                schedule.every_secs = Some(secs);
+            }
+            client.set_probe_schedule(name.clone(), schedule)?;
+            let Some(probe) = client.probe(name.clone())? else { return Ok(()) };
+            let s = &probe.info.schedule;
+            let mut on: Vec<String> = s.groups.iter().map(|g| format!("group {g}")).collect();
+            on.extend(s.hosts.iter().map(|ip| hosts.iter().find(|h| h.ip == *ip).map_or_else(|| ip.to_string(), ToString::to_string)));
+            if on.is_empty() {
+                out!("{name} runs on no hosts now, so it doesn't run.");
+            } else {
+                let every = s.every_secs.or(probe.info.every_secs).map(ygg_core::health::short_duration).unwrap_or_default();
+                let how = if s.off { "only when checked (yggdrasil probes check)".to_owned() } else { format!("every {every}") };
+                out!("{name} runs on {}, {how}.", on.join(", "));
+            }
         }
         ProbesCmd::Add { name, file } => save_probe(client, name, file, true)?,
         ProbesCmd::Update { name, file } => save_probe(client, name, file, false)?,
@@ -1816,7 +1934,7 @@ fn probes(client: &mut Client, cmd: ProbesCmd) -> Result<()> {
             let since = ygg_core::health::now_unix().saturating_sub(days.saturating_mul(86_400));
             let points = client.probe_history(name.clone(), value.clone(), since)?;
             if points.is_empty() {
-                out!("No {value} from {name} in the last {days} days.");
+                out!("No {value} from {name} in the last {}.", count(days, "day", "days"));
             }
             for p in &points {
                 out!("{}  {:<15}  {}", ygg_core::schedule::local_time(p.at), p.ip, p.value);
@@ -1855,7 +1973,7 @@ fn certs(client: &mut Client, cmd: CertsCmd) -> Result<()> {
         match &w.check {
             None => rows.push((None, place, String::new(), String::new(), "not checked yet".into())),
             Some(c) => {
-                let status = c.problem(now).unwrap_or_else(|| "fine".into());
+                let status = c.problem(now).unwrap_or_else(|| "valid".into());
                 match &c.cert {
                     Some(cert) => rows.push((Some(left(cert)), place, cert.name().to_owned(), ygg_core::abom::common_name(&cert.issuer).to_owned(), status)),
                     None => rows.push((None, place, String::new(), String::new(), status)),
@@ -1869,9 +1987,9 @@ fn certs(client: &mut Client, cmd: CertsCmd) -> Result<()> {
         let status = if days < 0 {
             "has expired".to_owned()
         } else if (days as u64) < ygg_core::abom::CERT_WARN_DAYS {
-            format!("expires in {days} days")
+            format!("expires in {}", count(days, "day", "days"))
         } else {
-            "fine".to_owned()
+            "valid".to_owned()
         };
         rows.push((Some(days), place, h.cert.name().to_owned(), ygg_core::abom::common_name(&h.cert.issuer).to_owned(), status));
     }
@@ -1892,7 +2010,7 @@ fn certs(client: &mut Client, cmd: CertsCmd) -> Result<()> {
         let days = match days {
             None => "—".to_owned(),
             Some(d) if *d < 0 => "expired".to_owned(),
-            Some(d) => format!("{d} days"),
+            Some(d) => count(d, "day", "days"),
         };
         out!("{days:>9}  {place:<w1$}  {for_:<w2$}  {issuer:<w3$}  {status}");
     }
@@ -2151,8 +2269,12 @@ fn print_status(st: &ygg_ipc::AppStatus) -> Result<()> {
     out!("  file       {}  ({})", db.path.display(), human_kb(db.size_bytes / 1024));
     out!("  schema     v{}", db.schema_version);
     out!(
-        "  holds      {} hosts, {} groups, {} health records, {} runs, {} log events",
-        db.hosts, db.groups, db.health_records, db.runs, db.run_events
+        "  holds      {}, {}, {}, {}, {}",
+        count(db.hosts, "host", "hosts"),
+        count(db.groups, "group", "groups"),
+        count(db.health_records, "health record", "health records"),
+        count(db.runs, "run", "runs"),
+        count(db.run_events, "log event", "log events")
     );
     out!("  secrets    {}", st.secrets);
     let a = &st.ansible;
@@ -2209,10 +2331,19 @@ fn secret(paths: &Paths, cmd: SecretCmd) -> Result<()> {
                 bail!("add --reveal to print `{name}` to the terminal");
             }
             let value = vault.get(&name)?;
-            std::io::stdout().write_all(value.expose_secret())?;
+            let mut stdout = std::io::stdout();
+            stdout.write_all(value.expose_secret())?;
+            // Piped, it's the value exactly; at a terminal, the prompt goes on a line of its own.
+            if stdout.is_terminal() {
+                stdout.write_all(b"\n")?;
+            }
         }
         SecretCmd::List => {
-            for name in vault.list()? {
+            let names = vault.list()?;
+            if names.is_empty() && std::io::stdout().is_terminal() {
+                out!("No secrets yet. Store one: yggdrasil secret set <name>");
+            }
+            for name in names {
                 out!("{name}");
             }
         }
@@ -2259,7 +2390,7 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
                 Some(u) => u,
                 None if defaults && d.login_user.is_some() => d.login_user.clone().unwrap_or_default(),
                 None => {
-                    let known: Vec<String> = ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, n)| format!("{u} ({n} hosts)")).collect();
+                    let known: Vec<String> = ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, n)| format!("{u} ({})", count(n, "host", "hosts"))).collect();
                     let mut options: Vec<String> = d.login_user.iter().cloned().collect();
                     options.extend(ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, _)| u).filter(|u| Some(u) != d.login_user.as_ref()));
                     ask("Who does it sign in as?", "--user", &options, d.login_user.as_deref(), &known)?
@@ -2276,10 +2407,11 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
                             options.push(k);
                         }
                     }
-                    // The service's keys: a host's key must be one of them.
+                    // The service's keys: a host's key must be one of them (each once,
+                    // however it's written: ~/.ssh/k and its full path are the same key).
                     for k in client.ssh_keys()? {
                         let path = format!("~/.ssh/{k}");
-                        if !options.contains(&path) {
+                        if !options.iter().any(|o| *o == path || o.ends_with(&format!("/.ssh/{k}"))) {
                             options.push(path);
                         }
                     }
@@ -2291,10 +2423,13 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
                 groups
             } else if defaults {
                 d.groups.clone()
+            } else if d.groups.is_empty() && !std::io::stdin().is_terminal() {
+                // Nothing to ask at and no default to offer: in no group, as an empty answer would be.
+                Vec::new()
             } else {
-                let known: Vec<String> = ygg_core::setup::groups_in_use(&hosts).into_iter().map(|(g, n)| format!("{g} ({n} hosts)")).collect();
+                let known: Vec<String> = ygg_core::setup::groups_in_use(&hosts).into_iter().map(|(g, n)| format!("{g} ({})", count(n, "host", "hosts"))).collect();
                 let default = (!d.groups.is_empty()).then(|| d.groups.join(","));
-                let answer = ask("Groups, separated by commas (empty: none)", "--group", &[], default.as_deref(), &known)?;
+                let answer = ask("Which groups? Separated by commas (empty: none).", "--group", &[], default.as_deref(), &known)?;
                 answer.map(|a| a.split(',').map(|g| g.trim().to_owned()).filter(|g| !g.is_empty()).collect()).unwrap_or_default()
             };
             let mut host = Host::new(ip);
@@ -2316,16 +2451,13 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
                         .create_new(!force)
                         .truncate(true)
                         .open(&path)
-                        .with_context(|| {
-                            if path.exists() && !force {
-                                format!("{} already exists; add --force to replace it", path.display())
-                            } else {
-                                format!("writing {}", path.display())
-                            }
+                        .map_err(|e| match e.kind() {
+                            std::io::ErrorKind::AlreadyExists => anyhow::anyhow!("{} already exists; add --force to replace it", path.display()),
+                            _ => anyhow::Error::new(e).context(format!("writing {}", path.display())),
                         })?;
                     std::io::Write::write_all(&mut f, yaml.as_bytes())?;
                     let n = client.hosts()?.len();
-                    out!("Wrote {n} hosts to {}. Load edits back with: yggdrasil inventory import {}", path.display(), path.display());
+                    out!("Wrote {} to {}. Load edits back with: yggdrasil inventory import {}", count(n, "host", "hosts"), path.display(), path.display());
                 }
             }
         }
@@ -2333,7 +2465,7 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
             let yaml = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
             let r = client.import_seed(yaml)?;
-            out!("{} hosts added, {} updated, {} groups.", r.added, r.updated, r.groups);
+            out!("{} added, {} updated, {}.", count(r.added, "host", "hosts"), r.updated, count(r.groups, "group", "groups"));
             if !r.unnamed.is_empty() {
                 out!("Still unnamed ({}):", r.unnamed.len());
                 for ip in r.unnamed {
@@ -2346,18 +2478,27 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
             let hosts = client.hosts()?;
             let health: HashMap<IpAddr, HostHealth> =
                 client.health()?.into_iter().map(|h| (h.ip, h)).collect();
-            let width = hosts.iter().map(|h| h.to_string().len()).max().unwrap_or(0);
-            for h in &hosts {
-                let groups: Vec<&str> = h.groups.iter().map(String::as_str).collect();
-                out!(
-                    "{:<width$}  {:<6}  {:<8}  {}",
-                    h.to_string(),
-                    h.ansible_user.as_deref().unwrap_or("-"),
-                    groups.join(","),
-                    health.get(&h.ip).map_or("not checked", |r| r.status.label()),
-                );
+            if hosts.is_empty() {
+                out!("No hosts yet. Add one: yggdrasil inventory add <ip>");
+                return Ok(());
             }
-            out!("\n{} hosts", hosts.len());
+            let rows: Vec<[String; 4]> = hosts
+                .iter()
+                .map(|h| {
+                    [
+                        h.to_string(),
+                        h.ansible_user.clone().unwrap_or_else(|| "-".into()),
+                        h.groups.iter().map(String::as_str).collect::<Vec<_>>().join(","),
+                        health.get(&h.ip).map_or("not checked", |r| r.status.label()).to_owned(),
+                    ]
+                })
+                .collect();
+            let w = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+            let (w0, w1, w2) = (w(0), w(1), w(2));
+            for [host, user, groups, status] in &rows {
+                out!("{host:<w0$}  {user:<w1$}  {groups:<w2$}  {status}");
+            }
+            out!("\n{}", count(hosts.len(), "host", "hosts"));
         }
         InventoryCmd::Group { group, action, hosts: wanted } => {
             ygg_core::validate_group_name(&group).map_err(anyhow::Error::msg)?;
@@ -2378,22 +2519,22 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
                 }
             }
             let add = action == "add";
-            let mut changed = 0;
-            for mut h in picked.clone() {
+            let (mut changed, mut already) = (Vec::new(), Vec::new());
+            for mut h in picked {
                 let did = if add { h.groups.insert(group.clone()) } else { h.groups.remove(&group) };
                 if did {
-                    client.update_host(h)?;
-                    changed += 1;
+                    client.update_host(h.clone())?;
+                    changed.push(h.to_string());
+                } else {
+                    already.push(h.to_string());
                 }
             }
-            let names: Vec<String> = picked.iter().map(ToString::to_string).collect();
-            out!(
-                "{} {group}: {} ({} already {}).",
-                if add { "Added to" } else { "Taken out of" },
-                names.join(", "),
-                picked.len() - changed,
-                if add { "in it" } else { "out of it" }
-            );
+            if !changed.is_empty() {
+                out!("{} {group}: {}.", if add { "Added to" } else { "Taken out of" }, changed.join(", "));
+            }
+            if !already.is_empty() {
+                out!("{} {group} already: {}.", if add { "In" } else { "Not in" }, already.join(", "));
+            }
         }
         InventoryCmd::Name { ip, name } => {
             let host = client.set_name(ip, name)?;
@@ -2410,7 +2551,7 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
                     ports => {
                         let mut list = Vec::new();
                         for p in ports.split([',', ' ']).filter(|p| !p.is_empty()) {
-                            list.push(p.parse::<u16>().with_context(|| format!("`{p}` isn't a port (or internal / public)"))?);
+                            list.push(p.parse::<u16>().ok().filter(|p| *p > 0).with_context(|| format!("`{p}` isn't a port (1 to 65535), internal or public"))?);
                         }
                         anyhow::ensure!(!list.is_empty(), "give internal, public, or the forwarded ports");
                         Exposure::Ports(list)
@@ -2422,9 +2563,11 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
             out!("{host}: reachable from the internet: {}", Exposure::of(&host).describe().to_lowercase());
         }
         InventoryCmd::Rm { ip } => {
+            let host = client.hosts()?.into_iter().find(|h| h.ip == ip);
             if !client.remove_host(ip)? {
                 bail!("no host {ip}");
             }
+            out!("Removed {}, with its health, ABOM and Docker records.", host.map_or_else(|| ip.to_string(), |h| h.to_string()));
         }
         InventoryCmd::Ansible { host } => {
             let v = match host {
@@ -2650,7 +2793,7 @@ fn setup(
         if !info.local_user.is_empty() && !user_opts.contains(&info.local_user) {
             user_opts.push(info.local_user.clone());
         }
-        let known: Vec<String> = ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, n)| format!("{u} ({n} hosts)")).collect();
+        let known: Vec<String> = ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, n)| format!("{u} ({})", count(n, "host", "hosts"))).collect();
         d.login_user = ask("Default login user for new hosts? (empty: none)", "--user", &user_opts, d.login_user.as_deref(), &known)?;
         let mut key_opts: Vec<String> = ygg_core::setup::keys_in_use(&hosts).into_iter().map(|(k, _)| k).collect();
         for k in client.ssh_keys()? {
@@ -2661,7 +2804,7 @@ fn setup(
         }
         let cur = d.ssh_key.as_ref().map(|k| k.display().to_string());
         d.ssh_key = ask("Default private key? (empty: none)", "--key", &key_opts, cur.as_deref(), &[])?.map(PathBuf::from);
-        let gk: Vec<String> = ygg_core::setup::groups_in_use(&hosts).into_iter().map(|(g, n)| format!("{g} ({n} hosts)")).collect();
+        let gk: Vec<String> = ygg_core::setup::groups_in_use(&hosts).into_iter().map(|(g, n)| format!("{g} ({})", count(n, "host", "hosts"))).collect();
         let cur = (!d.groups.is_empty()).then(|| d.groups.join(","));
         d.groups = ask("Default groups, separated by commas? (empty: none)", "--group", &[], cur.as_deref(), &gk)?
             .map(|a| a.split(',').map(|g| g.trim().to_owned()).filter(|g| !g.is_empty()).collect())

@@ -9,7 +9,8 @@ The health check is the built-in one. Write your own for anything Yggdrasil
 doesn't know about: failed systemd units, a pool's health, a disk's
 temperature, a game server's players.
 
-**When:** on its own schedule (Schedules page, **Probes** section: its hosts, how
+**When:** on its own schedule (Schedules page, **Probes** section, or
+`yggdrasil probes hosts <name> <hosts…> [--every 15m] [--off]`: its hosts, how
 often, on or off), plus **Check now** on its row of the Playbooks page and
 `yggdrasil probes check <name>`. Probes run apart from the health checks: neither
 ever waits for the other, and a probe's rounds never overlap.
