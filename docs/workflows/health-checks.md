@@ -50,6 +50,8 @@ sequenceDiagram
   error, at most 200 characters ("Connection timed out"). Checks are kept 30
   days; after that, one summary per host per hour for a year, which counts
   checks and misses but not their reasons ([What the database holds](../data.md)).
+  `yggdrasil health missed` lists a span's misses by host, with when and why,
+  the maintenance, and the runs that failed then ([`MissedChecks`](../protocol.md)).
 - **Maintenance.** A playbook that reboots its hosts declares it
   (`yggdrasil_reboots: true` in its first play's vars; Yggdrasil's Reboot and
   Full update do). While a run of one is in progress, from its start until it

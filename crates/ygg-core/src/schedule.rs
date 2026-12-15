@@ -76,6 +76,30 @@ pub fn local_day_start(ts: u64) -> u64 {
         .map_or(ts - ts % 86_400, |t| t.timestamp().max(0) as u64)
 }
 
+/// The start of the local day after the one starting at `day` (days are 23
+/// to 25 hours long where clocks change).
+pub fn local_day_end(day: u64) -> u64 {
+    local_day_start(day + 26 * 3_600)
+}
+
+/// A local date's midnight: `2026-12-14`, `today` or `yesterday`.
+pub fn local_date_start(date: &str, now: u64) -> Option<u64> {
+    let today = local_day_start(now);
+    match date.trim() {
+        "today" => Some(today),
+        "yesterday" => Some(local_day_start(today.saturating_sub(3_600))),
+        d => {
+            let midnight = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0)?;
+            Local.from_local_datetime(&midnight).earliest().map(|t| t.timestamp().max(0) as u64)
+        }
+    }
+}
+
+/// "14:05" in local time.
+pub fn local_clock(ts: u64) -> String {
+    Local.timestamp_opt(ts as i64, 0).single().map_or_else(String::new, |t| t.format("%H:%M").to_string())
+}
+
 /// "Sat 21 Nov" in local time.
 pub fn local_day(ts: u64) -> String {
     Local.timestamp_opt(ts as i64, 0).single().map_or_else(String::new, |t| t.format("%a %-d %b").to_string())
@@ -245,6 +269,17 @@ pub fn from_interval(secs: u64, default_cron: &str) -> SystemTiming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_date_is_its_midnight_and_a_day_ends_at_the_next() {
+        let now = Local.with_ymd_and_hms(2026, 12, 15, 13, 30, 0).unwrap().timestamp() as u64;
+        let midnight = |d: u32| Local.with_ymd_and_hms(2026, 12, d, 0, 0, 0).unwrap().timestamp() as u64;
+        assert_eq!(local_date_start("2026-12-14", now), Some(midnight(14)));
+        assert_eq!(local_date_start("today", now), Some(midnight(15)));
+        assert_eq!(local_date_start("yesterday", now), Some(midnight(14)));
+        assert_eq!(local_date_start("14 Dec", now), None);
+        assert_eq!(local_day_end(midnight(14)), midnight(15));
+    }
 
     #[test]
     fn built_in_timings() {

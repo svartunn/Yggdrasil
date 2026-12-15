@@ -15,7 +15,7 @@ as the command prints it; times, fingerprints and counts will be yours.
 - [Before you start](#before-you-start): the examples, roles, where to run, exit codes, picking hosts, choosing the server, getting help
 - [`init`](#yggdrasil-init) · [`setup`](#yggdrasil-setup) · [`status`](#yggdrasil-status) · [`secret`](#yggdrasil-secret)
 - [`inventory`](#yggdrasil-inventory): add, list, name, group, exposure, hostkey, export, import, rm, ansible
-- [`health`](#yggdrasil-health): latest, check, show, probe, report
+- [`health`](#yggdrasil-health): latest, check, show, missed, probe, report
 - [`run`](#yggdrasil-run) · [`adhoc`](#yggdrasil-adhoc) · [`runs`](#yggdrasil-runs): list, show, log, cancel, retry
 - [`playbook`](#yggdrasil-playbook): list, dirs, add, remove
 - [`probes`](#yggdrasil-probes): list, show, check, hosts, add, update, remove, history
@@ -795,6 +795,57 @@ Error: no host 192.0.2.60
 ```
 
 A host that's never been checked says `not checked yet; run yggdrasil health check 192.0.2.60`.
+
+### `yggdrasil health missed`
+
+**Does:** what the monitored hosts' health checks missed over a span: each host
+that missed checks, with each run of back-to-back misses (when, how many, and
+why); the checks missed while one of Yggdrasil's runs was rebooting a host
+(maintenance, left out of uptime), by run; and the runs that started then and
+ended partial, failed or in an error, with their first problem. The last 24
+hours unless told otherwise. Why a check was missed is kept for 30 days; older
+days have hourly counts only.
+
+```text
+yggdrasil health missed [--day <YYYY-MM-DD | today | yesterday> | --since <24h | 7d>]
+```
+
+```console
+$ yggdrasil health missed --day yesterday
+Mon 14 Dec: 3 of 2520 checks missed. 4 checks during maintenance, not counted.
+
+Missed
+  vps.example.com (198.51.100.7)  2 checks
+    03:10–03:15  2 checks  Connection timed out
+  web1.example.lan (192.0.2.11)  1 check
+    17:42  1 check  No route to host (os error 113)
+
+Maintenance
+  Run #412  Full update
+    nas.example.lan (192.0.2.10)  04:02–04:07  2 checks
+    media.example.lan (192.0.2.26)  04:03–04:08  2 checks
+
+Failed runs
+  Run #410  Update Docker containers  partial on media.example.lan (192.0.2.26)
+    error from registry: toomanyrequests: You have reached your pull rate limit
+```
+
+```console
+$ yggdrasil health missed --since 7d
+Last 7 days: 0 of 18144 checks missed.
+Every check was answered.
+
+$ yggdrasil health missed --day 2026-09-01
+Tue 1 Sep: 4 of 3744 checks missed.
+Older than 30 days, only hourly counts are kept: those spans are whole hours, without reasons.
+
+Missed
+  web1.example.lan (192.0.2.11)  4 checks
+    Tue 1 Sep, 02:00–03:00  4 checks
+
+$ yggdrasil health missed --day 14-12-2026
+Error: `14-12-2026` isn't a date: give YYYY-MM-DD, today or yesterday
+```
 
 ### `yggdrasil health probe`
 

@@ -6,10 +6,14 @@ Part of the missed checks spec (`../spec.md`).
 
 **Blocked by:** 01 (A missed check keeps its reason), 02 (Planned reboots are maintenance)
 
-**Status:** needs-triage
+**Status:** done
 
-- [ ] Spans merge back-to-back misses, end at an answered check, and carry their reasons.
-- [ ] Maintenance spans name their run; failed runs come with their first problem line.
-- [ ] Days older than 30 days answer hourly spans without reasons.
-- [ ] Every role may ask; the command line prints it.
-- [ ] `docs/protocol.md` and `docs/cli.md` describe it.
+- [x] Spans merge back-to-back misses, end at an answered check, and carry their reasons.
+- [x] Maintenance spans name their run; failed runs come with their first problem line.
+- [x] Days older than 30 days answer hourly spans without reasons.
+- [x] Every role may ask; the command line prints it.
+- [x] `docs/protocol.md` and `docs/cli.md` describe it.
+
+## Comments
+
+- 2026-12-15: Built. `ygg-core/src/missed.rs`: `missed(samples, hourly, from, to)` builds the spans (back-to-back misses merged, ended by an answered check, distinct reasons in order; maintenance by run; hourly rows as whole-hour spans without reasons or runs, `partly_hourly`). The service (`health::missed`) keeps the monitored hosts as uptime does, names maintenance runs by their playbook's title, and adds the runs started in the span that ended partial, failed or in an error, with the hosts that failed and the first failed or unreachable result's message (else the run's error), one line. `Store::runs_started`. Request `MissedChecks {from, to}` (Read), protocol 4. CLI `yggdrasil health missed [--day <YYYY-MM-DD|today|yesterday> | --since <24h|7d>]` (24 hours by default, up to and including this second); `schedule::local_date_start`, `local_day_end`, `local_clock`. Tests: `spans_merge_*`, `hours_older_*` (core), `a_local_date_*`, `missed_checks_answer_by_host_with_maintenance_and_failed_runs` (service). Checked by hand against a throwaway service: a real run of a playbook declaring `yggdrasil_reboots` (a pause) with misses reported during it, and a run that failed on a registry message. Docs: protocol.md, cli.md, cli-reference.md, workflows/health-checks.md.

@@ -120,6 +120,56 @@ pub async fn trends(state: &Arc<State>) -> Result<ygg_core::history::Trends> {
     Ok(t)
 }
 
+/// What the checks from `from` until before `to` missed, on the monitored
+/// hosts as the uptime counts them: by host, maintenance by run (with its
+/// title), and the runs that started then and ended partial, failed or in an
+/// error, each with its first problem.
+pub async fn missed(state: &Arc<State>, from: u64, to: u64) -> Result<ygg_core::missed::Missed> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        use ygg_core::history::HOUR;
+        use ygg_core::run::RunStatus;
+        let mut samples: Vec<_> = store.health_history_since(from)?.into_iter().filter(|(at, ..)| *at < to).collect();
+        let mut hourly: Vec<_> = store.health_hourly_since(from.saturating_sub(HOUR))?.into_iter().filter(|(at, ..)| *at < to).collect();
+        watched_only(&store.hosts()?, &mut samples, &mut hourly);
+        let mut m = ygg_core::missed::missed(&samples, &hourly, from, to);
+        for r in &mut m.maintenance_runs {
+            r.title = match r.run {
+                Some(id) => store.run(id)?.map_or_else(|| format!("Run #{id}"), |rec| run_title(&rec)),
+                None => "Older than 30 days, so its run isn't kept".into(),
+            };
+        }
+        for rec in store.runs_started(from, to)? {
+            if !matches!(rec.status, RunStatus::Partial | RunStatus::Failed | RunStatus::Error) {
+                continue;
+            }
+            let hosts: Vec<String> = rec.hosts.iter().filter(|(_, r)| r.failed > 0 || r.unreachable > 0).map(|(h, _)| h.clone()).collect();
+            let problem = store
+                .run_events(rec.id)?
+                .into_iter()
+                .find_map(|ev| match ev {
+                    ygg_core::run::RunEvent::HostResult { outcome: ygg_core::run::Outcome::Failed | ygg_core::run::Outcome::Unreachable, msg: Some(m), .. } => {
+                        Some(ygg_core::history::one_line(&m, ygg_core::history::REASON_CHARS))
+                    }
+                    _ => None,
+                })
+                .or_else(|| rec.error.as_deref().map(|e| ygg_core::history::one_line(e, ygg_core::history::REASON_CHARS)));
+            m.failed_runs.push(ygg_core::missed::FailedRun { id: rec.id, title: run_title(&rec), status: rec.status, started_at: rec.started_at, hosts, problem });
+        }
+        m.failed_runs.sort_by_key(|r| r.id);
+        Ok(m)
+    })
+    .await?
+}
+
+/// What a run is called: its playbook's title, else its label.
+fn run_title(rec: &ygg_core::run::RunRecord) -> String {
+    match &rec.kind {
+        ygg_core::run::RunKind::Playbook { path } => crate::playbooks::playbook_info(path.clone()).and_then(|p| p.title).unwrap_or_else(|| rec.kind.label()),
+        _ => rec.kind.label(),
+    }
+}
+
 /// Keeps the checks that count in the figures: monitored hosts', from when
 /// their monitoring was last turned back on (before, they weren't being
 /// watched, and were often off with every check missed). Hours that began

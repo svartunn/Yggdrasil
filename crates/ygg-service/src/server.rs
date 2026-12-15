@@ -556,6 +556,12 @@ async fn handle(state: &Arc<State>, peer: &Peer, req: Request) -> Response {
                 Response::AbomList(list)
             }
             Request::Trends => Response::Trends(Box::new(crate::health::trends(state).await?)),
+            Request::MissedChecks { from, to } => {
+                if to <= from {
+                    bail!("the span ends before it starts");
+                }
+                Response::MissedChecks(Box::new(crate::health::missed(state, from, to).await?))
+            }
             Request::Vulns => Response::Vulns(blocking(state, |s| Ok(s.vulns_all()?)).await?),
             Request::AppBom => Response::AppBom(Box::new(crate::vulns::app_bom(state).await)),
             Request::Setup => Response::Setup(setup_info(state).await?),
@@ -2221,6 +2227,90 @@ while True:
         state.runner.set_rebooting(7, None);
         crate::health::record(&state, a, missed()).await.unwrap();
         assert_eq!(latest(a), (false, None, refused));
+    }
+
+    #[tokio::test]
+    async fn missed_checks_answer_by_host_with_maintenance_and_failed_runs() {
+        use std::net::IpAddr;
+        use ygg_core::health::{HostHealth, Status};
+        use ygg_core::run::{HostRecap, Outcome, RunEvent, RunKind, RunRecord, RunStatus};
+        let (tmp, socket, state) = service().await;
+        let (a, b, off): (IpAddr, IpAddr, IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap(), "192.0.2.12".parse().unwrap());
+        for ip in [a, b, off] {
+            let mut h = Host::new(ip);
+            h.set_monitored(ip != off);
+            state.store.put_host(&h).unwrap();
+        }
+        let now = ygg_core::health::now_unix();
+        let day = now - now % 86_400 - 86_400;
+        let check = |ip, at: u64, status: Status, detail: Option<&str>| HostHealth {
+            ip,
+            status,
+            detail: detail.map(str::to_owned),
+            checked_at: at,
+            last_seen: None,
+            latency_ms: None,
+            uptime_secs: None,
+            load: None,
+            cpus: None,
+            container: None,
+            memory: None,
+            privilege: None,
+            filesystems: vec![],
+            accepted: None,
+        };
+        let s = &state.store;
+        // a: answered, two misses, answered. b: a reboot by run 1, answered. off: missed, but not monitored.
+        s.put_health(&check(a, day + 100, Status::Ok, None), None).unwrap();
+        s.put_health(&check(a, day + 400, Status::Unreachable, Some("Connection timed out")), None).unwrap();
+        s.put_health(&check(a, day + 700, Status::Unreachable, Some("No route to host")), None).unwrap();
+        s.put_health(&check(a, day + 1000, Status::Ok, None), None).unwrap();
+        s.put_health(&check(b, day + 400, Status::Unreachable, Some("Connection refused")), Some(1)).unwrap();
+        s.put_health(&check(b, day + 700, Status::Ok, None), None).unwrap();
+        s.put_health(&check(off, day + 400, Status::Unreachable, None), None).unwrap();
+
+        // Run 1 rebooted b and succeeded; run 2 failed on a with a registry limit; run 3, a day later, isn't in the span.
+        let playbook = tmp.path().join("full-update.yaml");
+        std::fs::write(&playbook, "- name: Full update\n  hosts: all\n  vars:\n    yggdrasil_reboots: true\n  tasks: []\n").unwrap();
+        let run = |id, at, status, failed: &[&str]| RunRecord {
+            id,
+            kind: RunKind::Playbook { path: playbook.clone() },
+            options: Default::default(),
+            started_at: at,
+            finished_at: Some(at + 60),
+            status,
+            exit_code: None,
+            hosts: failed.iter().map(|h| ((*h).to_owned(), HostRecap { failed: 1, ..Default::default() })).collect(),
+            used_password: false,
+            used_become_password: false,
+            retry_of: None,
+            schedule: None,
+            error: None,
+            not_monitored: vec![],
+            started_by: None,
+        };
+        s.put_run(&run(1, day + 300, RunStatus::Succeeded, &[])).unwrap();
+        s.put_run(&run(2, day + 5000, RunStatus::Partial, &["192.0.2.10"])).unwrap();
+        s.put_run(&run(3, day + 90_000, RunStatus::Failed, &["192.0.2.10"])).unwrap();
+        let failure = |msg: &str| RunEvent::HostResult { host: "192.0.2.10".into(), task: "Pull".into(), outcome: Outcome::Failed, msg: Some(msg.into()), output: None, action: None };
+        s.append_run_events(2, 0, &[failure("error from registry: toomanyrequests\nmore"), failure("second")]).unwrap();
+
+        let mut c = Conn::open(&socket).await;
+        let Some(Response::MissedChecks(m)) = c.ask(Request::MissedChecks { from: day, to: day + 86_400 }).await else { panic!("no answer") };
+        assert_eq!((m.checks, m.answered, m.maintenance), (5, 3, 1), "the host that isn't monitored doesn't count");
+        assert_eq!(m.hosts.len(), 1);
+        assert_eq!((m.hosts[0].ip, m.hosts[0].checks), (a, 2));
+        assert_eq!(m.hosts[0].spans[0].reasons, ["Connection timed out", "No route to host"]);
+        assert_eq!((m.maintenance_runs[0].run, m.maintenance_runs[0].title.as_str()), (Some(1), "Full update"));
+        assert_eq!(m.maintenance_runs[0].hosts[0].ip, b);
+        assert_eq!(m.failed_runs.len(), 1, "only failures started in the span");
+        let f = &m.failed_runs[0];
+        assert_eq!((f.id, f.title.as_str(), f.hosts.clone(), f.problem.as_deref()), (2, "Full update", vec!["192.0.2.10".to_owned()], Some("error from registry: toomanyrequests")));
+
+        // Any role may ask; a span that ends before it starts is refused.
+        let (mut viewer, _) = Conn::device(&socket, VIEWER_KEY).await;
+        assert!(matches!(viewer.ask(Request::MissedChecks { from: day, to: day + 3_600 }).await, Some(Response::MissedChecks(_))));
+        assert!(refused(c.ask(Request::MissedChecks { from: day, to: day }).await).contains("ends before it starts"));
     }
 
     #[tokio::test]

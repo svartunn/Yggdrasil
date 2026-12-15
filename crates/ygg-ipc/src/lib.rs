@@ -30,7 +30,7 @@ pub use transport::{LOCAL, Servers, SshServer, Target, allow_passphrase_prompts,
 use transport::TimedRead;
 
 /// Bump on any incompatible change to [`Request`] or [`Response`].
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// A password typed at a prompt, on its way to Ansible. Never stored: it
 /// redacts itself in `Debug` and wipes its memory when dropped.
@@ -618,6 +618,10 @@ pub enum Request {
     /// host's, a 90-day daily strip and the fleet's hourly CPU, memory and
     /// latency over 7 days, from the health check history (the Overview page).
     Trends,
+    /// What the health checks from `from` until before `to` (Unix seconds)
+    /// missed: by host, with when and why; the checks missed during
+    /// maintenance, by run; and the runs that started then and failed.
+    MissedChecks { from: u64, to: u64 },
     /// Yggdrasil's own bill of materials: libraries, tools, system.
     AppBom,
     /// Saved defaults for new hosts, and what can be suggested (networks here, who runs this).
@@ -770,6 +774,7 @@ impl Request {
             | Request::AbomHost { .. }
             | Request::Vulns
             | Request::Trends
+            | Request::MissedChecks { .. }
             | Request::AppBom
             | Request::Setup
             | Request::SearchRuns { .. }
@@ -898,6 +903,7 @@ pub enum Response {
     AbomList(Vec<AbomSummary>),
     Vulns(Vec<ygg_core::vuln::HostVulns>),
     Trends(Box<ygg_core::history::Trends>),
+    MissedChecks(Box<ygg_core::missed::Missed>),
     AppBom(Box<ygg_core::appbom::AppBom>),
     Setup(ygg_core::setup::SetupInfo),
     RunIds(Vec<RunId>),
@@ -1490,6 +1496,13 @@ impl Client {
     pub fn trends(&mut self) -> Result<ygg_core::history::Trends> {
         match self.call(Request::Trends)? {
             Response::Trends(t) => Ok(*t),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn missed_checks(&mut self, from: u64, to: u64) -> Result<ygg_core::missed::Missed> {
+        match self.call(Request::MissedChecks { from, to })? {
+            Response::MissedChecks(m) => Ok(*m),
             other => Err(unexpected(other)),
         }
     }

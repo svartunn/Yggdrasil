@@ -19,6 +19,7 @@ pub mod fleet;
 pub mod health;
 pub mod history;
 pub mod hostkey;
+pub mod missed;
 pub mod paths;
 pub mod probe;
 pub mod run;

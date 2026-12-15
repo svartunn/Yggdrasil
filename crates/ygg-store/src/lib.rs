@@ -474,6 +474,26 @@ impl Store {
         Ok(out)
     }
 
+    /// Runs started from `from` until before `to`, oldest first.
+    pub fn runs_started(&self, from: u64, to: u64) -> Result<Vec<RunRecord>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(RUNS)?;
+        let mut out = Vec::new();
+        // Newest first; ids follow start times, give or take runs started together.
+        for entry in t.iter()?.rev() {
+            let (k, v) = entry?;
+            let r: RunRecord = decode("runs", &k.value().to_string(), v.value())?;
+            if r.started_at + 3_600 < from {
+                break;
+            }
+            if (from..to).contains(&r.started_at) {
+                out.push(r);
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Appends events to a run's log, numbering them from `first_seq`.
     pub fn append_run_events(&self, id: RunId, first_seq: u64, events: &[RunEvent]) -> Result<()> {
         if events.is_empty() {

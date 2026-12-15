@@ -1032,6 +1032,26 @@ enum HealthCmd {
         /// Host IP
         ip: IpAddr,
     },
+    /// What the health checks missed: which hosts, when and why, the checks missed during
+    /// maintenance, and the runs that failed (the last 24 hours unless told)
+    #[command(
+        long_about = "What the health checks of the monitored hosts missed over a span: each host that \
+            missed checks, with each run of back-to-back misses (when, how many, and why); checks \
+            missed while one of Yggdrasil's runs was rebooting the host, by run (maintenance, left \
+            out of uptime); and the runs that started then and ended partial, failed or in an error, \
+            with their first problem. Why a check was missed is kept for 30 days; older days have \
+            hourly counts only. The last 24 hours unless --day or --since says otherwise.",
+        after_help = "Examples:\n  yggdrasil health missed\n  yggdrasil health missed --since 7d\n  \
+            yggdrasil health missed --day yesterday\n  yggdrasil health missed --day 2026-12-14"
+    )]
+    Missed {
+        /// One local day: YYYY-MM-DD, today or yesterday
+        #[arg(long, conflicts_with = "since")]
+        day: Option<String>,
+        /// The last 24 hours (24h) or 7 days (7d)
+        #[arg(long, value_parser = ["24h", "7d"])]
+        since: Option<String>,
+    },
     /// Print the command a health check runs on each host (health-hosts-fallback.yaml uses it)
     #[command(long_about = "Print the exact command a health check runs on each host over SSH. \
         health-hosts-fallback.yaml runs this same command through Ansible, so its results match \
@@ -1150,6 +1170,21 @@ fn run() -> Result<()> {
             let results = client.health_report(ip, report)?;
             print_health(&client.hosts()?, &results)?;
         }
+        Command::Health { cmd: Some(HealthCmd::Missed { day, since }) } => {
+            let mut client = connect()?;
+            let now = now_unix();
+            let (from, to, what) = match (&day, since.as_deref()) {
+                (Some(d), _) => {
+                    let start = ygg_core::schedule::local_date_start(d, now).with_context(|| format!("`{d}` isn't a date: give YYYY-MM-DD, today or yesterday"))?;
+                    (start, ygg_core::schedule::local_day_end(start), ygg_core::schedule::local_day(start))
+                }
+                // Up to and including this second.
+                (None, Some("7d")) => (now - 7 * 86_400, now + 1, "Last 7 days".to_owned()),
+                _ => (now - 86_400, now + 1, "Last 24 hours".to_owned()),
+            };
+            let m = client.missed_checks(from, to)?;
+            print_missed(&client.hosts()?, &what, &m)?;
+        }
         Command::Health { cmd } => {
             let mut client = connect()?;
             let hosts = client.hosts()?;
@@ -1164,7 +1199,7 @@ fn run() -> Result<()> {
                     let result = client.health()?.into_iter().find(|r| r.ip == ip);
                     return show_health(host, result.as_ref());
                 }
-                Some(HealthCmd::Probe | HealthCmd::Report { .. }) => unreachable!("handled above"),
+                Some(HealthCmd::Probe | HealthCmd::Report { .. } | HealthCmd::Missed { .. }) => unreachable!("handled above"),
             };
             print_health(&hosts, &results)?;
         }
@@ -1767,6 +1802,78 @@ fn resolve_playbook(client: &mut Client, given: &str) -> Result<PathBuf> {
             many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n  ")
         ),
     }
+}
+
+/// `yggdrasil health missed`: the headline, then the hosts that missed
+/// checks, maintenance by run, and the runs that failed.
+fn print_missed(hosts: &[Host], what: &str, m: &ygg_core::missed::Missed) -> Result<()> {
+    use ygg_core::missed::Span;
+    let name = |h: &str| hosts.iter().find(|x| x.inventory_name() == h || x.ip.to_string() == h).map_or_else(|| h.to_owned(), ToString::to_string);
+    // Times of day within one day; with the day over longer spans.
+    let long = m.to - m.from > 86_400 + 3_600;
+    let clock = ygg_core::schedule::local_clock;
+    let at = |t: u64| if long { ygg_core::schedule::local_time(t) } else { clock(t) };
+    // "12:10–12:25"; over longer spans "Mon 14 Dec, 12:10–12:25", the day once if it's the same.
+    let when = |s: &Span| {
+        let (a, b) = (at(s.from), at(s.to));
+        let same_day = ygg_core::schedule::local_day_start(s.from) == ygg_core::schedule::local_day_start(s.to);
+        if a == b {
+            a
+        } else if long && same_day {
+            format!("{a}–{}", clock(s.to))
+        } else {
+            format!("{a}–{b}")
+        }
+    };
+    let missed = m.checks - m.answered.min(m.checks);
+    let mut head = if m.checks == 0 && m.maintenance == 0 {
+        format!("{what}: no checks recorded.")
+    } else {
+        format!("{what}: {} of {} missed.", missed, count(m.checks, "check", "checks"))
+    };
+    if m.maintenance > 0 {
+        head = format!("{} {} during maintenance, not counted.", head, count(m.maintenance, "check", "checks"));
+    }
+    out!("{head}");
+    if m.partly_hourly {
+        out!("Older than 30 days, only hourly counts are kept: those spans are whole hours, without reasons.");
+    }
+    if !m.hosts.is_empty() {
+        out!("\nMissed");
+        for h in &m.hosts {
+            out!("  {}  {}", name(&h.ip.to_string()), count(h.checks, "check", "checks"));
+            for s in &h.spans {
+                let why = if s.reasons.is_empty() { String::new() } else { format!("  {}", s.reasons.join("; ")) };
+                out!("    {}  {}{why}", when(s), count(s.checks, "check", "checks"));
+            }
+        }
+    }
+    if !m.maintenance_runs.is_empty() {
+        out!("\nMaintenance");
+        for r in &m.maintenance_runs {
+            out!("  {}", r.run.map_or_else(|| r.title.clone(), |id| format!("Run #{id}  {}", r.title)));
+            for h in &r.hosts {
+                for s in &h.spans {
+                    out!("    {}  {}  {}", name(&h.ip.to_string()), when(s), count(s.checks, "check", "checks"));
+                }
+            }
+        }
+    }
+    if !m.failed_runs.is_empty() {
+        out!("\nFailed runs");
+        for r in &m.failed_runs {
+            let on: Vec<String> = r.hosts.iter().map(|h| name(h)).collect();
+            let on = if on.is_empty() { String::new() } else { format!(" on {}", on.join(", ")) };
+            out!("  Run #{}  {}  {}{on}", r.id, r.title, r.status.label());
+            if let Some(p) = &r.problem {
+                out!("    {p}");
+            }
+        }
+    }
+    if m.hosts.is_empty() && m.checks > 0 {
+        out!("Every check was answered.");
+    }
+    Ok(())
 }
 
 fn show_run(client: &mut Client, id: u64) -> Result<()> {

@@ -28,6 +28,7 @@ asked for. Outside a terminal nothing is asked.
 | `yggdrasil status` | `Ping`, `AppStatus` |
 | `yggdrasil inventory add\|import\|export\|list\|name\|rm\|ansible` | `AddHost`, `ImportSeed`, `ExportSeed`, `Hosts`+`Health`, `SetName`, `RemoveHost`, `AnsibleList`/`AnsibleHost` |
 | `yggdrasil health [check [ip] \| show <ip>]` | `Health`, `HealthCheck` |
+| `yggdrasil health missed [--day <date> \| --since <24h\|7d>]` | `MissedChecks` |
 | `yggdrasil health probe` | none (prints the probe command) |
 | `yggdrasil health report <ip>` | `HealthReport` (JSON on stdin) |
 | `yggdrasil run <playbook> [-l -e -t -C -D -b -k -K -v]` | `StartRun`, `FollowRun` (+ password retry). From an operator device, `-e` is JSON naming only the playbook's own variables (`-e '{"message": "hi"}'`) |

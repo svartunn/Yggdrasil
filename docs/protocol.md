@@ -20,7 +20,7 @@ Part of [How Yggdrasil works](how-it-works.md).
 - One JSON object per line. Every request is wrapped as `{"v": <protocol>, "req": …}`.
   A different protocol version is refused with a message saying which side is older.
   The first release is protocol 1 (builds before it counted up to 27); this one is
-  protocol 3 (probes and extensions brought 2, certificates 3).
+  protocol 4 (probes and extensions brought 2, certificates 3, missed checks 4).
 - Requests are answered one at a time per connection, except `FollowRun`, which
   streams a run's events until it finishes.
 - When a device is removed or its role changes, its open connections are closed.
@@ -87,7 +87,8 @@ the socket directly and may send anything.
 | `AbomList`, `AbomHost {ip}` | Scan summaries / one host's full scan | ABOM page, CLI `abom` |
 | `AbomScan {ip?, parent?}` | Scan now (recorded as a run); hosts whose packages changed are re-checked for vulnerabilities in the background | Scan buttons, CLI `abom scan`, playbooks via `abom_scan` |
 | `Vulns` | Every host's latest vulnerability check | Security page, CLI `vulns` |
-| `Trends` | The environment's uptime (24 hours, 7 days, 30 days, 12 months) and each host's, 90 days of daily uptime, and the fleet's hourly CPU, memory and latency over 7 days, from both history tables; worked out at most once a minute | Overview |
+| `Trends` | The environment's uptime (24 hours, 7 days, 30 days, 12 months) and each host's, 90 days of daily uptime (each day's checks missed during maintenance counted apart), and the fleet's hourly CPU, memory and latency over 7 days, from both history tables; worked out at most once a minute | Overview |
+| `MissedChecks {from, to}` | What the monitored hosts' checks from `from` until before `to` missed: checks, answered and during maintenance; each host that missed checks with its spans (back-to-back misses, ended by an answered check: first and last time, how many, the distinct reasons); maintenance by run (its id and title, the hosts and spans); and the runs that started then and ended partial, failed or in an error (id, title, status, the hosts that failed, the first problem). Older than 30 days, spans are whole hours without reasons or runs (`partly_hourly`). Refused when `to` isn't after `from` | Overview's Health tile, CLI `health missed` |
 | `VulnCheck {ip?, ips?}` | Scan, then check (one run, plus the scan's): one host (`ip`), several (`ips`) or every host (neither) | Check now, Security scan (Hosts), CLI `vulns check` |
 | `AppBom` | Yggdrasil's own libraries, tools and system | ABOM tab's Yggdrasil row |
 | `SystemSchedules` / `SaveSystemSchedule {job, timing}` | The built-in jobs with timing, next/last time / change one (applies at once) | Schedules page, `yggdrasil schedules [system]` |
