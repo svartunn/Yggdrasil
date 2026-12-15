@@ -2,8 +2,10 @@
 
 Part of [How Yggdrasil works](how-it-works.md).
 
-Every command has `--help` with examples. Everything except `init`, `secret`,
-`servers` and `bridge` goes through the service.
+Every command has `--help` with examples; the [Command-line
+reference](cli-reference.md) has every command and subcommand with its options,
+examples, what they print and what its errors mean. Everything except `init`,
+`secret`, `servers` and `bridge` goes through the service.
 
 **Which service.** `--server <name>` (any command) picks a server saved with
 `yggdrasil servers`; `--server local` means this computer's. Without it:

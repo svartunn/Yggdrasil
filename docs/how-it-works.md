@@ -18,6 +18,7 @@ The diagrams are Mermaid; VS Code's Markdown preview and GitHub draw them.
 | [The window, page by page](window.md) | Each page, what it shows, where it comes from, how fresh it is |
 | [Playbooks](playbooks.md) | The playbooks that come with Yggdrasil and how they report back |
 | [Command line](cli.md) | Every `yggdrasil` command and the requests behind it |
+| [Command-line reference](cli-reference.md) | Every command and subcommand with its options, examples and what they print, who may run it, and what its errors mean |
 
 ## Workflows
 

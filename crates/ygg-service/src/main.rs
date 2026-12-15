@@ -88,7 +88,13 @@ pub struct State {
         YGG_DATABASE         database file (default ~/.local/share/yggdrasil/yggdrasil.redb)\n  \
         YGG_SOCKET           socket path (default $XDG_RUNTIME_DIR/yggdrasil.sock)\n  \
         YGG_TREEROOT         master key directory (default ~/.treeroot)\n  \
-        YGG_SAPLINGS         secrets directory (default /opt/yggdrasil/.saplings)"
+        YGG_SAPLINGS         secrets directory (default /opt/yggdrasil/.saplings)\n  \
+        YGG_PROBES           your probes (default ~/.local/share/yggdrasil/probes)\n  \
+        YGG_EXTENSIONS       extensions (default ~/.local/share/yggdrasil/extensions)\n  \
+        YGG_CA               your certificate authority (default ~/.local/share/yggdrasil/ca)\n  \
+        YGG_BUILTIN_PLAYBOOKS  Yggdrasil's own playbooks, read only (the package's)\n  \
+        YGG_OWN_PLAYBOOKS    where your playbooks go until you pick folders\n  \
+        YGG_AUTHORIZED_KEYS  the devices' keys file sshd reads, kept in step on a server"
 )]
 struct Args {}
 
