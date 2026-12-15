@@ -10,6 +10,11 @@
   gather_subset: [min]
   # Root logins don't need sudo (and a bare container may not have it).
   become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    yggdrasil_form:
+      runs:
+        dnf: "dnf check-update --refresh"
+        apt: "apt-get update && apt list --upgradable"
 
   tasks:
     - name: Check for updates

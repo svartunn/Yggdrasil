@@ -35,6 +35,7 @@
     _key: "{{ cert_dir | regex_replace('/+$', '') }}/{{ _base }}.key"
     _crt: "{{ cert_dir | regex_replace('/+$', '') }}/{{ _base }}.crt"
     yggdrasil_form:
+      runs: "openssl genpkey and openssl req on the host (the key stays there), then yggdrasil ca sign on the server"
       fields:
         - name: cert_names
           label: Names

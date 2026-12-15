@@ -288,6 +288,10 @@ pub fn long_duration(secs: u64) -> String {
 
 /// What runs on the remote host. Wrapped in `sh -c '...'` so it works whatever
 /// the login shell is.
+/// [`PROBE`] in short, for the window's Health check buttons; `yggdrasil
+/// health probe` prints all of it.
+pub const PROBE_RUNS: &str = "cat /proc/loadavg, df -P and more";
+
 pub const PROBE: &str = "sh -c 'cat /proc/uptime; echo @@; cat /proc/loadavg; echo @@; \
 LC_ALL=C df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null; echo @@; \
 grep -E \"^(MemTotal|MemAvailable):\" /proc/meminfo; echo @@; \

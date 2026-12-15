@@ -656,6 +656,7 @@ mod tests {
             builtin: false,
             extension: None,
             reboots: false,
+            runs: vec![],
         }];
         let terms = |vars: &[&str], limit: Option<&str>| {
             let options = RunOptions { limit: limit.map(str::to_owned), extra_vars: vars.iter().map(|v| (*v).to_owned()).collect(), ..Default::default() };

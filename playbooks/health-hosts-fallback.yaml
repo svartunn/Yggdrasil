@@ -27,6 +27,8 @@
   gather_facts: false
   become: false
   vars:
+    yggdrasil_form:
+      runs: "cat /proc/loadavg, df -P and more (yggdrasil health probe prints it all); read-only"
     _hf_cli: "{{ lookup('ansible.builtin.env', 'YGG_CLI') | default('yggdrasil', true) }}"
     _hf_probe: "{{ lookup('ansible.builtin.pipe', _hf_cli ~ ' health probe') }}"
     # Prints the connect time in ms, or the error worded like the service's.

@@ -598,35 +598,50 @@ fn several(s: &State, k: &Kit) -> El {
 fn several_actions(s: &State, ips: &[std::net::IpAddr], k: &Kit) -> El {
     let button = |label: &str, variant: ButtonVariant| Button::new(label).variant(variant).control_size(ControlSize::Small);
     let (a, b, c, d) = (ips.to_vec(), ips.to_vec(), ips.to_vec(), ips.to_vec());
-    let scan = security_scan(s, k, ips.to_vec(), "bulk-security-scan");
-    let pair = |l: El, r: El| row().w_full().gap(8.0).child(l.grow(1.0).w(0.0)).child(r.grow(1.0).w(0.0));
+    let scan = with_command(k, security_scan(s, k, ips.to_vec(), "bulk-security-scan"), Some(s.scan_runs(ips)));
+    // Each with the commands it runs under it, for their package managers,
+    // one under another.
     col()
         .key("several-actions")
         .w_full()
-        .gap(8.0)
-        .child(pair(
-            button(if s.checking { "Checking…" } else { "Health check" }, ButtonVariant::Outline)
-                .disabled(s.checking)
-                .on_press(move |s: &mut State| s.check_hosts(a.clone()))
-                .build(k)
-                .key("bulk-health"),
-            button("Check for updates", ButtonVariant::Outline)
-                .on_press(move |s: &mut State| run_playbook(s, "check-for-updates.yaml", &b, None))
-                .build(k)
-                .key("bulk-check-updates"),
-        ))
-        .child(pair(
-            button("Install updates…", ButtonVariant::Outline)
-                .on_press(move |s: &mut State| s.bulk = Some(BulkConfirm::new(s, BulkAction::Install, c.clone())))
-                .build(k)
-                .key("bulk-install"),
-            button("Reboot…", ButtonVariant::Danger)
-                .on_press(move |s: &mut State| s.bulk = Some(BulkConfirm::new(s, BulkAction::Reboot, d.clone())))
-                .build(k)
-                .key("bulk-reboot"),
-        ))
-        // Full width, so under the pairs.
-        .child(scan)
+        .gap(10.0)
+        .children([
+            with_command(
+                k,
+                button(if s.checking { "Checking…" } else { "Health check" }, ButtonVariant::Outline)
+                    .disabled(s.checking)
+                    .on_press(move |s: &mut State| s.check_hosts(a.clone()))
+                    .build(k)
+                    .key("bulk-health")
+                    .help("yggdrasil health probe prints the whole command"),
+                Some(ygg_core::health::PROBE_RUNS.into()),
+            ),
+            with_command(
+                k,
+                button("Check for updates", ButtonVariant::Outline)
+                    .on_press(move |s: &mut State| run_playbook(s, "check-for-updates.yaml", &b, None))
+                    .build(k)
+                    .key("bulk-check-updates"),
+                s.playbook_runs("check-for-updates.yaml", ips),
+            ),
+            with_command(
+                k,
+                button("Install updates…", ButtonVariant::Outline)
+                    .on_press(move |s: &mut State| s.bulk = Some(BulkConfirm::new(s, BulkAction::Install, c.clone())))
+                    .build(k)
+                    .key("bulk-install"),
+                s.playbook_runs("install-available-updates.yaml", ips),
+            ),
+            with_command(
+                k,
+                button("Reboot…", ButtonVariant::Danger)
+                    .on_press(move |s: &mut State| s.bulk = Some(BulkConfirm::new(s, BulkAction::Reboot, d.clone())))
+                    .build(k)
+                    .key("bulk-reboot"),
+                s.playbook_runs("reboot-and-wait-for-hosts.yaml", ips),
+            ),
+            scan,
+        ])
 }
 
 /// "Security scan": an ABOM scan of the hosts, then a check of what it found
@@ -826,7 +841,13 @@ fn bulk_dialog(s: &State, b: &BulkConfirm, k: &Kit, layer: &mut Vec<El>) {
             .font(k.ty.ui)
             .color(theme::muted())
             .wrap(),
-        )
+        );
+    // The commands, for the package managers of the hosts still ticked.
+    let selected: Vec<std::net::IpAddr> = b.selected.iter().copied().collect();
+    if let Some(command) = s.playbook_runs(b.action.playbook(), &selected) {
+        body = body.child(runs_note(k, &command));
+    }
+    body = body
         // A scroll area needs a definite height to scroll: fit the hosts, up to 300.
         .child(
             col()
@@ -870,11 +891,7 @@ fn bulk_dialog(s: &State, b: &BulkConfirm, k: &Kit, layer: &mut Vec<El>) {
         }
         let hosts: Vec<_> = b.selected.iter().copied().collect();
         let sudo = (!b.sudo.text.is_empty()).then(|| Password::new(b.sudo.text.clone()));
-        let playbook = match b.action {
-            BulkAction::Install => "install-available-updates.yaml",
-            BulkAction::Reboot => "reboot-and-wait-for-hosts.yaml",
-        };
-        run_playbook(s, playbook, &hosts, sudo);
+        run_playbook(s, b.action.playbook(), &hosts, sudo);
     };
     let confirm_button = match b.action {
         BulkAction::Install => Button::new(confirm)
@@ -987,6 +1004,9 @@ fn key_dialog(s: &State, f: &KeyForm, k: &Kit, layer: &mut Vec<El>) {
             .color(theme::muted())
             .wrap(),
     );
+    if let Some(command) = s.playbook_runs("install-ssh-key-with-password.yaml", &[f.ip]) {
+        body = body.child(runs_note(k, &command));
+    }
 
     // Your keys, one button each; the chosen one is filled.
     let mut keys = row().key("key-choices").w_full().gap(8.0).wrap();
@@ -2289,12 +2309,16 @@ fn actions(s: &State, host: &Host, k: &Kit) -> El {
             .key("install-key")
     };
 
-    box_ = box_
-        .child(row().w_full().gap(8.0).child(health.grow(1.0)).child(check_updates.grow(1.0)))
-        .child(row().w_full().gap(8.0).child(install.grow(1.0)).child(reboot.grow(1.0)))
-        // The full-width ones go under the pairs.
-        .child(security_scan(s, k, vec![ip], "security-scan"))
-        .child(install_key.w_full());
+    // Each with the command it runs under it, for this host's package manager.
+    let ips = [ip];
+    let health = with_command(k, health.help("yggdrasil health probe prints the whole command"), Some(ygg_core::health::PROBE_RUNS.into()));
+    let check_updates = with_command(k, check_updates, s.playbook_runs("check-for-updates.yaml", &ips));
+    let install = with_command(k, install, s.playbook_runs("install-available-updates.yaml", &ips));
+    let reboot = with_command(k, reboot, s.playbook_runs("reboot-and-wait-for-hosts.yaml", &ips));
+    let scan = with_command(k, security_scan(s, k, vec![ip], "security-scan"), Some(s.scan_runs(&ips)));
+
+    // One under another, as the Docker page's: a command needs the width.
+    box_ = box_.gap(10.0).child(health).child(check_updates).child(install).child(reboot).child(scan).child(install_key.w_full());
     // Not on Yggdrasil's key yet: add it, signing in once with a password.
     let on_key = s.fleet.as_ref().is_some_and(|fl| fl.on_key.contains(&ip));
     if s.can_admin() && !on_key {
@@ -2351,6 +2375,48 @@ fn actions(s: &State, host: &Host, k: &Kit) -> El {
         );
     }
     box_
+}
+
+impl State {
+    /// What this playbook (a file in the playbook folders) runs on these
+    /// hosts: its `runs` line, by each host's package manager.
+    pub fn playbook_runs(&self, playbook: &str, ips: &[std::net::IpAddr]) -> Option<String> {
+        let p = self.playbooks.iter().find(|p| p.path.file_name().is_some_and(|n| n == playbook))?;
+        p.runs_for(ips.iter().map(|ip| self.updates_with(*ip)))
+    }
+
+    /// "dnf" or "apt", from the host's latest ABOM scan.
+    pub fn updates_with(&self, ip: std::net::IpAddr) -> Option<&'static str> {
+        self.abom.iter().find(|a| a.ip == ip).and_then(|a| a.updates_with())
+    }
+
+    /// What a security scan runs on these hosts, by their package managers.
+    fn scan_runs(&self, ips: &[std::net::IpAddr]) -> String {
+        ygg_core::abom::scan_runs(ips.iter().map(|ip| self.abom.iter().find(|a| a.ip == *ip).and_then(|a| a.package_manager.as_deref())))
+    }
+}
+
+/// A button with the command it runs under it, as the Docker page shows them.
+pub fn with_command(k: &Kit, button: El, command: Option<String>) -> El {
+    let mut c = col().w_full().gap(3.0).child(button.w_full());
+    if let Some(command) = command {
+        c = c.child(text(command).font(k.ty.mono).color(theme::muted()).wrap());
+    }
+    c
+}
+
+/// "Runs: …", as a run form says what a choice does.
+pub fn runs_note(k: &Kit, command: &str) -> El {
+    note(k, format!("Runs: {command}"))
+}
+
+/// "Runs on <host>: …", for one of several hosts.
+pub fn runs_on_note(k: &Kit, host: &str, command: &str) -> El {
+    note(k, format!("Runs on {host}: {command}"))
+}
+
+fn note(k: &Kit, line: String) -> El {
+    text(line).font(k.ty.text_xsmall).color(theme::muted()).wrap()
 }
 
 /// Runs one of the bundled playbooks (found in the playbook directories) on one host.

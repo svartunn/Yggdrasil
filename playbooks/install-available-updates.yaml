@@ -10,6 +10,11 @@
   gather_facts: true
   gather_subset: [min]
   become: "{{ (ansible_user | default('root')) != 'root' }}"
+  vars:
+    yggdrasil_form:
+      runs:
+        dnf: "dnf upgrade -y"
+        apt: "apt-get dist-upgrade -y"
 
   pre_tasks:
     - name: Refuse to run without an explicit host limit

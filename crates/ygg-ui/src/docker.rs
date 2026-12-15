@@ -952,7 +952,7 @@ fn several(s: &State, k: &Kit) -> El {
         let busy = s.docker_waiting || hosts.iter().any(|ip| s.docker_run(*ip).is_some());
         let button = |label: &str, key: &str, variant: ButtonVariant, action: Action| {
             let items = items.clone();
-            Button::new(label.to_owned())
+            let b = Button::new(label.to_owned())
                 .variant(variant)
                 .control_size(ControlSize::Small)
                 .disabled(busy)
@@ -962,13 +962,17 @@ fn several(s: &State, k: &Kit) -> El {
                     _ => s.docker_bulk = Some(DockerConfirm::new(s, action, items.clone())),
                 })
                 .build(k)
-                .key(key.to_owned())
+                .key(key.to_owned());
+            // The command under it; the confirmation names the containers.
+            crate::hosts::with_command(k, b, Some(action.command().to_owned()))
         };
-        let pair = |l: El, r: El| row().w_full().gap(8.0).child(l.grow(1.0).w(0.0)).child(r.grow(1.0).w(0.0));
         let outside: Vec<&str> = picked.iter().filter(|(ip, c)| !in_compose(s, *ip, &c.name)).map(|(_, c)| c.name.as_str()).collect();
         let mut actions = section(k, "docker-several-actions", "Actions")
-            .child(pair(button("Start", "docker-bulk-start", ButtonVariant::Outline, Action::Start), button("Stop…", "docker-bulk-stop", ButtonVariant::Danger, Action::Stop)))
-            .child(pair(button("Restart…", "docker-bulk-restart", ButtonVariant::Outline, Action::Restart), button("Update…", "docker-bulk-update", ButtonVariant::Outline, Action::Update)))
+            // One under another, as one container's: a command needs the width.
+            .child(button("Start", "docker-bulk-start", ButtonVariant::Outline, Action::Start))
+            .child(button("Stop…", "docker-bulk-stop", ButtonVariant::Danger, Action::Stop))
+            .child(button("Restart…", "docker-bulk-restart", ButtonVariant::Outline, Action::Restart))
+            .child(button("Update…", "docker-bulk-update", ButtonVariant::Outline, Action::Update))
             .child(
                 text("Update pulls their newer images and recreates the running ones with them; stopped ones stay stopped. Nothing else in their Compose projects changes.")
                     .font(k.ty.text_xsmall)
@@ -1059,12 +1063,25 @@ pub fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
     } else {
         Button::new(confirm).variant(ButtonVariant::Contrast).disabled(n == 0).on_press(go).build(k).key("docker-bulk-confirm")
     };
-    let body = col()
-        .w_full()
-        .px(16.0)
-        .pb(16.0)
-        .gap(12.0)
-        .child(text(explain).font(k.ty.ui).color(theme::muted()).wrap())
+    // The commands: by name for stop and restart, a line for each host.
+    let mut runs = col().key("docker-bulk-runs").w_full().gap(4.0);
+    if matches!(b.action, Action::Stop | Action::Restart) {
+        let mut on: Vec<(IpAddr, Vec<&str>)> = Vec::new();
+        for (ip, name) in b.items.iter().filter(|i| b.selected.contains(*i)) {
+            match on.iter_mut().find(|(h, _)| h == ip) {
+                Some((_, names)) => names.push(name),
+                None => on.push((*ip, vec![name])),
+            }
+        }
+        for (ip, names) in &on {
+            let command = format!("{} {}", b.action.command(), names.join(" "));
+            runs = runs.child(if on.len() > 1 { crate::hosts::runs_on_note(k, &crate::vulns::short(s, *ip), &command) } else { crate::hosts::runs_note(k, &command) });
+        }
+    } else if n > 0 {
+        runs = runs.child(crate::hosts::runs_note(k, b.action.command()));
+    }
+    let body = col().w_full().px(16.0).pb(16.0).gap(12.0).child(text(explain).font(k.ty.ui).color(theme::muted()).wrap()).child(runs);
+    let body = body
         .child(col().key(format!("docker-bulk-scroll-{}", b.opened)).w_full().max_h(320.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
         .child(
             row()

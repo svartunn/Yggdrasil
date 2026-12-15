@@ -9,6 +9,8 @@
   gather_facts: false
   become: "{{ (ansible_user | default('root')) != 'root' }}"
   vars:
+    yggdrasil_form:
+      runs: "shutdown -r 0"
     # Health checks these hosts miss while it runs are maintenance, not
     # downtime (Ansible ignores it).
     yggdrasil_reboots: true

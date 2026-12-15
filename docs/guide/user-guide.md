@@ -269,6 +269,11 @@ panel on the right acts on all of them: health checks, updates, reboots, a
 security scan, groups and monitoring. Adding them to a group asks first, listing
 each host it adds by name and IP.
 
+**What a button runs.** Under each action is the command it runs on the host,
+for that host's package manager: `dnf upgrade -y` on Fedora, `apt-get
+dist-upgrade -y` on Debian (both, when the hosts selected use both, or before a
+host's first scan). Run forms and confirmations show it too, as "Runs: …".
+
 ![Several hosts selected: the same actions, on all of them.](images/hosts-several.png)
 
 **The colour of a host's status:**

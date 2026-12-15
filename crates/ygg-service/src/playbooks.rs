@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use serde_yaml_ng::Value;
-use ygg_ipc::{PlaybookField, PlaybookInfo, VarHelp};
+use ygg_ipc::{PlaybookField, PlaybookInfo, Runs, VarHelp};
 
 pub const DIRS_SETTING: &str = "playbook_dirs";
 
@@ -89,7 +89,17 @@ pub(crate) fn playbook_info(path: PathBuf) -> Option<PlaybookInfo> {
         .collect();
     let asks_password = form.and_then(|f| f.get("password")).and_then(Value::as_bool).unwrap_or(false);
     let reboots = first.get("vars").and_then(|v| v.get("yggdrasil_reboots")).and_then(Value::as_bool).unwrap_or(false);
-    Some(PlaybookInfo { path, title, fields, asks_password, vars_help, builtin: false, extension: None, reboots })
+    // One line for every host, or one per package manager.
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let runs = match form.and_then(|f| f.get("runs")) {
+        Some(Value::String(s)) => vec![Runs { on: None, command: one_line(s) }],
+        Some(Value::Mapping(m)) => m.iter().filter_map(|(on, c)| Some(Runs { on: Some(on.as_str()?.to_owned()), command: one_line(c.as_str()?) })).collect(),
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .filter(|r| !r.command.is_empty())
+    .collect();
+    Some(PlaybookInfo { path, title, fields, asks_password, vars_help, builtin: false, extension: None, reboots, runs })
 }
 
 /// The items of `yggdrasil_form: <key>` (each parsed on its own, so one bad
@@ -232,6 +242,41 @@ pub fn delete(own: &[PathBuf], path: &std::path::Path) -> anyhow::Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_playbook_says_what_it_runs_on_every_host_or_by_package_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+        let info = |name: &str, form: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, format!("- hosts: all\n  vars:\n    yggdrasil_form:\n{form}  tasks: []\n")).unwrap();
+            playbook_info(path).unwrap()
+        };
+        let every = info("every.yaml", "      runs: >-\n        shutdown\n        -r 0\n");
+        assert_eq!(every.runs_for([Some("dnf"), None]).as_deref(), Some("shutdown -r 0"), "one line, for any host");
+
+        let each = info("each.yaml", "      runs:\n        dnf: dnf upgrade -y\n        apt: apt-get dist-upgrade -y\n");
+        let both = Some("dnf upgrade -y or apt-get dist-upgrade -y");
+        assert_eq!(each.runs_for([Some("apt"), Some("apt")]).as_deref(), Some("apt-get dist-upgrade -y"));
+        assert_eq!(each.runs_for([Some("apt"), Some("dnf")]).as_deref(), both, "in the playbook's order");
+        assert_eq!(each.runs_for([Some("dnf"), None]).as_deref(), both, "a host whose isn't known could run either");
+        assert_eq!(each.runs_for([Some("pacman")]).as_deref(), both);
+        assert_eq!(each.runs_for([]), None, "no hosts, nothing to say");
+        assert!(info("none.yaml", "      password: true\n").runs.is_empty());
+
+        // Every built-in says what it runs: a runs line, or each choice's help.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../playbooks");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "yaml") {
+                continue;
+            }
+            let p = playbook_info(path.clone()).unwrap();
+            let choices_say = p.fields.iter().any(|f| !f.choices.is_empty() && f.choices.iter().all(|c| !c.help.is_empty()));
+            assert!(!p.runs.is_empty() || choices_say, "{}: add a runs line to its yggdrasil_form", path.display());
+        }
+        let builtin = |file: &str| playbook_info(dir.join(file)).unwrap().runs_for([Some("dnf")]);
+        assert_eq!(builtin("install-available-updates.yaml").as_deref(), Some("dnf upgrade -y"));
+    }
 
     #[test]
     fn a_new_playbook_is_saved_only_once_it_passes_and_never_over_another() {

@@ -21,6 +21,10 @@
   # Root logins don't need sudo (and a bare container may not have it).
   become: "{{ (ansible_user | default('root')) != 'root' }}"
   vars:
+    yggdrasil_form:
+      runs:
+        dnf: "cp yggdrasil-ca.crt /etc/pki/ca-trust/source/anchors/ && update-ca-trust"
+        apt: "cp yggdrasil-ca.crt /usr/local/share/ca-certificates/ && update-ca-certificates"
     _cli: "{{ lookup('ansible.builtin.env', 'YGG_CLI') | default('yggdrasil', true) }}"
 
   pre_tasks:

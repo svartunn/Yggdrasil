@@ -208,6 +208,41 @@ pub struct PlaybookInfo {
     /// hosts, so health checks they miss while it runs are maintenance.
     #[serde(default)]
     pub reboots: bool,
+    /// `yggdrasil_form: runs`: the commands it runs on a host, shown in its
+    /// run form and under the window's buttons that start it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<Runs>,
+}
+
+/// One `yggdrasil_form: runs` line: for every host, or for hosts with one
+/// package manager (`runs: {dnf: dnf upgrade, apt: apt-get dist-upgrade}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Runs {
+    /// "apt" or "dnf"; `None` for every host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    pub command: String,
+}
+
+impl PlaybookInfo {
+    /// What it runs on hosts with these package managers ("apt", "dnf", `None`
+    /// where it isn't known): the line for every host if it has one, else each
+    /// manager's (all of them for a host whose isn't known), in the
+    /// playbook's order, joined with "or". `None` when it doesn't say.
+    pub fn runs_for<'a>(&self, managers: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+        if let Some(every) = self.runs.iter().find(|r| r.on.is_none()) {
+            return Some(every.command.clone());
+        }
+        let mut wanted = vec![false; self.runs.len()];
+        for m in managers {
+            match self.runs.iter().position(|r| m.is_some() && r.on.as_deref() == m) {
+                Some(i) => wanted[i] = true,
+                None => wanted.fill(true),
+            }
+        }
+        let commands: Vec<&str> = self.runs.iter().zip(wanted).filter(|(_, w)| *w).map(|(r, _)| r.command.as_str()).collect();
+        (!commands.is_empty()).then(|| commands.join(" or "))
+    }
 }
 
 /// Every certificate Yggdrasil knows of: the names it watches, with their

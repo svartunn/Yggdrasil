@@ -35,6 +35,7 @@
     docker_health_check_images: true
     # The Playbooks page lists these under Extra variables (Ansible ignores it).
     yggdrasil_form:
+      runs: "docker ps --all, docker inspect and docker buildx imagetools inspect; read-only"
       vars_help:
         - name: docker_health_check_images
           help: "false: skip asking the registries for newer images (true). Docker Hub counts each question."

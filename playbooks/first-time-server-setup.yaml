@@ -24,6 +24,7 @@
   vars:
     # The window's Playbooks page: this one logs in with a typed password.
     yggdrasil_form:
+      runs: "appends the key to ~/.ssh/authorized_keys, ssh -o BatchMode=yes to check it, then a security scan"
       password: true
       fields:
         - name: ssh_key

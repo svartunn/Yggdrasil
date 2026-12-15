@@ -854,6 +854,15 @@ fn form(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 /// passwords asked for, and why Run didn't start.
 pub fn fields(card: El, s: &State, k: &Kit, p: &PlaybookInfo, layer: &mut Vec<El>) -> El {
     let f = &s.form;
+    // What it runs: for the hosts the limit names, when it names them all by
+    // IP; otherwise for any host.
+    let parts: Vec<&str> = f.limit.text.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    let ips: Vec<std::net::IpAddr> = parts.iter().filter_map(|t| t.parse().ok()).collect();
+    let runs = if !ips.is_empty() && ips.len() == parts.len() { p.runs_for(ips.iter().map(|ip| s.updates_with(*ip))) } else { p.runs_for([None]) };
+    let mut card = card;
+    if let Some(runs) = runs {
+        card = card.child(crate::hosts::runs_note(k, &runs).key("playbook-runs"));
+    }
     let mut card = card
         .child(labeled(
             k,

@@ -6,6 +6,26 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+/// What an ABOM scan runs, in short (the script is ygg-service's
+/// `abom::SCRIPT`), for the window's Security scan buttons: on hosts with
+/// these package managers ("rpm", "dpkg"; `None` where it isn't known).
+pub fn scan_runs<'a>(managers: impl IntoIterator<Item = Option<&'a str>>) -> String {
+    let (mut rpm, mut dpkg) = (false, false);
+    for m in managers {
+        match m {
+            Some("rpm") => rpm = true,
+            Some("dpkg") => dpkg = true,
+            _ => (rpm, dpkg) = (true, true),
+        }
+    }
+    let packages = match (rpm, dpkg) {
+        (true, false) => "rpm -qa",
+        (false, true) => "dpkg-query -W",
+        _ => "rpm -qa or dpkg-query -W",
+    };
+    format!("{packages}, ss -tulnp, sshd -T and more")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Abom {
     pub ip: IpAddr,
@@ -311,6 +331,9 @@ pub struct AbomSummary {
     pub arch: Option<String>,
     #[serde(default)]
     pub virtualization: Option<String>,
+    /// "dpkg" or "rpm".
+    #[serde(default)]
+    pub package_manager: Option<String>,
     pub packages: usize,
     #[serde(default)]
     pub ports: Vec<Port>,
@@ -341,6 +364,7 @@ impl Abom {
             kernel: self.kernel.clone(),
             arch: self.arch.clone(),
             virtualization: self.virtualization.clone(),
+            package_manager: self.package_manager.clone(),
             packages: self.packages.len(),
             ports: self.ports.clone(),
             warnings: open.len(),
@@ -352,6 +376,16 @@ impl Abom {
 }
 
 impl AbomSummary {
+    /// The command it updates with, as playbooks' `runs` lines name it: "dnf"
+    /// on rpm hosts, "apt" on dpkg ones.
+    pub fn updates_with(&self) -> Option<&'static str> {
+        match self.package_manager.as_deref()? {
+            "rpm" => Some("dnf"),
+            "dpkg" => Some("apt"),
+            _ => None,
+        }
+    }
+
     /// Ports reachable from the network (not loopback-only).
     pub fn exposed(&self) -> usize {
         self.ports.iter().filter(|p| !p.local_only()).count()
@@ -394,6 +428,15 @@ pub fn machine_kind(virt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_names_the_package_list_its_hosts_have() {
+        assert_eq!(scan_runs([Some("rpm"), Some("rpm")]), "rpm -qa, ss -tulnp, sshd -T and more");
+        assert_eq!(scan_runs([Some("dpkg")]), "dpkg-query -W, ss -tulnp, sshd -T and more");
+        assert_eq!(scan_runs([Some("rpm"), None]), "rpm -qa or dpkg-query -W, ss -tulnp, sshd -T and more", "one not scanned yet could be either");
+        let summary = |m: &str| AbomSummary { package_manager: Some(m.into()), ..base().summary() };
+        assert_eq!((summary("rpm").updates_with(), summary("dpkg").updates_with(), summary("apk").updates_with()), (Some("dnf"), Some("apt"), None));
+    }
 
     fn base() -> Abom {
         Abom {

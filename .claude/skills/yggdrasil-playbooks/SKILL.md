@@ -120,6 +120,9 @@ Every variable a person would set when running it by hand gets a field or a
 ```yaml
   vars:
     yggdrasil_form:
+      runs:                     # the commands it runs on a host; or one line: runs: shutdown -r 0
+        dnf: dnf upgrade -y
+        apt: apt-get dist-upgrade -y
       password: true            # only if it logs in with a typed password (first-time setup)
       fields:
         - name: docker_action   # sets -e docker_action=<value>; plain name only
@@ -138,6 +141,12 @@ Every variable a person would set when running it by hand gets a field or a
         - { name: reboot_after_days, help: "Also reboot hosts up longer than this many days (14)." }
 ```
 
+- **Say what it runs: `runs`.** The real commands, short, as you'd type them
+  (`dnf check-update --refresh`), not a description. The window shows it as
+  "Runs: …" in the form and under every button that starts the playbook. When
+  the command depends on the package manager, give `dnf:` and `apt:` lines;
+  the window picks the host's. A test fails for a built-in without one, unless
+  every choice's `help` says what it runs instead.
 - **Fields for what the playbook needs; `vars_help` for settings with
   defaults.** Put the default in the help text, in brackets: `(14)`.
 - **Every variable a run can set is in the form.** From an operator device the

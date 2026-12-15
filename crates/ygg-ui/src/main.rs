@@ -443,6 +443,16 @@ pub enum BulkAction {
     Reboot,
 }
 
+impl BulkAction {
+    /// The built-in playbook it runs.
+    pub fn playbook(self) -> &'static str {
+        match self {
+            BulkAction::Install => "install-available-updates.yaml",
+            BulkAction::Reboot => "reboot-and-wait-for-hosts.yaml",
+        }
+    }
+}
+
 /// "Add N hosts to <group>?", while open: the group, and the selected hosts it
 /// adds, as listed (those already in it are only counted).
 pub struct GroupConfirm {
@@ -1604,6 +1614,42 @@ fn load_now(s: &mut State) {
     }
 }
 
+/// Made-up scans for the fixture's hosts, so the window knows their package
+/// managers: media runs Fedora, the others Debian.
+fn fixture_scans(s: &mut State) {
+    s.abom = s
+        .hosts
+        .iter()
+        .map(|h| {
+            let fedora = h.ip.to_string() == "192.0.2.10";
+            ygg_core::abom::Abom {
+                ip: h.ip,
+                scanned_at: ygg_core::health::now_unix(),
+                error: None,
+                hostname: h.name.clone(),
+                os: Some(if fedora { "Fedora Linux 43 (Server Edition)" } else { "Debian GNU/Linux 13 (trixie)" }.into()),
+                kernel: None,
+                arch: None,
+                virtualization: None,
+                package_manager: Some(if fedora { "rpm" } else { "dpkg" }.into()),
+                packages: vec![],
+                ports: vec![],
+                kernel_installed: None,
+                ssh: None,
+                firewall: None,
+                certs: vec![],
+                notes: vec![],
+                docker: None,
+                os_id: None,
+                os_version_id: None,
+                advisories: None,
+                running_kernel_package: None,
+            }
+            .summary()
+        })
+        .collect();
+}
+
 /// Made-up data for screenshots (`YGG_SNAP_FIXTURE=1`).
 fn fixture(s: &mut State) {
     use ygg_core::docker::{ComposeProject, Container, Docker, DockerHost, ImageCheck, ImageVerdict};
@@ -1748,9 +1794,15 @@ fn fixture(s: &mut State) {
         builtin,
         extension: None,
         reboots: false,
+        runs: vec![],
     };
+    // What the built-ins run, as their `runs` lines say.
+    let runs = |on: Option<&str>, command: &str| ygg_ipc::Runs { on: on.map(Into::into), command: command.into() };
+    let updates = |dnf: &str, apt: &str| vec![runs(Some("dnf"), dnf), runs(Some("apt"), apt)];
     s.playbooks = vec![
-        pb("/usr/share/yggdrasil/playbooks/check-for-updates.yaml", "Check for updates", true),
+        PlaybookInfo { runs: updates("dnf check-update --refresh", "apt-get update && apt list --upgradable"), ..pb("/usr/share/yggdrasil/playbooks/check-for-updates.yaml", "Check for updates", true) },
+        PlaybookInfo { runs: updates("dnf upgrade -y", "apt-get dist-upgrade -y"), ..pb("/usr/share/yggdrasil/playbooks/install-available-updates.yaml", "Install updates", true) },
+        PlaybookInfo { runs: vec![runs(None, "shutdown -r 0")], ..pb("/usr/share/yggdrasil/playbooks/reboot-and-wait-for-hosts.yaml", "Reboot", true) },
         pb("/usr/share/yggdrasil/playbooks/renew-certificates.yaml", "Renew certificates", true),
         pb("/usr/share/yggdrasil/playbooks/get-certificate-from-yggdrasil-ca.yaml", "Get a certificate from Yggdrasil's CA", true),
         pb("/usr/share/yggdrasil/playbooks/trust-yggdrasil-ca.yaml", "Trust Yggdrasil's CA", true),
@@ -1936,6 +1988,7 @@ fn fixture_extension(s: &mut State, now: u64) {
             builtin: true,
             extension: Some(info.name.clone()),
             reboots: false,
+            runs: vec![],
         });
     }
     let (media, vps): (IpAddr, IpAddr) = ("192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap());
@@ -2008,6 +2061,9 @@ fn fixture_extension(s: &mut State, now: u64) {
 fn scene_hosts(s: &mut State) {
     load_now(s);
     s.page = Page::Hosts;
+    if std::env::var("YGG_SNAP_FIXTURE").as_deref() == Ok("1") {
+        fixture_scans(s);
+    }
     // `YGG_SNAP_HOST=<ip>` picks the host whose details show; `<ip>,<ip>,…` several.
     let want = std::env::var("YGG_SNAP_HOST").unwrap_or_default();
     if let Some(h) = s.hosts.iter().find(|h| want.split(',').next() == Some(h.ip.to_string().as_str())).or(s.hosts.first()) {
@@ -2219,12 +2275,17 @@ fn scene_docker(s: &mut State) {
         s.docker_confirm_down = s.docker_table.selected().next().map(str::to_owned);
     }
     // `YGG_SNAP_PICK=all` ticks every container; `YGG_SNAP_DIALOG=docker-update`
-    // then asks about updating them.
+    // (or `docker-restart`) then asks about updating (restarting) them.
     if std::env::var("YGG_SNAP_PICK").as_deref() == Ok("all") {
         s.pick_all_docker();
-        if std::env::var("YGG_SNAP_DIALOG").as_deref() == Ok("docker-update") {
+        let action = match std::env::var("YGG_SNAP_DIALOG").as_deref() {
+            Ok("docker-update") => Some(ygg_core::docker::Action::Update),
+            Ok("docker-restart") => Some(ygg_core::docker::Action::Restart),
+            _ => None,
+        };
+        if let Some(action) = action {
             let items: Vec<(IpAddr, String)> = s.picked_containers().iter().map(|(ip, c)| (*ip, c.name.clone())).collect();
-            s.docker_bulk = Some(docker::DockerConfirm::new(s, ygg_core::docker::Action::Update, items));
+            s.docker_bulk = Some(docker::DockerConfirm::new(s, action, items));
         }
     }
 }
@@ -2410,7 +2471,7 @@ mod tests {
         s.loaded = true;
         s.cmd = Some(tx);
         s.page = Page::Playbooks;
-        s.playbooks = vec![PlaybookInfo { path: "/pb/first-time-server-setup.yaml".into(), title: Some("First-time setup".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/first-time-server-setup.yaml".into(), title: Some("First-time setup".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false, runs: vec![] }];
         s.playbooks_table.select("/pb/first-time-server-setup.yaml");
         s.form.limit = TextEdit::new("198.51.100.60");
         s.form.check = true;
@@ -2443,7 +2504,7 @@ mod tests {
         s.pick_host("198.51.100.222");
         s.playbooks = ["check-for-updates.yaml", "install-available-updates.yaml", "reboot-and-wait-for-hosts.yaml"]
             .iter()
-            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false })
+            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false, runs: vec![] })
             .collect();
         (s, rx)
     }
@@ -2459,7 +2520,7 @@ mod tests {
         s.hosts = vec![host("192.0.2.10", "media.example.lan"), host("192.0.2.50", "web1.example.lan"), host("198.51.100.7", "vps.example.net")];
         s.playbooks = ["check-for-updates.yaml", "reboot-and-wait-for-hosts.yaml"]
             .iter()
-            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: f.starts_with("reboot").then(|| "Reboot".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false })
+            .map(|f| PlaybookInfo { path: format!("/pb/{f}").into(), title: f.starts_with("reboot").then(|| "Reboot".into()), fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false, runs: vec![] })
             .collect();
         s.refilter();
         assert_eq!(s.hosts_shown.len(), 3, "no search: everything");
@@ -2599,6 +2660,7 @@ mod tests {
             builtin: true,
             extension: None,
             reboots: false,
+            runs: vec![],
         }];
         (s, rx)
     }
@@ -2766,6 +2828,7 @@ mod tests {
             builtin: true,
             extension: Some("Test game".into()),
             reboots: false,
+            runs: vec![],
         }];
         s.refilter();
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
@@ -2926,6 +2989,7 @@ mod tests {
             builtin: true,
             extension: Some("Test game".into()),
             reboots: false,
+            runs: vec![],
         };
         let with_actions = |role| {
             let (mut s, rx) = game_state(role);
@@ -3397,7 +3461,7 @@ mod tests {
         s.loaded = true;
         s.cmd = Some(tx);
         s.page = Page::Playbooks;
-        s.playbooks = vec![PlaybookInfo { path: "/pb/check-for-updates.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/check-for-updates.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false, runs: vec![] }];
         s.refilter();
         s.playbooks_table.select("/pb/check-for-updates.yaml");
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
@@ -3455,7 +3519,7 @@ mod tests {
     }
 
     fn playbook(path: &str, builtin: bool) -> PlaybookInfo {
-        PlaybookInfo { path: path.into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin, extension: None, reboots: false }
+        PlaybookInfo { path: path.into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin, extension: None, reboots: false, runs: vec![] }
     }
 
     #[test]
@@ -3540,7 +3604,7 @@ mod tests {
     #[test]
     fn install_ssh_key_sends_the_key_user_and_password_then_wipes_it() {
         let (mut s, rx) = hosts_page_with_222();
-        s.playbooks.push(PlaybookInfo { path: "/pb/install-ssh-key-with-password.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false });
+        s.playbooks.push(PlaybookInfo { path: "/pb/install-ssh-key-with-password.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false, runs: vec![] });
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
         click(&mut rt, "install-key");
@@ -3620,6 +3684,7 @@ mod tests {
             builtin: false,
             extension: None,
             reboots: false,
+            runs: vec![],
         }];
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
@@ -3682,6 +3747,7 @@ mod tests {
             builtin: false,
             extension: None,
             reboots: false,
+            runs: vec![],
         }];
         let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
         rt.frame(0.0);
@@ -3750,6 +3816,7 @@ mod tests {
             builtin: false,
             extension: None,
             reboots: false,
+            runs: vec![],
         }];
         s.playbooks_table.select("/pb/many.yaml");
         let mut rt = Runtime::new(s, view, (1320.0, 600.0), Env { system_dark: true, scale: 1.0 });
@@ -4009,7 +4076,7 @@ mod tests {
         s.cmd = Some(tx);
         s.page = Page::Docker;
         s.hosts = vec![Host::new("198.51.100.226".parse().unwrap())];
-        s.playbooks = vec![PlaybookInfo { path: "/pb/docker-container-functions.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false }];
+        s.playbooks = vec![PlaybookInfo { path: "/pb/docker-container-functions.yaml".into(), title: None, fields: vec![], asks_password: false, vars_help: vec![], builtin: false, extension: None, reboots: false, runs: vec![] }];
         let c = |name: &str, state: &str| Container {
             id: name.into(),
             name: name.into(),
@@ -4804,6 +4871,39 @@ mod tests {
     }
 
     #[test]
+    fn the_hosts_buttons_show_what_they_run_by_package_manager() {
+        let (mut s, _rx) = fleet();
+        let install = s.playbooks.iter_mut().find(|p| p.path.ends_with("install-available-updates.yaml")).unwrap();
+        install.runs = vec![
+            ygg_ipc::Runs { on: Some("dnf".into()), command: "dnf upgrade -y".into() },
+            ygg_ipc::Runs { on: Some("apt".into()), command: "apt-get dist-upgrade -y".into() },
+        ];
+        // What the scans found: .50 runs Fedora, .110 Debian.
+        let scan = |ip: &str, manager: &str| serde_json::from_value(serde_json::json!({"ip": ip, "scanned_at": 0, "packages": 0, "package_manager": manager})).unwrap();
+        s.abom = vec![scan("198.51.100.50", "rpm"), scan("198.51.100.110", "dpkg")];
+        s.refilter();
+        s.pick_host("198.51.100.50");
+        let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let shown = texts(&rt);
+        assert!(shown.iter().any(|t| t == "dnf upgrade -y"), "this host's command: {shown:?}");
+        assert!(!shown.iter().any(|t| t.contains("apt-get")), "not another package manager's");
+        assert!(shown.iter().any(|t| t == "rpm -qa, ss -tulnp, sshd -T and more"));
+        assert!(shown.iter().any(|t| t == ygg_core::health::PROBE_RUNS));
+
+        // Both hosts: either command; the confirmation, the ticked hosts' only.
+        rt.update(|s, _| s.toggle_host("198.51.100.110"));
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "dnf upgrade -y or apt-get dist-upgrade -y"), "{:?}", texts(&rt));
+        click(&mut rt, "bulk-install");
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Runs: dnf upgrade -y or apt-get dist-upgrade -y"));
+        click(&mut rt, "bulk-198.51.100.50");
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Runs: apt-get dist-upgrade -y"), "{:?}", texts(&rt));
+    }
+
+    #[test]
     fn bulk_install_runs_on_the_checked_hosts() {
         let (mut rt, rx) = all_selected();
         click(&mut rt, "bulk-install");
@@ -5050,6 +5150,7 @@ mod tests {
                 builtin: true,
                 extension: None,
                 reboots: false,
+                runs: vec![],
             });
             s.certs_table.select("h/192.0.2.11/443".to_owned());
             let mut rt = Runtime::new(s, view, (1320.0, 900.0), Env { system_dark: true, scale: 1.0 });

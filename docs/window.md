@@ -58,9 +58,9 @@ each host reports, so a VM host's memory there counts what its VMs reserve
 |---|---|---|
 | Table | A checkbox, then each host: name, IP (its own column), status, the account it signs in as (muted when it's the one most hosts use), uptime, load (% of CPUs), memory actually in use (a VM host's VMs at what they use), fullest disk | `Hosts` + `Health` |
 | Details (one host selected) | Health (for a host running VMs, a line under Memory: what its VMs reserve and use, how many count at what they reserve, and what the host itself reports), disks, sudo password box (for non-root logins), actions; "From the internet": nothing, every open port, or only the forwarded ports | same |
-| Several hosts selected | Who; Health check, Check for updates, Install updates…, Reboot… and, under them, Security scan, on them all (Install updates and Reboot confirm, with a checklist); their groups, each on all or "n of m" (Add to all…, Remove, a box to add one, a click to add one used elsewhere); Monitor all / Stop monitoring. Adding them to a group asks first, listing by name and IP the hosts it adds (and how many are in it already) | `HealthCheck {ips}`, `StartRun`, `VulnCheck {ips}`, `UpdateHost` each |
+| Several hosts selected | Who; Health check, Check for updates, Install updates…, Reboot… and Security scan, on them all, each with the commands it runs under it, for their package managers (Install updates and Reboot confirm, with a checklist and the commands for the hosts still ticked); their groups, each on all or "n of m" (Add to all…, Remove, a box to add one, a click to add one used elsewhere); Monitor all / Stop monitoring. Adding them to a group asks first, listing by name and IP the hosts it adds (and how many are in it already) | `HealthCheck {ips}`, `StartRun`, `VulnCheck {ips}`, `UpdateHost` each |
 | "+" | Add a host: signs in as root (unless changed) with Yggdrasil's key, added now by signing in once as root or as an account with sudo (its password typed once), or with another key; "Fetch host key" shows the host key to compare with the host's own | `ScanHostKey`, `TrustHostKey`, `AddHost`, `InstallFleetKey` |
-| Host actions | Health check, Check for updates, Install updates, Reboot (asks), then Security scan and Install SSH key; **Add Yggdrasil's key to host…** for a host not on it yet (signs in once as root or as an account with sudo) | `HealthCheck`, `StartRun`, `VulnCheck`, `InstallFleetKey` |
+| Host actions | Health check, Check for updates, Install updates, Reboot (asks), Security scan and Install SSH key, one under another, each with the command it runs under it, for the host's package manager (the playbook's `runs` line; Health check's and Security scan's in short, `yggdrasil health probe` prints the health check's whole command); **Add Yggdrasil's key to host…** for a host not on it yet (signs in once as root or as an account with sudo) | `HealthCheck`, `StartRun`, `VulnCheck`, `InstallFleetKey` |
 | Edit / Delete host | Edit changes everything but the IP. While the server doesn't trust the host's key (Host key unknown), Edit also shows Fetch host key; once you confirm the fingerprints match, Save trusts the key and then saves | `TrustHostKey`, `UpdateHost`, `RemoveHost` |
 
 **Selecting.** One selection, kept by the window (`State::host_picks`; the
@@ -88,7 +88,7 @@ in the gap), 260 to 720 points; the width is kept in
 |---|---|---|
 | Table | A checkbox, then each Docker host, its Compose projects, their containers (stopped too): state, status, image, published ports | `Docker` |
 | Details (one row) | Host: versions, counts, Prune images. Project: folder, files, Up/Pull and up/Rebuild/Down, Remove from list. Container: status, image, ports, Start/Stop/Restart, and Update (pull its newer image; recreate it if it's running) when it's in Compose | same |
-| Several containers ticked | Who, on which hosts; Start, Stop…, Restart…, Update… on them all, one run per host at the same time (Stop, Restart and Update ask first, with a list you can untick); Accept the newer images of those that have one | `StartRun` per host, `Accept` |
+| Several containers ticked | Who, on which hosts; Start, Stop…, Restart…, Update… on them all, one under another with the command under each, one run per host at the same time (Stop, Restart and Update ask first, with a list you can untick and the exact command for each host); Accept the newer images of those that have one | `StartRun` per host, `Accept` |
 | Refresh | Scan all hosts | `AbomScan` |
 
 **Ticking.** Only containers are ticked: a Compose project's box ticks all its
@@ -174,6 +174,9 @@ it shows in an open window within 5 seconds, with no rebuild.
 ```yaml
 vars:
   yggdrasil_form:
+    runs:                             # what it runs on a host (or one line for all: runs: shutdown -r 0)
+      dnf: dnf upgrade -y
+      apt: apt-get dist-upgrade -y
     password: true                    # turn on "Ask SSH password" when it's picked
     fields:                           # each sets one variable: -e name=value
       - name: docker_action           # the variable (letters, digits, _)
@@ -193,6 +196,7 @@ vars:
 
 | Key | Meaning |
 |---|---|
+| `runs` | The commands it runs on a host, shown as "Runs: …" at the top of its form and under the buttons that start it (Hosts, Security). One line for every host, or one per package manager (`dnf`, `apt`): the window shows the one for the host's package manager, from its latest ABOM scan, and both while that isn't known. Every built-in has one, unless each choice's `help` says it instead |
 | `password` | `true`: the form turns on "Ask SSH password" (the playbook logs in with a typed password) |
 | `fields[].name` | The variable it sets. Anything that isn't a plain name is dropped |
 | `fields[].label`, `help` | The field's title, and small text under it |
@@ -286,7 +290,7 @@ looking at (expired or not trusted in red; expiring or out of reach in gold).
 | Summary | Critical and High with a fix, on how many hosts; alerts; how many more don't count; when checked | `Vulns` |
 | Switches | Critical, High, and "also the ones that don't count" | |
 | Table | One row per vulnerability across hosts: id (gold when alerting), severity and score, package, hosts, fix, exposure | `Vulns` |
-| Details | Rating and who rated it, summary, other ids, link; each host's installed → fixed version, fix, exposure, first seen; **Install updates on N hosts** (install-available-updates.yaml on the ones with an update ready); reboot or TrueNAS notes; Yggdrasil's own: the `cargo update` to make | `StartRun` |
+| Details | Rating and who rated it, summary, other ids, link; each host's installed → fixed version, fix, exposure, first seen; **Install updates on N hosts** (install-available-updates.yaml on the ones with an update ready, its command under it); reboot or TrueNAS notes; Yggdrasil's own: the `cargo update` to make | `StartRun` |
 | Check now | Scan and check every host (a run; 30 s to a minute and a half) | `VulnCheck` |
 
 **Certificates tab** ([Certificates](workflows/certificates.md)); its label

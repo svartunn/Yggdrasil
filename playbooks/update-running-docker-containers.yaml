@@ -24,6 +24,7 @@
   vars:
     # The Playbooks page lists these under Extra variables (Ansible ignores it).
     yggdrasil_form:
+      runs: "docker compose pull, then docker compose up -d, for each project's running services"
       vars_help:
         - name: docker_update_skip
           help: 'Compose projects to leave alone, as JSON: {"docker_update_skip": ["docker"]}'

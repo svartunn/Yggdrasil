@@ -23,6 +23,9 @@
     yggdrasil_reboots: true
     # The Playbooks page lists these under Extra variables (Ansible ignores it).
     yggdrasil_form:
+      runs:
+        dnf: "dnf upgrade -y, then shutdown -r 0 if a reboot is due"
+        apt: "apt-get dist-upgrade -y, then shutdown -r 0 if a reboot is due"
       vars_help:
         - { name: reboot_after_days, help: "Also reboot hosts up longer than this many days (14)." }
 

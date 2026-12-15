@@ -489,14 +489,17 @@ fn details(s: &State, k: &Kit) -> El {
     }
     if !ready.is_empty() && s.can_operate() {
         let n = ready.len();
-        act = act.child(
+        let command = s.playbook_runs("install-available-updates.yaml", &ready);
+        act = act.child(crate::hosts::with_command(
+            k,
             Button::new(format!("Install updates on {}", theme::count(n, "host", "hosts")))
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut State| crate::hosts::run_playbook(s, "install-available-updates.yaml", &ready, None))
                 .build(k)
                 .key("vuln-install"),
-        );
+            command,
+        ));
         act = act.child(
             text("Runs Install updates on them now. Hosts that sign in as a sudo user need its password: use the Hosts page for those.")
                 .font(k.ty.text_xsmall)
