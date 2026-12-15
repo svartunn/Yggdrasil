@@ -1000,14 +1000,33 @@ enum InventoryCmd {
     },
     /// Scan a network for machines that answer SSH, to add several at once
     #[command(after_help = "Examples:\n  \
-        yggdrasil inventory scan 192.0.2.0/24             what answers on port 22\n  \
-        yggdrasil inventory scan 192.0.2.10-192.0.2.60    a span (or 192.0.2.10-60)\n\n\
+        yggdrasil inventory scan 192.0.2.0/24                    what answers on port 22\n  \
+        yggdrasil inventory scan 192.0.2.10-192.0.2.60           a span (or 192.0.2.10-60)\n  \
+        yggdrasil inventory scan 192.0.2.0/24 --add              then add some of them\n  \
+        yggdrasil inventory scan 192.0.2.0/24 --add --user root --group lan\n\n\
         A range is an IPv4 network (at most a /22), a span or one address. The scan connects to \
-        port 22 on every address in it, which an intrusion detection system may report. It trusts \
-        and adds nothing.")]
+        port 22 on every address in it, which an intrusion detection system may report. Without \
+        --add it trusts and adds nothing. With --add, at a terminal, it asks which hosts to add, \
+        whether their host keys match what the hosts themselves show (only then are they \
+        trusted), and how they sign in; options answer the last.")]
     Scan {
         /// What to scan: 192.0.2.0/24, 192.0.2.10-192.0.2.60 or 192.0.2.10-60
         range: String,
+        /// Then add some of what it found (needs a terminal: host keys need comparing by a person)
+        #[arg(long)]
+        add: bool,
+        /// User they sign in as (asked if not given)
+        #[arg(long, requires = "add")]
+        user: Option<String>,
+        /// Private key path, e.g. ~/.ssh/homelab (asked if not given)
+        #[arg(long, requires = "add")]
+        key: Option<PathBuf>,
+        /// Group to put them in; repeat for several (asked if not given)
+        #[arg(long = "group", requires = "add")]
+        groups: Vec<String>,
+        /// Take your saved defaults for anything not given, without asking
+        #[arg(long, requires = "add")]
+        defaults: bool,
     },
     /// Show the SSH host keys a host offers, or trust one you've compared with the host's own
     #[command(name = "hostkey")]
@@ -2500,55 +2519,7 @@ fn read_secret_value(name: &str, file: Option<PathBuf>) -> Result<SecretBox<[u8]
 fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
     match cmd {
         InventoryCmd::Add { ip, name, user, key, groups, defaults } => {
-            let info = client.setup()?;
-            let hosts = client.hosts()?;
-            let d = &info.defaults;
-            let user = match user {
-                Some(u) => u,
-                None if defaults && d.login_user.is_some() => d.login_user.clone().unwrap_or_default(),
-                None => {
-                    let known: Vec<String> = ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, n)| format!("{u} ({})", count(n, "host", "hosts"))).collect();
-                    let mut options: Vec<String> = d.login_user.iter().cloned().collect();
-                    options.extend(ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, _)| u).filter(|u| Some(u) != d.login_user.as_ref()));
-                    ask("Who does it sign in as?", "--user", &options, d.login_user.as_deref(), &known)?
-                        .context("a login user is needed")?
-                }
-            };
-            let key = match key {
-                Some(k) => Some(k),
-                None if defaults => d.ssh_key.clone(),
-                None => {
-                    let mut options: Vec<String> = d.ssh_key.iter().map(|k| k.display().to_string()).collect();
-                    for (k, _) in ygg_core::setup::keys_in_use(&hosts) {
-                        if !options.contains(&k) {
-                            options.push(k);
-                        }
-                    }
-                    // The service's keys: a host's key must be one of them (each once,
-                    // however it's written: ~/.ssh/k and its full path are the same key).
-                    for k in client.ssh_keys()? {
-                        let path = format!("~/.ssh/{k}");
-                        if !options.iter().any(|o| *o == path || o.ends_with(&format!("/.ssh/{k}"))) {
-                            options.push(path);
-                        }
-                    }
-                    let shown = d.ssh_key.as_ref().map(|k| k.display().to_string());
-                    ask("Which private key? (empty: ssh's own default keys)", "--key", &options, shown.as_deref(), &[])?.map(PathBuf::from)
-                }
-            };
-            let groups: Vec<String> = if !groups.is_empty() {
-                groups
-            } else if defaults {
-                d.groups.clone()
-            } else if d.groups.is_empty() && !std::io::stdin().is_terminal() {
-                // Nothing to ask at and no default to offer: in no group, as an empty answer would be.
-                Vec::new()
-            } else {
-                let known: Vec<String> = ygg_core::setup::groups_in_use(&hosts).into_iter().map(|(g, n)| format!("{g} ({})", count(n, "host", "hosts"))).collect();
-                let default = (!d.groups.is_empty()).then(|| d.groups.join(","));
-                let answer = ask("Which groups? Separated by commas (empty: none).", "--group", &[], default.as_deref(), &known)?;
-                answer.map(|a| a.split(',').map(|g| g.trim().to_owned()).filter(|g| !g.is_empty()).collect()).unwrap_or_default()
-            };
+            let (user, key, groups) = new_host_login(client, false, user, key, groups, defaults)?;
             let mut host = Host::new(ip);
             host.name = name;
             host.ansible_user = Some(user);
@@ -2658,7 +2629,9 @@ fn inventory(client: &mut Client, cmd: InventoryCmd) -> Result<()> {
             out!("{host}");
         }
         InventoryCmd::HostKey { ip, trust } => key::host_key(client, ip, trust)?,
-        InventoryCmd::Scan { range } => scan::scan(client, &range)?,
+        InventoryCmd::Scan { range, add, user, key, groups, defaults } => {
+            scan::scan(client, &range, add.then_some(scan::Login { user, key, groups, defaults }))?
+        }
         InventoryCmd::Exposure { ip, set } => {
             use ygg_core::vuln::Exposure;
             let mut host = client.hosts()?.into_iter().find(|h| h.ip == ip).with_context(|| format!("no host {ip}"))?;
@@ -2827,10 +2800,73 @@ fn print_health(hosts: &[Host], results: &[HostHealth]) -> Result<()> {
     Ok(())
 }
 
+/// How a new host signs in (user, key) and its groups: what's given, your
+/// saved defaults with `--defaults`, or asked at the terminal with suggestions
+/// (`inventory add`, and `inventory scan --add` for `many`).
+pub(crate) fn new_host_login(
+    client: &mut Client,
+    many: bool,
+    user: Option<String>,
+    key: Option<PathBuf>,
+    groups: Vec<String>,
+    defaults: bool,
+) -> Result<(String, Option<PathBuf>, Vec<String>)> {
+    let info = client.setup()?;
+    let hosts = client.hosts()?;
+    let d = &info.defaults;
+    let user = match user {
+        Some(u) => u,
+        None if defaults && d.login_user.is_some() => d.login_user.clone().unwrap_or_default(),
+        None => {
+            let known: Vec<String> = ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, n)| format!("{u} ({})", count(n, "host", "hosts"))).collect();
+            let mut options: Vec<String> = d.login_user.iter().cloned().collect();
+            options.extend(ygg_core::setup::users_in_use(&hosts).into_iter().map(|(u, _)| u).filter(|u| Some(u) != d.login_user.as_ref()));
+            ask(if many { "Who do they sign in as?" } else { "Who does it sign in as?" }, "--user", &options, d.login_user.as_deref(), &known)?
+                .context("a login user is needed")?
+        }
+    };
+    let key = match key {
+        Some(k) => Some(k),
+        None if defaults => d.ssh_key.clone(),
+        None => {
+            let mut options: Vec<String> = d.ssh_key.iter().map(|k| k.display().to_string()).collect();
+            for (k, _) in ygg_core::setup::keys_in_use(&hosts) {
+                if !options.contains(&k) {
+                    options.push(k);
+                }
+            }
+            // The service's keys: a host's key must be one of them (each once,
+            // however it's written: ~/.ssh/k and its full path are the same key).
+            for k in client.ssh_keys()? {
+                let path = format!("~/.ssh/{k}");
+                if !options.iter().any(|o| *o == path || o.ends_with(&format!("/.ssh/{k}"))) {
+                    options.push(path);
+                }
+            }
+            let shown = d.ssh_key.as_ref().map(|k| k.display().to_string());
+            ask("Which private key? (empty: ssh's own default keys)", "--key", &options, shown.as_deref(), &[])?.map(PathBuf::from)
+        }
+    };
+    let groups: Vec<String> = if !groups.is_empty() {
+        groups
+    } else if defaults {
+        d.groups.clone()
+    } else if d.groups.is_empty() && !std::io::stdin().is_terminal() {
+        // Nothing to ask at and no default to offer: in no group, as an empty answer would be.
+        Vec::new()
+    } else {
+        let known: Vec<String> = ygg_core::setup::groups_in_use(&hosts).into_iter().map(|(g, n)| format!("{g} ({})", count(n, "host", "hosts"))).collect();
+        let default = (!d.groups.is_empty()).then(|| d.groups.join(","));
+        let answer = ask("Which groups? Separated by commas (empty: none).", "--group", &[], default.as_deref(), &known)?;
+        answer.map(|a| a.split(',').map(|g| g.trim().to_owned()).filter(|g| !g.is_empty()).collect()).unwrap_or_default()
+    };
+    Ok((user, key, groups))
+}
+
 /// Asks at the terminal, offering numbered choices and a default (Enter).
 /// Without a terminal (a script), it doesn't guess: it says which option to pass.
 /// `None` for an empty answer with no default.
-fn ask(question: &str, flag: &str, options: &[String], default: Option<&str>, known: &[String]) -> Result<Option<String>> {
+pub(crate) fn ask(question: &str, flag: &str, options: &[String], default: Option<&str>, known: &[String]) -> Result<Option<String>> {
     use std::io::{BufRead, IsTerminal, Write as _};
     if !std::io::stdin().is_terminal() {
         let hint = if options.is_empty() { String::new() } else { format!(" (e.g. {})", options.join(", ")) };

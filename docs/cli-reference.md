@@ -594,12 +594,17 @@ the server first.
 ### `yggdrasil inventory scan`
 
 **Does:** finds the machines in a range that answer SSH, to add several at
-once: each one's name, host key and whether it's added already. It trusts and
-adds nothing. **Who:** admins.
+once: each one's name, host key and whether it's added already. Without
+`--add` it trusts and adds nothing. **Who:** admins.
 
 ```text
-yggdrasil inventory scan <RANGE>
+yggdrasil inventory scan <RANGE> [--add [--user USER] [--key PATH] [--group GROUP]... [--defaults]]
 ```
+
+| Option | Means |
+|---|---|
+| `--add` | Then add some of them (needs a terminal: see below) |
+| `--user`, `--key`, `--group`, `--defaults` | How the hosts added sign in, and their groups, as for [`inventory add`](#yggdrasil-inventory-add); asked when not given |
 
 A range is an IPv4 network (at most a /22: 1024 addresses), a span
 (`192.0.2.10-192.0.2.60`, or `192.0.2.10-60`) or one address. A network's
@@ -620,7 +625,31 @@ Scanning 254 addresses in 192.0.2.0/24 for SSH (port 22)…
 ```
 
 `Nothing in 192.0.2.0/24 answered on port 22 (254 addresses tried).` when
-nothing does. A range over the limit, or an IPv6 one, is refused:
+nothing does.
+
+With `--add`, after the table it asks which to add (numbers, spans like `2-5`,
+or IPs; Enter for every new one), then whether their host keys match what each
+host shows on its console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`):
+only a yes trusts them, each the key shown, and a key that changed since the
+scan is refused and that host left out. Then it asks how they sign in, adds
+them and gives the command for Yggdrasil's key:
+
+```console
+$ yggdrasil inventory scan 192.0.2.0/24 --add --user root --group lan
+…
+Add which? Numbers or IPs, separated by commas [all 1 new]:
+Compare each one's host key above with what the host itself shows, on its console (not over SSH):
+  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+Does it match? Trust it [y/N]: y
+
+Added nas.example.lan (192.0.2.10)
+
+To put Yggdrasil's key on them, signing in once with a password:
+  yggdrasil key install 192.0.2.10            (or --via <an account with sudo>)
+```
+
+Without a terminal, `--add` refuses: a host key needs comparing by a person.
+Add hosts one at a time then (`inventory add`, then `inventory hostkey --trust`). A range over the limit, or an IPv6 one, is refused:
 `198.51.100.0/21 has 2048 addresses; a scan tries at most 1024 (a /22)`,
 `Network scans are for IPv4: add IPv6 hosts one at a time`.
 
